@@ -115,6 +115,19 @@ const dir = dirname(fileURLToPath(import.meta.url));
 // Two locales sharing a value is only allowed if both appear in the same group.
 // Any unlisted pair will still fail.
 const SAME_VALUE_ALLOWED = {
+  // Spanish and Portuguese share the word.
+  'admin.ai.headerValue': [['es', 'ptBR']],
+  'admin.ai.headerValueFor': [['es', 'ptBR']],
+  'templates.name': [['en', 'de'], ['it', 'ptBR']],
+  'templates.variables.date': [['en', 'fr'], ['it', 'ptBR', 'pl'], ['de', 'cs']],
+  'templates.variables.groups.date': [['en', 'fr'], ['it', 'ptBR', 'pl'], ['de', 'cs']],
+  'templates.variables.groups.contact': [['en', 'fr'], ['de', 'cs', 'pl']],
+  'templates.variables.fullName': [['it', 'ptBR']],
+  'templates.variables.givenName': [['it', 'ptBR']],
+
+  // ── List sort menu (#528) ───────────────────────────────────────────────────
+  'messageList.sortSummary':                'any', // "{{sort}}, {{dir}}": only the placeholders and a comma
+  'messageList.sortDate':                   [['en', 'fr'], ['it', 'ptBR', 'pl'], ['cs', 'de']], // Date / Data / Datum
   // ── Universal placeholders / brand names (all locales share) ───────────────
   'admin.about.kofi':                       'any', // Ko-fi — brand name, same everywhere
   'admin.about.githubSponsors':             'any', // GitHub Sponsors — product name, same everywhere
@@ -124,16 +137,21 @@ const SAME_VALUE_ALLOWED = {
   'admin.accounts.presetGmail':             'any', // Gmail
   'admin.accounts.presetIcloud':            'any', // iCloud
   'admin.accounts.presetYahoo':             'any', // Yahoo Mail
+  'addAccount.tile.outlook':                'any', // Outlook.com, Hotmail, Live, MSN
+  'addAccount.tile.gmail':                  'any', // Gmail
+  'addAccount.tile.yahoo':                  'any', // Yahoo Mail
+  'addAccount.tile.icloud':                 'any', // iCloud Mail
+  'mailSignIn.ms.title':                    'any', // Microsoft
   'admin.accounts.smtpHostPh':              'any', // smtp.gmail.com
   'admin.ai.baseUrlPh':                      'any', // http://localhost:11434/v1
   'admin.ai.chatgptModelPh':                 'any', // gpt-5.6-luna
   'admin.appearance.customCssPlaceholder':   'any', // CSS code snippet, same in all locales
   'admin.integrations.microsoft.clientIdPh':'any', // xxxxxxxx-xxxx-…
-  'admin.integrations.microsoft.title':     'any', // Microsoft 365 / Outlook.com
   'admin.integrations.google.title':        'any', // Gmail / Google Workspace — brand names
   'admin.integrations.google.clientIdPh':   'any', // xxxxxxxx.apps.googleusercontent.com
   'admin.integrations.google.clientSecretPh':'any', // GOCSPX-…
   'admin.security.totpVerifyPh':            'any', // 000000
+  'admin.security.ssoLinkContinue':         [['es', 'ptBR']], // Continuar
   'admin.sso.adminGroupClaimPh':            'any', // groups
   'admin.sso.adminGroupValuePh':            'any', // mailflow-admins
   'admin.sso.issuerUrlPh':                  'any', // https://accounts.google.com
@@ -193,6 +211,19 @@ const SAME_VALUE_ALLOWED = {
   'admin.privacy.addSenderPh': [['en', 'ko', 'ru', 'zhCN']],
   'admin.blockList.emailPlaceholder': [['en', 'ko']],
   'admin.aliases.replyToLabel': [['en', 'pl']],
+  // Send later (#543): "Date" is spelled alike in en and fr, "Datum" in cs and de, "Data" in
+  // it, pl and pt-BR
+  'compose.scheduleSend.dateLabel': [['en', 'fr'], ['cs', 'de'], ['it', 'pl', 'ptBR']],
+  // The Scheduled view (#543): Spanish and Portuguese share "Editar", "Enviando", "Abrir" and
+  // "Para:"; a time with its zone in parentheses is a format, the same everywhere but Chinese,
+  // which uses full-width parentheses.
+  'scheduled.actions.edit': [['es', 'ptBR']],
+  'scheduled.actions.restore': [['es', 'ptBR']],
+  'scheduled.chip.sending': [['es', 'ptBR']],
+  'scheduled.toast.open': [['es', 'ptBR']],
+  'scheduled.to': [['es', 'ptBR']],
+  'scheduled.toMore': [['es', 'ptBR']],
+  'scheduled.zoneTime': [['cs', 'de', 'en', 'es', 'fr', 'it', 'ko', 'pl', 'ptBR', 'ru']],
 
   'admin.rules.actionForwardPlaceholder': [['es', 'it']],
   'admin.sso.domainsPh':       [['de', 'en', 'ko', 'pl', 'ru', 'zhCN']],
@@ -206,6 +237,8 @@ const SAME_VALUE_ALLOWED = {
   'admin.accounts.smtpPort':  [['cs', 'de', 'en', 'fr'], ['it', 'ptBR']],
   'admin.systemEmail.port':   [['cs', 'de', 'en', 'fr'], ['it', 'ptBR']],
 
+  // "Notifications" (en/fr) — identical word in both
+  'admin.accounts.notificationsSection': [['en', 'fr']],
   // "Signature" (en/fr) and "Firma" (es/it) — two separate legitimate groups
   'admin.accounts.signatureSection': [['en', 'fr'], ['es', 'it'], ['cs', 'pl']],
   'admin.aliases.signatureSection':  [['en', 'fr'], ['es', 'it'], ['cs', 'pl']],
@@ -220,6 +253,11 @@ const SAME_VALUE_ALLOWED = {
   // "Mono" — typography abbreviation, same in de, en, es, fr, it
   'admin.appearance.typographyMono': [['de', 'en', 'es', 'fr', 'it', 'pl', 'ptBR']],
 
+  // Time format (#758): Spanish and Portuguese share "Automático", "12 horas", "24 horas"
+  'admin.appearance.timeFormatAuto': [['es', 'ptBR']],
+  'admin.appearance.timeFormat12':   [['es', 'ptBR']],
+  'admin.appearance.timeFormat24':   [['es', 'ptBR']],
+
   // "Archive" — same spelling in en and fr
   'admin.folderMappings.archive': [['en', 'fr'], ['cs', 'de']],
 
@@ -229,8 +267,6 @@ const SAME_VALUE_ALLOWED = {
   // "QR code" — same in en and es; de "QR-Code", fr "code QR", it "codice QR", ru "QR-код", zhCN "QR码"
   'admin.security.qrCodeAlt': [['en', 'es', 'ptBR']],
 
-  // "Visita:" — "Visit:" translates identically in es and it (Romance languages)
-  'admin.integrations.microsoft.deviceCodeVisit': [['es', 'it']],
 
   // "Notifications" — same spelling in en and fr
   'admin.notifications.title':  [['en', 'fr']],
@@ -274,6 +310,10 @@ const SAME_VALUE_ALLOWED = {
 
   // "Backup" — loanword used as-is in it and ptBR; "Restaurar…" is the same verb in es and ptBR
   'admin.tabs.backup':    [['en', 'it', 'ptBR']],
+  // "Continuar", "Copiar código", "Copiado": the same words in Spanish and Portuguese
+  'addAccount.continue': [['es', 'ptBR']],
+  'msSignIn.copy':       [['es', 'ptBR']],
+  'msSignIn.copied':     [['es', 'ptBR']],
   'admin.backup.restore': [['es', 'ptBR']],
 
   // "Telefon" / "Projekt" — established Polish/German technical loanwords
@@ -287,11 +327,22 @@ const SAME_VALUE_ALLOWED = {
   // "Tema" — "Theme" translates identically in es and it
   'admin.tabs.theme': [['es', 'it', 'ptBR']],
 
+  // ── Tags ───────────────────────────────────────────────────────────────────
+  // "Tags" — the same loanword in de, en, fr and ptBR
+  'tags.title': [['de', 'en', 'fr', 'ptBR']],
+  // "Name" / "Color" — plain cognates
+  'tags.settings.name':  [['de', 'en'], ['it', 'ptBR']],
+  'tags.settings.color': [['en', 'es']],
+
   // "Administration" — same spelling in de, en, fr
   'admin.tabs.groupAdmin': [['de', 'en', 'fr']],
 
   // "Admin" — used as-is in de, en, es, fr, it
   'admin.users.adminBadge': [['de', 'en', 'es', 'fr', 'it', 'ptBR']],
+  // The badge on admin-only settings (#816), the same word
+  'admin.adminOnly.badge': [['cs', 'de', 'en', 'es', 'fr', 'it', 'pl', 'ptBR']],
+  // "Password" is the Italian word too
+  'admin.security.password.title': [['en', 'it']],
 
   // "Error: {{message}}" — "Error" is the same word in en and es
   'common.error': [['en', 'es']],
@@ -390,6 +441,11 @@ const SAME_VALUE_ALLOWED = {
   // same. Each pair below was checked: the ptBR value is a real translation.
   'admin.accounts.connected':                        [['es', 'ptBR']], // "Conectada"
   'admin.accounts.imapHost':                         [['es', 'ptBR']], // "Servidor IMAP"
+  // Server filters (ManageSieve): the same word in these languages.
+  'sieve.account': [['en', 'it'], ['de', 'pl']],
+  'sieve.host':    [['cs', 'de', 'en', 'it'], ['es', 'ptBR']],
+  'sieve.server':  [['cs', 'de', 'en', 'it'], ['es', 'ptBR']],
+  'sieve.port':    [['cs', 'de', 'en', 'fr', 'pl'], ['it', 'ptBR']],
   'admin.accounts.presetCustom':                     [['es', 'ptBR']], // "Personalizado"
   'admin.accounts.smtpHost':                         [['es', 'ptBR']], // "Servidor SMTP"
   'admin.ai.cancelling':                             [['es', 'ptBR']], // "Cancelando…"
@@ -414,9 +470,6 @@ const SAME_VALUE_ALLOWED = {
   'admin.integrations.carddav.disconnect':           [['es', 'ptBR']], // "Desconectar"
   'admin.integrations.carddav.syncing':              [['es', 'ptBR']], // "Sincronizando…"
   'admin.integrations.google.configured':            [['es', 'ptBR']], // "Configurado"
-  'admin.integrations.microsoft.configured':         [['es', 'ptBR']], // "Configurado"
-  'admin.integrations.microsoft.deviceCodeCancel':   [['es', 'ptBR']], // "Cancelar"
-  'admin.integrations.tabApps':                      [['en', 'ptBR']], // "Apps"
   'admin.integrations.todoist.connect':              [['es', 'ptBR']], // "Conectar"
   'admin.integrations.todoist.connected':            [['es', 'ptBR']], // "Conectado"
   'admin.integrations.todoist.connecting':           [['es', 'ptBR']], // "Conectando..."
@@ -486,6 +539,9 @@ const SAME_VALUE_ALLOWED = {
   'gtd.classified':                                  [['es', 'ptBR']], // "Etiqueta aplicada"
   'gtd.inboxZero':                                   [['en', 'ptBR']], // "Inbox Zero ✓"
   'gtd.showLess':                                    [['es', 'ptBR']], // "Mostrar menos"
+  'message.attachmentsShowAll':                      [['es', 'ptBR']], // "Mostrar todos ({{count}})"
+  'message.attachmentsShowLess':                     [['es', 'ptBR']], // "Mostrar menos"
+  'shortcuts.actions.moveToFolder.label':           [['es', 'ptBR']], // "Mover"
   'gtd.showSome':                                    [['es', 'ptBR']], // "Mostrar {{available}} de {{total}}"
   'gtd.toggleSection':                               [['es', 'ptBR']], // "Alternar {{section}}"
   'lockScreen.unlockButton':                         [['es', 'ptBR']], // "Desbloquear"
@@ -538,6 +594,10 @@ const SAME_VALUE_ALLOWED = {
   // is the natural word for the wide preset in both Italian and Portuguese.
   'messageList.layouts.compact.label': [['en', 'fr'], ['es', 'ptBR']],
   'messageList.layouts.wide.label':    [['it', 'ptBR']],
+  // The same words as admin.appearance.layout and the usual "Menu"; "Favoritos" in both.
+  'messageList.layout': [['de', 'en', 'it', 'ptBR']],
+  'messageList.menu':   [['en', 'fr', 'it', 'pl', 'ptBR']],
+  'sidebar.favorites':  [['es', 'ptBR']],
 
   // ── Attachment viewer ─────────────────────────────────────────────────────
   // "Imprimir" / "Preparando…" / "Abrir" / "{{current}} de {{total}}" are spelled the same in
@@ -551,6 +611,26 @@ const SAME_VALUE_ALLOWED = {
   // "Editar" is the same word in Spanish and Portuguese.
   'admin.users.edit':      [['es', 'ptBR']],
   'admin.users.editTitle': [['es', 'ptBR']],
+
+  // ── Blocked trackers ──────────────────────────────────────────────────────
+  // "rastreador(es) bloqueado(s)" is spelled the same in Spanish and Portuguese.
+  'message.trackersBlocked_one':   [['es', 'ptBR']],
+  'message.trackersBlocked_other': [['es', 'ptBR']],
+
+  // ── Mailbox icon ──────────────────────────────────────────────────────────
+  // "Ikona" is the word in both Czech and Polish.
+  'admin.accounts.icon': [['cs', 'pl']],
+  // "Mail" is the usual German word too.
+  'admin.tabs.groupMail': [['de', 'en']],
+  // "Comportamento" is the word in both Italian and Portuguese.
+  'admin.tabs.behavior': [['it', 'ptBR']],
+
+  // ── API tokens (#617) ─────────────────────────────────────────────────────
+  // "Tokens de API" in Spanish and Portuguese, "Tokeny API" in Czech and Polish; "Nome" in
+  // Italian and Portuguese; "Copiado" in Spanish and Portuguese, as for admin.sso.copiedUri.
+  'admin.apiTokens.title':     [['es', 'ptBR'], ['cs', 'pl']],
+  'admin.apiTokens.nameLabel': [['it', 'ptBR']],
+  'admin.apiTokens.copied':    [['es', 'ptBR']],
 };
 
 // Locale-specific plural forms are allowed per locale. A locale may add forms
@@ -558,6 +638,8 @@ const SAME_VALUE_ALLOWED = {
 // to carry unused keys. Existing locale files may also define their own forms.
 const LOCALE_SPECIFIC_KEYS_BY_LOCALE = {
   cs: new Set([
+    'admin.session.days_few', 'admin.session.days_many',
+    'admin.session.default_few', 'admin.session.default_many',
     'message.attachment_few', 'message.attachment_many',
     'messageList.bulkDeleted.title_few', 'messageList.bulkDeleted.title_many',
     'messageList.bulkDeleted.failBody_few', 'messageList.bulkDeleted.failBody_many',
@@ -570,7 +652,13 @@ const LOCALE_SPECIFIC_KEYS_BY_LOCALE = {
     'admin.messageList.markReadDelaySeconds_few',
     'admin.messageList.markReadDelaySeconds_many',
   ]),
+  ru: new Set([
+    'admin.session.days_few', 'admin.session.days_many',
+    'admin.session.default_few', 'admin.session.default_many',
+  ]),
   pl: new Set([
+    'admin.session.days_few', 'admin.session.days_many',
+    'admin.session.default_few', 'admin.session.default_many',
     'message.attachment_few', 'message.attachment_many',
     'messageList.bulkDeleted.title_few', 'messageList.bulkDeleted.title_many',
     'messageList.bulkDeleted.failBody_few', 'messageList.bulkDeleted.failBody_many',
@@ -792,10 +880,15 @@ function loadSourceText() {
   return out.join('\n');
 }
 
-function loadLiteralSourceTranslationKeys(prefix) {
+// The keys under these prefixes that the source names: in a t('…') call, or as a quoted string
+// kept in a table and handed to t() later (ApiTokensSection's scopes). The render tests echo keys
+// back, and "no unused keys" is a substring search, so neither notices a key that no locale has.
+function loadLiteralSourceTranslationKeys(prefixes) {
   const srcRoot = resolve(dir, '../..');
   const keys = new Set();
   const literalTranslationCall = /(?<![\w$.])t\(\s*['"]([^'"]+)['"]/g;
+  const quotedKey = /(['"])([\w.]+)\1/g;
+  const wanted = (key) => prefixes.some(prefix => key.startsWith(prefix));
 
   function walk(d) {
     for (const entry of readdirSync(d, { withFileTypes: true })) {
@@ -809,7 +902,10 @@ function loadLiteralSourceTranslationKeys(prefix) {
       ) {
         const source = readFileSync(full, 'utf8');
         for (const match of source.matchAll(literalTranslationCall)) {
-          if (match[1].startsWith(prefix)) keys.add(match[1]);
+          if (wanted(match[1])) keys.add(match[1]);
+        }
+        for (const match of source.matchAll(quotedKey)) {
+          if (wanted(match[2])) keys.add(match[2]);
         }
       }
     }
@@ -865,8 +961,8 @@ describe('i18n locale files', () => {
         `Unused keys (remove from all locale files or add to DYNAMIC_KEYS if referenced dynamically):\n${unused.map(k => `  - ${k}`).join('\n')}`);
     });
 
-    it('every literal admin.ai source translation key exists in every locale', () => {
-      const sourceKeys = loadLiteralSourceTranslationKeys('admin.ai.');
+    it('every admin.ai, admin.apiTokens and admin.security key the source names exists in every locale', () => {
+      const sourceKeys = loadLiteralSourceTranslationKeys(['admin.ai.', 'admin.apiTokens.', 'admin.security.']);
       const missing = [];
       for (const lang of langs) {
         const present = new Set(Object.keys(locales[lang]));

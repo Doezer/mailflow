@@ -10,8 +10,11 @@ import { getConnectionPolicy } from '../services/connectionPolicy.js';
 import { normalizeAuthservId } from '../services/spamParser.js';
 import { pluginRegistry } from '../plugins/registry.js';
 import { createKeyedSerializer } from '../utils/keyedSerializer.js';
-import { uuidParam } from '../utils/uuid.js';
+import { isUuid, uuidParam } from '../utils/uuid.js';
 import { normalizeAddressList } from '../utils/addressList.js';
+import { reportConnect } from '../services/connectReport.js';
+import { findOwnedAccount, findOwnedAlias } from '../services/ownership.js';
+import { NEXT_ACCOUNT_SORT_ORDER, setAccountOrder } from '../services/accountOrder.js';
 
 // Serialize an account's reconnect triggers so a rapid settings change (e.g. a
 // gtd_enabled double-toggle) can't fire two overlapping disconnect→connect chains —
@@ -45,23 +48,64 @@ const router = Router();
 router.use(requireAuth);
 // Reject malformed UUID path params with a 400 before they reach a uuid-typed query (else the
 // Postgres cast error surfaces as a 500). Every :id/:aliasId in this router is a UUID.
+// A mailbox's icon (#376): exactly one emoji (a flag, a keycap or a joined sequence such as a
+// family counts as one), or none. Returns { value } with null for none, or { error }.
+const GRAPHEMES = new Intl.Segmenter('en', { granularity: 'grapheme' });
+// The whole of it must be one emoji sequence: a flag (two regional indicators), a keycap, a tag
+// flag (Scotland), or an emoji with an optional skin tone, joined (ZWJ) to more of the same. Only
+// a grapheme count let in an emoji under a pile of combining marks, a letter keycap, invisible tag
+// characters and plain text symbols such as ©.
+const EMOJI = /^(?:\p{Regional_Indicator}{2}|[0-9#*]\uFE0F?\u20E3|\u{1F3F4}[\u{E0020}-\u{E007E}]+\u{E007F}|(?!\p{Regional_Indicator})(?:\p{Emoji_Presentation}|\p{Extended_Pictographic}\uFE0F)\p{Emoji_Modifier}?(?:\u200D\p{Extended_Pictographic}\uFE0F?\p{Emoji_Modifier}?)*)$/u;
+export function normalizeAccountIcon(icon) {
+  if (icon === null || icon === undefined) return { value: null };
+  if (typeof icon !== 'string') return { error: 'icon must be a string' };
+  const value = icon.trim();
+  if (!value) return { value: null };
+  if (value.length > 32 || [...GRAPHEMES.segment(value)].length !== 1 || !EMOJI.test(value)) {
+    return { error: 'icon must be a single emoji' };
+  }
+  return { value };
+}
+
 router.param('id', uuidParam('id'));
 router.param('aliasId', uuidParam('aliasId'));
 
 // Fields safe to return to the client, and the GET list's columns. Excludes credentials and tokens.
 export const SAFE_FIELDS = [
-  'id', 'name', 'sender_name', 'email_address', 'color', 'protocol',
+  'id', 'name', 'sender_name', 'email_address', 'color', 'icon', 'protocol',
   'imap_host', 'imap_port', 'imap_tls', 'imap_skip_tls_verify',
   'smtp_host', 'smtp_port', 'smtp_tls',
-  'auth_user', 'smtp_auth_user', 'oauth_provider', 'enabled',
+  'auth_user', 'smtp_auth_user', 'oauth_provider', 'oauth_public_client', 'enabled',
   'include_in_unified_inbox',
-  'last_sync', 'sync_error', 'sort_order', 'folder_mappings',
+  'last_sync', 'sync_error', 'sync_error_code', 'sort_order', 'folder_mappings',
   'signature', 'signature_enabled', 'created_at', 'categorization_enabled', 'antispam_enabled',
-  'trusted_authserv_id', 'auto_cc_addresses', 'auto_bcc_addresses',
+  'trusted_authserv_id', 'auto_cc_addresses', 'auto_bcc_addresses', 'notifications_enabled',
 ];
 // Columns PUT /:id may write. The settings form sends back what GET returned, so every
 // non-secret one must be in SAFE_FIELDS or saving an unrelated edit would write it as empty.
-export const ACCOUNT_UPDATE_FIELDS = ['name', 'sender_name', 'color', 'enabled', 'include_in_unified_inbox', 'auth_user', 'auth_pass', 'sort_order', 'imap_host', 'imap_port', 'imap_tls', 'imap_skip_tls_verify', 'smtp_host', 'smtp_port', 'smtp_tls', 'smtp_auth_user', 'smtp_auth_pass', 'folder_mappings', 'signature', 'signature_enabled', 'categorization_enabled', 'antispam_enabled', 'trusted_authserv_id', 'auto_cc_addresses', 'auto_bcc_addresses'];
+export const ACCOUNT_UPDATE_FIELDS = ['name', 'sender_name', 'color', 'icon', 'enabled', 'include_in_unified_inbox', 'auth_user', 'auth_pass', 'sort_order', 'imap_host', 'imap_port', 'imap_tls', 'imap_skip_tls_verify', 'smtp_host', 'smtp_port', 'smtp_tls', 'smtp_auth_user', 'smtp_auth_pass', 'folder_mappings', 'signature', 'signature_enabled', 'categorization_enabled', 'antispam_enabled', 'trusted_authserv_id', 'auto_cc_addresses', 'auto_bcc_addresses', 'notifications_enabled'];
+// What an API token sees of an account (#617): enough to name it, pick a From and draft as the
+// composer does (signature on or off, the automatic Cc and Bcc), and nothing of its settings:
+// no hosts, ports, TLS or login names, signatures, folder mappings or plugin configuration.
+function tokenAccount(row, aliases) {
+  return {
+    id: row.id,
+    name: row.name,
+    sender_name: row.sender_name,
+    email_address: row.email_address,
+    color: row.color,
+    icon: row.icon,
+    enabled: row.enabled,
+    include_in_unified_inbox: row.include_in_unified_inbox,
+    last_sync: row.last_sync,
+    sync_error: row.sync_error,
+    signature_enabled: row.signature_enabled,
+    auto_cc_addresses: row.auto_cc_addresses,
+    auto_bcc_addresses: row.auto_bcc_addresses,
+    aliases: aliases.map(({ id, name, email, reply_to }) => ({ id, name, email, reply_to })),
+  };
+}
+
 function safeAccount(row) {
   const obj = Object.fromEntries(SAFE_FIELDS.map(k => [k, row[k]]));
   // Sanitize on read so legacy values stored before the write-time sanitizer are safe
@@ -91,6 +135,8 @@ router.get('/', async (req, res) => {
     }
   }
 
+  if (req.apiToken) return res.json(result.rows.map(a => tokenAccount(a, aliasMap[a.id] || [])));
+
   // Let plugins re-attach their own account-scoped fields (GTD: gtd_enabled/gtd_folders, no longer
   // columns) so the client sees them as before. Each enrichAccount handler returns a field patch.
   const enriched = await Promise.all(result.rows.map(async (a) => {
@@ -110,15 +156,19 @@ router.get('/', async (req, res) => {
 
 router.post('/', async (req, res) => {
   const {
-    name, sender_name = null, email_address, color = '#6366f1', protocol = 'imap',
+    name, sender_name = null, email_address, color = '#6366f1', icon = null, protocol = 'imap',
     imap_host, imap_port = 993, imap_skip_tls_verify = false,
     smtp_host, smtp_port = 587, smtp_tls = 'STARTTLS',
     auth_user, auth_pass, smtp_auth_user = null, smtp_auth_pass = null,
-    oauth_provider, oauth_access_token, oauth_refresh_token,
     signature = null, signature_enabled = true
   } = req.body;
+  // OAuth fields (provider, tokens, client) are never taken from this body: Microsoft and
+  // Google accounts are created only by the sign-in flows in routes/oauth.js, which check the
+  // provider's identity token. A crafted request here makes a plain password account.
 
   if (!name || !email_address) return res.status(400).json({ error: 'Name and email required' });
+  const { value: iconValue, error: iconError } = normalizeAccountIcon(icon);
+  if (iconError) return res.status(400).json({ error: iconError });
   if (typeof signature_enabled !== 'boolean') return res.status(400).json({ error: 'signature_enabled must be a boolean' });
   if (hasHeaderInjectionChars(name) || hasHeaderInjectionChars(email_address)) {
     return res.status(400).json({ error: 'Name and email address cannot contain control characters' });
@@ -145,16 +195,15 @@ router.post('/', async (req, res) => {
       INSERT INTO email_accounts (
         user_id, name, sender_name, email_address, color, protocol,
         imap_host, imap_port, imap_tls, imap_skip_tls_verify, smtp_host, smtp_port, smtp_tls,
-        auth_user, auth_pass, smtp_auth_user, smtp_auth_pass, oauth_provider, oauth_access_token, oauth_refresh_token,
-        signature, signature_enabled
-      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22)
+        auth_user, auth_pass, smtp_auth_user, smtp_auth_pass,
+        signature, signature_enabled, icon, sort_order
+      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,${NEXT_ACCOUNT_SORT_ORDER})
       RETURNING *
     `, [
       req.session.userId, name, sender_name || null, email_address, color, protocol,
       imap_host, imap_port, Number(imap_port) % 1000 === 993, !!imap_skip_tls_verify, smtp_host, smtp_port, smtp_tls,
       auth_user, encrypt(auth_pass), smtp_auth_user || null, encrypt(smtp_auth_pass) || null,
-      oauth_provider, encrypt(oauth_access_token), encrypt(oauth_refresh_token),
-      sanitizeSignature(signature) || null, signature_enabled !== false
+      sanitizeSignature(signature) || null, signature_enabled !== false, iconValue
     ]);
 
     const account = result.rows[0];
@@ -171,13 +220,48 @@ router.post('/', async (req, res) => {
   }
 });
 
+// The fields an OAuth sign-in owns: the server it was set up with and the passwords it does
+// not use. The settings form does not show them for such an account, and they are ignored here
+// too, so no request can point a Microsoft or Google sign-in at another server. auth_user stays
+// editable: XOAUTH2 logs in as auth_user (or the address), which is how a shared or delegated
+// Microsoft 365 mailbox is opened with one's own sign-in.
+export const OAUTH_OWNED_FIELDS = [
+  'imap_host', 'imap_port', 'imap_tls', 'imap_skip_tls_verify', 'smtp_host', 'smtp_port', 'smtp_tls',
+  'auth_pass', 'smtp_auth_user', 'smtp_auth_pass',
+];
+
+// The sidebar order of all the user's accounts, first to last (#695).
+router.patch('/order', async (req, res) => {
+  const { ids } = req.body || {};
+  if (!Array.isArray(ids) || !ids.length || ids.length > 500 || !ids.every(isUuid)) {
+    return res.status(400).json({ error: 'ids must list your accounts' });
+  }
+  try {
+    if (!(await setAccountOrder(req.session.userId, ids))) {
+      return res.status(409).json({ error: 'ids must list each of your accounts once' });
+    }
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('PATCH /accounts/order error:', err.message);
+    res.status(500).json({ error: 'Failed to reorder accounts' });
+  }
+});
+
 router.put('/:id', async (req, res) => {
   const { id } = req.params;
-  const updates = req.body;
+  const updates = { ...req.body };
 
-  // Verify ownership.
-  const check = await query('SELECT id FROM email_accounts WHERE id = $1 AND user_id = $2', [id, req.session.userId]);
-  if (!check.rows.length) return res.status(404).json({ error: 'Account not found' });
+  // Verify ownership. The connection/credential columns come along so a reconnect can be decided
+  // by whether one actually changed, not merely by its presence in the posted form (see below).
+  const owned = await findOwnedAccount(req.session.userId, id, {
+    columns: 'id, oauth_provider, enabled, auth_user, imap_host, imap_port, imap_tls, imap_skip_tls_verify',
+  });
+  if (!owned) return res.status(404).json({ error: 'Account not found' });
+  if (owned.oauth_provider) {
+    for (const field of OAUTH_OWNED_FIELDS) delete updates[field];
+    // An empty mailbox is not a login: ignored, the stored one stays.
+    if ('auth_user' in updates && !String(updates.auth_user ?? '').trim()) delete updates.auth_user;
+  }
 
   if ('name' in updates && hasHeaderInjectionChars(updates.name)) {
     return res.status(400).json({ error: 'Name cannot contain control characters' });
@@ -187,6 +271,11 @@ router.put('/:id', async (req, res) => {
   }
   if ('signature_enabled' in updates && typeof updates.signature_enabled !== 'boolean') {
     return res.status(400).json({ error: 'signature_enabled must be a boolean' });
+  }
+  if ('icon' in updates) {
+    const { value, error } = normalizeAccountIcon(updates.icon);
+    if (error) return res.status(400).json({ error });
+    updates.icon = value;
   }
   const policy = await getConnectionPolicy();
 
@@ -316,15 +405,24 @@ router.put('/:id', async (req, res) => {
   // are the connection/credential/host fields; a plugin can also require a reconnect for its own
   // field change (GTD: a gtd_enabled toggle re-arms the tick, a folder remap backfills the newly
   // designated folder) via validateAccountSettings' requiresReconnect.
+  // Reconnect only when a connection/credential field actually CHANGES — not merely when the
+  // settings form re-sends its current value. The form posts the whole account on every save, so
+  // treating "field present in updates" as "field changed" reconnected the live IMAP connection
+  // on any edit (toggling notifications, changing a colour). An unnecessary reconnect is wasteful
+  // and, on providers that throttle logins (web.de, GMX), can briefly drop the account.
+  // auth_pass is compared by presence, not value: it is encrypted at rest and only ever sent when
+  // the user typed a new password. imap_port is coerced because the form may send it as a string.
+  const changed = (field) => field in updates && updates[field] !== owned[field];
+  const portChanged = 'imap_port' in updates && Number(updates.imap_port) !== Number(owned.imap_port);
   const isDisabling = 'enabled' in updates && !updates.enabled;
   const needsReconnect = !isDisabling && (
-    'enabled' in updates ||
-    'auth_user' in updates ||
+    changed('enabled') ||
+    changed('auth_user') ||
     'auth_pass' in updates ||
-    'imap_host' in updates ||
-    'imap_port' in updates ||
-    'imap_tls' in updates ||
-    'imap_skip_tls_verify' in updates ||
+    changed('imap_host') ||
+    portChanged ||
+    changed('imap_tls') ||
+    changed('imap_skip_tls_verify') ||
     pluginRequiresReconnect
   );
 
@@ -350,8 +448,7 @@ router.put('/:id', async (req, res) => {
 router.delete('/:id', async (req, res) => {
   try {
     const { id } = req.params;
-    const check = await query('SELECT id FROM email_accounts WHERE id = $1 AND user_id = $2', [id, req.session.userId]);
-    if (!check.rows.length) return res.status(404).json({ error: 'Account not found' });
+    if (!(await findOwnedAccount(req.session.userId, id, { columns: 'id' }))) return res.status(404).json({ error: 'Account not found' });
 
     // Delete from DB first (cascades to messages and folders immediately).
     // Disconnect IMAP afterward — fire-and-forget so a slow server logout
@@ -369,14 +466,22 @@ router.delete('/:id', async (req, res) => {
 
 router.post('/:id/reconnect', async (req, res) => {
   const { id } = req.params;
-  const result = await query('SELECT * FROM email_accounts WHERE id = $1 AND user_id = $2', [id, req.session.userId]);
-  if (!result.rows.length) return res.status(404).json({ error: 'Account not found' });
+  const account = await findOwnedAccount(req.session.userId, id);
+  if (!account) return res.status(404).json({ error: 'Account not found' });
 
   // An explicit Reconnect is a human saying "try now", so drop any backoff first. Auth
   // failures back off for up to six hours, and without this the button would answer
   // { ok: true } while connectAccount early-returned on the cooldown: a silent no-op.
   imapManager.clearConnectCooldown(id);
-  imapManager.connectAccount(result.rows[0]).catch(console.error);
+  // ?wait=1 answers with how the attempt went (bounded), for a "Try again" that has to say
+  // whether it worked; without it the reconnect runs in the background as before. The old
+  // error is forgotten first: connectAccount returns false at once when another connect is
+  // already running, and that must read as "still connecting", not as the previous failure.
+  if (req.query.wait) await imapManager.forgetAccountError?.(id, req.session.userId);
+  const connecting = imapManager.connectAccount(account).catch((err) => { console.error(err); return false; });
+  if (req.query.wait) {
+    return res.json({ ok: true, ...(await reportConnect(connecting, id, { isConnected: () => !!imapManager.isConnected?.(id) })) });
+  }
   res.json({ ok: true });
 });
 
@@ -384,8 +489,7 @@ router.post('/:id/reconnect', async (req, res) => {
 
 router.get('/:id/aliases', async (req, res) => {
   const { id } = req.params;
-  const check = await query('SELECT id FROM email_accounts WHERE id = $1 AND user_id = $2', [id, req.session.userId]);
-  if (!check.rows.length) return res.status(404).json({ error: 'Account not found' });
+  if (!(await findOwnedAccount(req.session.userId, id, { columns: 'id' }))) return res.status(404).json({ error: 'Account not found' });
 
   const result = await query(
     'SELECT id, account_id, name, email, reply_to, signature, created_at FROM account_aliases WHERE account_id = $1 ORDER BY created_at',
@@ -405,8 +509,7 @@ router.post('/:id/aliases', async (req, res) => {
     return res.status(400).json({ error: 'Fields cannot contain control characters' });
   }
 
-  const check = await query('SELECT id FROM email_accounts WHERE id = $1 AND user_id = $2', [id, req.session.userId]);
-  if (!check.rows.length) return res.status(404).json({ error: 'Account not found' });
+  if (!(await findOwnedAccount(req.session.userId, id, { columns: 'id' }))) return res.status(404).json({ error: 'Account not found' });
 
   const result = await query(
     'INSERT INTO account_aliases (account_id, name, email, reply_to, signature) VALUES ($1, $2, $3, $4, $5) RETURNING *',
@@ -424,42 +527,31 @@ router.put('/:id/aliases/:aliasId', async (req, res) => {
     return res.status(400).json({ error: 'Fields cannot contain control characters' });
   }
 
-  const check = await query(
-    `SELECT a.id, a.account_id FROM account_aliases a
-     JOIN email_accounts e ON a.account_id = e.id
-     WHERE a.id = $1 AND e.user_id = $2 AND e.id = $3`,
-    [aliasId, req.session.userId, id]
-  );
-  if (!check.rows.length) return res.status(404).json({ error: 'Alias not found' });
+  const alias = await findOwnedAlias(req.session.userId, id, aliasId);
+  if (!alias) return res.status(404).json({ error: 'Alias not found' });
 
   const result = await query(
     'UPDATE account_aliases SET name = $1, email = $2, reply_to = $3, signature = $4 WHERE id = $5 RETURNING *',
     [name, email, reply_to || null, sanitizeSignature(signature) || null, aliasId]
   );
-  pluginRegistry.runHook('onAccountIdentityChanged', { accountId: check.rows[0].account_id }).catch(err => console.warn('onAccountIdentityChanged hook failed:', err.message));
+  pluginRegistry.runHook('onAccountIdentityChanged', { accountId: alias.account_id }).catch(err => console.warn('onAccountIdentityChanged hook failed:', err.message));
   res.json(result.rows[0]);
 });
 
 router.delete('/:id/aliases/:aliasId', async (req, res) => {
   const { id, aliasId } = req.params;
 
-  const check = await query(
-    `SELECT a.id, a.account_id FROM account_aliases a
-     JOIN email_accounts e ON a.account_id = e.id
-     WHERE a.id = $1 AND e.user_id = $2 AND e.id = $3`,
-    [aliasId, req.session.userId, id]
-  );
-  if (!check.rows.length) return res.status(404).json({ error: 'Alias not found' });
+  const alias = await findOwnedAlias(req.session.userId, id, aliasId);
+  if (!alias) return res.status(404).json({ error: 'Alias not found' });
 
   await query('DELETE FROM account_aliases WHERE id = $1', [aliasId]);
-  pluginRegistry.runHook('onAccountIdentityChanged', { accountId: check.rows[0].account_id }).catch(err => console.warn('onAccountIdentityChanged hook failed:', err.message));
+  pluginRegistry.runHook('onAccountIdentityChanged', { accountId: alias.account_id }).catch(err => console.warn('onAccountIdentityChanged hook failed:', err.message));
   res.json({ ok: true });
 });
 
 router.get('/:id/folders', async (req, res) => {
   const { id } = req.params;
-  const check = await query('SELECT id FROM email_accounts WHERE id = $1 AND user_id = $2', [id, req.session.userId]);
-  if (!check.rows.length) return res.status(404).json({ error: 'Account not found' });
+  if (!(await findOwnedAccount(req.session.userId, id, { columns: 'id' }))) return res.status(404).json({ error: 'Account not found' });
 
   const result = await query(
     'SELECT * FROM folders WHERE account_id = $1 ORDER BY path',
@@ -472,13 +564,8 @@ router.get('/:id/folders', async (req, res) => {
 
 router.post('/:id/reindex', async (req, res) => {
   try {
-    const result = await query(
-      "SELECT * FROM email_accounts WHERE id = $1 AND user_id = $2 AND enabled = true AND protocol = 'imap'",
-      [req.params.id, req.session.userId]
-    );
-    if (!result.rows.length) return res.status(404).json({ error: 'Account not found' });
-
-    const account = result.rows[0];
+    const account = await findOwnedAccount(req.session.userId, req.params.id, { enabled: true, protocol: 'imap' });
+    if (!account) return res.status(404).json({ error: 'Account not found' });
     const alreadyRunning = imapManager.backfillAllRunning.has(account.id);
     if (!alreadyRunning) {
       imapManager.backfillAllFolders(account).catch(err =>

@@ -66,6 +66,10 @@ public class MailFlowNativePlugin extends Plugin {
     private static final String TAG = "MailFlowUpdater";
     private static final String CHANNEL_NEW_MAIL = "mailflow_new_mail";
     private static final String CHANNEL_UPDATES = "mailflow_updates";
+    private static final String CHANNEL_CONNECTION = "mailflow_connection";
+    // Tagged, so the id cannot collide with the random new-mail ids or 1002.
+    private static final String TAG_CLIENT_CERT_MISSING = "client_certificate_missing";
+    private static final int ID_CLIENT_CERT_MISSING = 1004;
     private static final String PREFS_NAME = "mailflow-native";
     private static final String PREF_HOST = "host";
     private static final String PREF_INTENT_SECRET = "intent_secret";
@@ -73,7 +77,10 @@ public class MailFlowNativePlugin extends Plugin {
     private static final String PREF_UPDATE_VERSION = "update_version";
     private static final String PREF_UPDATE_RELEASE_NAME = "update_release_name";
     private static final String PREF_UPDATE_DIGEST = "update_digest";
-    private static final String SETUP_URL = "file:///android_asset/public/index.html";
+    // Served by Capacitor's local server (bridge.getLocalUrl()), as on first launch: a file:// copy
+    // of the setup page has no Capacitor bridge, so a host entered there was opened in the
+    // browser and never saved.
+    private static final String SETUP_PATH = "/index.html";
     private static final String UPDATE_RELEASE_URL = "https://api.github.com/repos/maathimself/mailflow/releases/latest";
     
     /* Old dev fork url
@@ -94,8 +101,18 @@ public class MailFlowNativePlugin extends Plugin {
     public void load() {
         instance = this;
         createNotificationChannel(getContext());
+        if (!BuildConfig.SELF_UPDATE) return;
         restoreDownloadedUpdateState();
         checkForUpdatesInBackground(false, null);
+    }
+
+    // The Google Play build is updated by Play and must not fetch or install APKs itself.
+    private static JSObject storeManagedUpdateResult() {
+        JSObject result = new JSObject();
+        result.put("updateAvailable", false);
+        result.put("installed", false);
+        result.put("reason", "store-managed");
+        return result;
     }
 
     @PluginMethod
@@ -111,7 +128,7 @@ public class MailFlowNativePlugin extends Plugin {
         String normalizedHost = normalizeHost(host);
 
         if (normalizedHost == null) {
-            call.reject("Public MailFlow hosts must use https://. HTTP is allowed only for localhost and private IP addresses.");
+            call.reject("Public MailFlow hosts must use https://. HTTP is allowed only for localhost, private IP addresses and Tailscale (100.64.0.0/10) addresses.");
             return;
         }
 
@@ -135,24 +152,58 @@ public class MailFlowNativePlugin extends Plugin {
 
     private void persistHost(PluginCall call, String normalizedHost) {
         getPrefs(getContext()).edit().putString(PREF_HOST, normalizedHost).apply();
-        if (getActivity() instanceof MainActivity) {
-            ((MainActivity) getActivity()).configureNativeMessageBridge(normalizedHost);
-        }
         MailFlowBackgroundSync.schedule(getContext());
 
+        boolean opensHost = getActivity() instanceof MainActivity;
         JSObject result = new JSObject();
         result.put("host", normalizedHost);
+        result.put("navigating", opensHost);
         call.resolve(result);
+
+        // The app opens the host itself rather than leaving it to the setup page (#621). Adding
+        // the bridge's WebMessageListener to the WebView while the setup page is open stops
+        // Capacitor's replies to that page on newer WebView builds (145 on Android 17), so the
+        // setup page never heard back from saveHost and stayed put. Whether or not the reply
+        // above arrives, the host loads, with the listener in place for it.
+        if (opensHost) {
+            MainActivity activity = (MainActivity) getActivity();
+            activity.runOnUiThread(() -> activity.openConfiguredHost(normalizedHost));
+        }
     }
 
     @PluginMethod
     public void resetHost(PluginCall call) {
         getPrefs(getContext()).edit().remove(PREF_HOST).apply();
-        if (getActivity() instanceof MainActivity) {
-            ((MainActivity) getActivity()).configureNativeMessageBridge(null);
-        }
-        getActivity().runOnUiThread(() -> getBridge().getWebView().loadUrl(SETUP_URL));
+        MailFlowClientCertificate.clear(getContext());
+        getActivity().runOnUiThread(() -> {
+            WebView.clearClientCertPreferences(null);
+            if (getActivity() instanceof MainActivity) {
+                ((MainActivity) getActivity()).configureNativeMessageBridge(null);
+            }
+            getBridge().getWebView().loadUrl(getBridge().getLocalUrl() + SETUP_PATH);
+        });
         call.resolve();
+    }
+
+    @PluginMethod
+    public void openOidcLogout(PluginCall call) {
+        call.resolve(openOidcLogout(call.getString("url", "")));
+    }
+
+    private JSObject openOidcLogout(String url) {
+        JSObject result = new JSObject();
+        String host = getSavedHost(getContext());
+        Uri target = Uri.parse(url);
+        if (host == null || target.getHost() == null
+            || !("https".equalsIgnoreCase(target.getScheme()) || "http".equalsIgnoreCase(target.getScheme()))
+            || !(getActivity() instanceof MainActivity) || getActivity().isFinishing()) {
+            result.put("handled", false);
+            return result;
+        }
+        MainActivity activity = (MainActivity) getActivity();
+        activity.runOnUiThread(() -> MailFlowOidcLogin.open(activity, getBridge().getWebView(), host, url, true));
+        result.put("handled", true);
+        return result;
     }
 
     @PluginMethod
@@ -167,6 +218,10 @@ public class MailFlowNativePlugin extends Plugin {
 
     @PluginMethod
     public void checkForUpdates(PluginCall call) {
+        if (!BuildConfig.SELF_UPDATE) {
+            call.resolve(storeManagedUpdateResult());
+            return;
+        }
         checkForUpdatesInBackground(Boolean.TRUE.equals(call.getBoolean("verbose")), call);
     }
 
@@ -243,12 +298,20 @@ public class MailFlowNativePlugin extends Plugin {
 
     @PluginMethod
     public void installDownloadedUpdate(PluginCall call) {
+        if (!BuildConfig.SELF_UPDATE) {
+            call.resolve(storeManagedUpdateResult());
+            return;
+        }
         JSObject result = showUpdateReadyDialog();
         call.resolve(result);
     }
 
     @PluginMethod
     public void openDownloadedUpdate(PluginCall call) {
+        if (!BuildConfig.SELF_UPDATE) {
+            call.resolve(storeManagedUpdateResult());
+            return;
+        }
         JSObject result = showUpdateReadyDialog();
         call.resolve(result);
     }
@@ -368,6 +431,40 @@ public class MailFlowNativePlugin extends Plugin {
         } catch (SecurityException ignored) {}
     }
 
+    // Posted from a worker, which can run before the plugin has loaded in this process, so the
+    // channel is ensured here. The caller sets its flag whether or not this can post.
+    static void postClientCertificateMissingNotification(Context context) {
+        if (!hasNotificationPermission(context)) return;
+        createNotificationChannel(context);
+
+        Intent openIntent = new Intent(context, MainActivity.class);
+        openIntent.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        PendingIntent openPendingIntent = PendingIntent.getActivity(
+            context,
+            ID_CLIENT_CERT_MISSING,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+        );
+
+        String body = "The client certificate for your MailFlow server is missing. Open MailFlow to choose one.";
+        NotificationCompat.Builder builder = new NotificationCompat.Builder(context, CHANNEL_CONNECTION)
+            .setSmallIcon(R.mipmap.ic_launcher)
+            .setContentTitle("MailFlow can't reach your server")
+            .setContentText(body)
+            .setStyle(new NotificationCompat.BigTextStyle().bigText(body))
+            .setContentIntent(openPendingIntent)
+            .setAutoCancel(true)
+            .setPriority(NotificationCompat.PRIORITY_DEFAULT);
+
+        try {
+            NotificationManagerCompat.from(context).notify(TAG_CLIENT_CERT_MISSING, ID_CLIENT_CERT_MISSING, builder.build());
+        } catch (SecurityException ignored) {}
+    }
+
+    static void cancelClientCertificateMissingNotification(Context context) {
+        NotificationManagerCompat.from(context).cancel(TAG_CLIENT_CERT_MISSING, ID_CLIENT_CERT_MISSING);
+    }
+
     private static PendingIntent messageActionPendingIntent(Context context, int notificationId, String action, String messageId, String accountId, String folder, JSObject message) {
         boolean backgroundAction = ACTION_DELETE_MESSAGE.equals(action) || ACTION_STAR_MESSAGE.equals(action);
         Intent intent = new Intent(
@@ -453,7 +550,8 @@ public class MailFlowNativePlugin extends Plugin {
     static void injectPendingActions(WebView webView, Context context) {
         if (webView == null || context == null || !isConfiguredHost(context, webView.getUrl())) return;
 
-        injectCapacitorCompat(webView);
+        String host = getSavedHost(context);
+        injectCapacitorCompat(webView, host);
 
         List<JSObject> actions;
         synchronized (pendingActions) {
@@ -482,10 +580,10 @@ public class MailFlowNativePlugin extends Plugin {
             + "}"
             + "})( " + actionJson + " );";
 
-        webView.post(() -> webView.evaluateJavascript(script, null));
+        evaluateOnHost(webView, host, script);
     }
 
-    static void injectCapacitorCompat(WebView webView) {
+    static void injectCapacitorCompat(WebView webView, String host) {
         if (webView == null) return;
 
         String script = "(function(){try{"
@@ -508,12 +606,19 @@ public class MailFlowNativePlugin extends Plugin {
             + "var call=function(method,args,fallback){var p=plugin();if(!p||typeof p[method]!=='function')return Promise.resolve(fallback||null);return p[method](args||{}).catch(function(){return fallback||null;});};"
             + "window.mailflowNative=window.mailflowNative||{};"
             + "window.mailflowNative.platform='android';"
+            + "window.mailflowNative.openOidcLogout=function(url){return nativeCall('openOidcLogout',{url:url},{handled:false});};"
             + "window.mailflowNative.updates=window.mailflowNative.updates||{};"
             + "window.mailflowNative.updates.check=function(verbose){return call('checkForUpdates',{verbose:!!verbose});};"
             + "window.mailflowNative.updates.installDownloaded=function(){return nativeCall('installDownloadedUpdate',{},null).then(function(result){return result||call('installDownloadedUpdate',{}, {installed:false,reason:'unavailable'});});};"
             + "window.mailflowNative.updates.installAuto=window.mailflowNative.updates.installDownloaded;"
             + "window.mailflowNative.updates.openDownload=function(){return call('openDownloadedUpdate',{});};"
             + "window.mailflowNative.updates.onStatus=function(callback){if(typeof callback!=='function')return function(){};var handler=function(event){callback(event.detail);};window.addEventListener('mailflow:update-status',handler);return function(){window.removeEventListener('mailflow:update-status',handler);};};"
+            + "if(androidBridge&&typeof androidBridge.postMessage==='function'){window.mailflowNative.downloads={"
+            + "begin:function(a){return nativeCall('downloadBegin',a,null);},"
+            + "chunk:function(a){return nativeCall('downloadChunk',a,null);},"
+            + "finish:function(a){return nativeCall('downloadFinish',a,null);},"
+            + "cancel:function(a){return nativeCall('downloadCancel',a,null);},"
+            + "print:function(a){return nativeCall('downloadPrint',a,null);}};}"
             + "window.mailflowNative.notifications=window.mailflowNative.notifications||{};"
             + "window.mailflowNative.notifications.showNewMail=function(notification){return nativeCall('showNewMail',notification||{},null).then(function(result){return result||call('showNewMail',notification||{});});};"
             + "window.mailflowNative.notifications.checkPermission=function(){return call('checkNotificationPermission',{},{}).then(function(result){return result&&result.permission||'default';});};"
@@ -521,7 +626,16 @@ public class MailFlowNativePlugin extends Plugin {
             + "window.mailflowNative.notifications.openSettings=function(){return call('openNotificationSettings',{});};"
             + "}catch(e){}})();";
 
-        webView.post(() -> webView.evaluateJavascript(script, null));
+        evaluateOnHost(webView, host, script);
+    }
+
+    // Scripts for the MailFlow host run only if the host's page is still the one showing when they
+    // arrive. A load that fails (an untrusted certificate, say) leaves the setup page in place, and
+    // the bridge stubs injected there hid its saveHost and getHost (#776).
+    private static void evaluateOnHost(WebView webView, String host, String script) {
+        String guarded = NativeSecurity.hostGuardedScript(host, script);
+        if (guarded == null) return;
+        webView.post(() -> webView.evaluateJavascript(guarded, null));
     }
 
     static void sendOpenMessageAction(Intent intent) {
@@ -597,13 +711,13 @@ public class MailFlowNativePlugin extends Plugin {
     }
 
     static void installDownloadedUpdateFromIntent() {
-        if (instance != null) {
+        if (BuildConfig.SELF_UPDATE && instance != null) {
             instance.showUpdateReadyDialog();
         }
     }
 
     static void resumePendingUpdateInstall() {
-        if (instance != null) {
+        if (BuildConfig.SELF_UPDATE && instance != null) {
             instance.continuePendingUpdateInstall();
         }
     }
@@ -711,7 +825,7 @@ public class MailFlowNativePlugin extends Plugin {
         return NativeSecurity.normalizeHost(host);
     }
 
-    private static SharedPreferences getPrefs(Context context) {
+    static SharedPreferences getPrefs(Context context) {
         return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
     }
 
@@ -1192,13 +1306,23 @@ public class MailFlowNativePlugin extends Plugin {
         if (manager != null) {
             manager.createNotificationChannel(channel);
 
-            NotificationChannel updatesChannel = new NotificationChannel(
-                CHANNEL_UPDATES,
-                "Updates",
+            if (BuildConfig.SELF_UPDATE) {
+                NotificationChannel updatesChannel = new NotificationChannel(
+                    CHANNEL_UPDATES,
+                    "Updates",
+                    NotificationManager.IMPORTANCE_DEFAULT
+                );
+                updatesChannel.setDescription("MailFlow app update notifications.");
+                manager.createNotificationChannel(updatesChannel);
+            }
+
+            NotificationChannel connectionChannel = new NotificationChannel(
+                CHANNEL_CONNECTION,
+                "Connection problems",
                 NotificationManager.IMPORTANCE_DEFAULT
             );
-            updatesChannel.setDescription("MailFlow app update notifications.");
-            manager.createNotificationChannel(updatesChannel);
+            connectionChannel.setDescription("Problems reaching your MailFlow server, such as a missing client certificate.");
+            manager.createNotificationChannel(connectionChannel);
         }
     }
 
@@ -1211,7 +1335,7 @@ public class MailFlowNativePlugin extends Plugin {
         return hasNotificationPermission(getContext());
     }
 
-    private static boolean hasNotificationPermission(Context context) {
+    static boolean hasNotificationPermission(Context context) {
         if (!NotificationManagerCompat.from(context).areNotificationsEnabled()) {
             return false;
         }
@@ -1241,6 +1365,13 @@ public class MailFlowNativePlugin extends Plugin {
     }
 
     static JSObject handleNativeBridgeRequest(Context context, String method, JSONObject args) throws JSONException {
+        // Saving a file the page fetched (#857); see MailFlowDownloads.
+        if ("downloadBegin".equals(method)) return MailFlowDownloads.begin(context, args);
+        if ("downloadChunk".equals(method)) return MailFlowDownloads.chunk(context, args);
+        if ("downloadFinish".equals(method)) return MailFlowDownloads.finish(context, args);
+        if ("downloadCancel".equals(method)) return MailFlowDownloads.cancel(context, args);
+        if ("downloadPrint".equals(method)) return MailFlowDownloads.print(context, args);
+
         if ("showNewMail".equals(method)) {
             JSONObject notification = args == null ? new JSONObject() : args;
             JSONObject messageObject = notification.optJSONObject("message");
@@ -1257,6 +1388,10 @@ public class MailFlowNativePlugin extends Plugin {
             JSObject result = new JSObject();
             result.put("shown", true);
             return result;
+        }
+
+        if ("openOidcLogout".equals(method) && instance != null) {
+            return instance.openOidcLogout(args == null ? "" : args.optString("url", ""));
         }
 
         if ("installDownloadedUpdate".equals(method) && instance != null) {

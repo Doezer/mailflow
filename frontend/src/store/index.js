@@ -1,8 +1,11 @@
 import { create } from 'zustand';
 import { resolveConversationMode, groupsMessageList, conversationModeTransition, isConversationMode } from '../utils/conversationMode.js';
+import { applyMessageUpdate } from '../utils/readState.js';
 import { api } from '../utils/api.js';
-import { mergeCountSnapshots, adjustCountPending, expireCountPending, settleCountPending, displayCountSnapshot, mergeFolderSnapshots } from '../utils/countSnapshots.js';
+import { signOut as signOutAndLeave } from '../utils/signOut.js';
+import { mergeCountSnapshots, adjustCountPending, expireCountPending, nextCountDeadline, settleCountPending, displayCountSnapshot, mergeFolderSnapshots } from '../utils/countSnapshots.js';
 import { resolveSelectedAccount, pruneFolders } from '../utils/accountScope.js';
+import { UNDO_COMMIT_DELAY_MS } from '../utils/undoableAction.js';
 import { aiRuns } from '../utils/aiRunRegistry.js';
 import { applyTheme, applyCustomCss, getInitialTheme } from '../themes.js';
 import { applyFontSet, applyFontSize, effectiveFontSet, isRetroFont, THEME_FONT } from '../fonts.js';
@@ -28,6 +31,9 @@ import {
 import { removeThreadCacheEntry } from '../utils/threadedArchive.js';
 import i18n, { initialLanguage } from '../i18n.js';
 import { createPrefSaveQueue } from '../utils/prefSaveQueue.js';
+import { compareListOrder, isDefaultListOrder, listOrderFor, listSortKey } from '../utils/listSort.js';
+import { isThreadedList, listRowKey, uniqueListRows } from '../utils/listRows.js';
+import { isRoleView } from '../utils/roleViews.js';
 
 // Accumulate rapid preference changes and flush at most once per second. The queue itself
 // lives in prefSaveQueue.js so its behaviour is testable without a network or a DOM.
@@ -88,20 +94,76 @@ function readGtdCollapsedSections() {
 }
 
 let pendingCountTimer;
+
+// Puts the composer's state away on the server (see lockCompose). Until that succeeds the page
+// keeps it, so it is retried while the screen stays locked: offline at lock time (a laptop just
+// woken, a dropped VPN), the page would otherwise hold it for a forged unlock answer to show.
+const STASH_RETRY_MS = [2000, 5000, 15000, 30000, 60000];
+function uploadLockCompose(get, set, token, data, attempt = 0) {
+  const pending = () => { const s = get(); return s.isLocked && s.lockCompose?.token === token && s.lockCompose.data !== undefined; };
+  api.putComposeStash(token, data).then(() => {
+    // Stored: drop the page's copy, unless the composer already came back.
+    set(state => state.lockCompose?.token === token ? { lockCompose: { ...state.lockCompose, data: undefined } } : {});
+  }).catch((err) => {
+    // Refused for good (too large, malformed): kept in memory, and the composer comes back from
+    // there, as before. Otherwise try again while it is still waiting.
+    const status = err?.status;
+    if (status && status >= 400 && status < 500 && status !== 408 && status !== 429) return;
+    setTimeout(() => { if (pending()) uploadLockCompose(get, set, token, data, attempt + 1); },
+      STASH_RETRY_MS[Math.min(attempt, STASH_RETRY_MS.length - 1)]);
+  });
+}
+
+function randomStashToken() {
+  const bytes = new Uint8Array(24);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, b => b.toString(36).padStart(2, '0')).join('').slice(0, 40);
+}
+
+// The Scheduled view's state (#543), cleared with the user's other mail state on a sign-out or
+// a lock: subjects and recipients are the user's content.
+const SCHEDULED_RESET = {
+  scheduledCount: 0, scheduledAttention: 0, scheduledList: null, scheduledSummaries: {}, scheduledHighlight: null,
+};
+// Looks at the optimistic windows at their next deadline (utils/countSnapshots.js): retires the
+// ones that are done and asks the server for its count again, which is what settles the rest. A
+// window the server has not counted since its change is held past its backstop, so this keeps
+// asking every PENDING_COUNT_MS until a count comes back or the hold ends.
 function expirePendingCounts() {
   clearTimeout(pendingCountTimer);
-  const deadlines = Object.values(useStore.getState().pendingCounts).map(p => p.expiresAt);
-  if (!deadlines.length) { pendingCountTimer = null; return; }
+  const deadline = nextCountDeadline(useStore.getState().pendingCounts);
+  if (deadline == null) { pendingCountTimer = null; return; }
   pendingCountTimer = setTimeout(() => {
     pendingCountTimer = null;
     const state = useStore.getState();
     if (state.isLocked) return;
-    const pending = expireCountPending(state.pendingCounts);
+    const pending = expireCountPending(state.pendingCounts, Date.now(), state.serverUnreadCounts);
     useStore.setState({ pendingCounts: pending,
       unreadCounts: displayCountSnapshot(state.serverUnreadCounts, pending, state.accounts) });
     if (Object.keys(pending).length) expirePendingCounts();
     window.dispatchEvent(new CustomEvent('mailflow:counts_refresh'));
-  }, Math.max(1, Math.min(...deadlines) - Date.now()));
+  }, Math.max(1, deadline - Date.now()));
+}
+
+// The list a message was taken out of, by id, until it is put back (#630). An Undo, or a failed
+// request, puts messages back into whatever list is showing; after the reader moved to another
+// folder or account, that put them into a list they don't belong to. They are put back only while
+// the list they left is still the one showing; otherwise that list loads them again when reopened.
+const removedFromView = new Map();
+const listViewOf = state => JSON.stringify([state.selectedAccountId ?? null, state.selectedFolder ?? null,
+  String(state.searchQuery || '').trim(), Boolean(state.searchAllFolders), state.activeGtdTab ?? null, Boolean(state.threadedView),
+  listOrderFor(state.listSort, state.selectedAccountId, state.selectedFolder), state.listFilter ?? null]);
+// The rows the list showed, as it showed them, by id, until they are put back. A conversation
+// acted on as a whole is put back message by message from the pane's copies, which carry no
+// conversation counts and include the reader's own replies; a list of conversations takes back the
+// row it showed (restoreMessages).
+const removedListedRows = new Map();
+function noteRemoved(state, ids) {
+  if (removedFromView.size > 5000) removedFromView.clear();
+  if (removedListedRows.size > 5000) removedListedRows.clear();
+  const view = listViewOf(state);
+  for (const id of ids) removedFromView.set(id, view);
+  for (const m of state.messages) if (ids.has(m.id)) removedListedRows.set(m.id, m);
 }
 
 export const useStore = create((set, get) => ({
@@ -118,9 +180,7 @@ export const useStore = create((set, get) => ({
       // run that outlived a logout would finish and write the previous user's result into this
       // device's cache, under their message id, for whoever signs in next.
       aiRuns.abortAll();
-      // The message remembered for the lock screen is the leaving user's too. After a lockout,
-      // App.jsx clears the lock right after it clears the user, and setLocked(false) would
-      // restore that message for whoever signs in next.
+      // The message remembered for the lock screen is the leaving user's too.
       if (get().user) localStorage.removeItem('mailflow_locked_message');
     }
     set(state => ({
@@ -128,6 +188,8 @@ export const useStore = create((set, get) => ({
       ...(state.user?.id !== user?.id ? {
         serverUnreadCounts: { total: 0, byAccount: {}, snapshots: {} }, pendingCounts: {},
         unreadCounts: { total: 0, byAccount: {}, snapshots: {}, complete: false },
+        snoozedCount: 0,
+        ...SCHEDULED_RESET,
         senderFaviconsLoaded: false,
         senderFavicons: false,
         senderFaviconsSaving: false,
@@ -143,19 +205,43 @@ export const useStore = create((set, get) => ({
         threadMessages: {}, expandedThreadId: null,
         accounts: [], accountsReady: false, folders: {},
         notifications: [], backfillProgress: {},
-        gtdSections: null, categoryCounts: {}, activeGtdTab: null,
+        gtdSections: null, categoryCounts: {}, categoryTotals: {}, activeGtdTab: null,
         // Reply-draft lookups and handoffs still in flight stop on the user id, so the
         // revision need not move.
         replyDrafts: {},
-        composing: false, composeData: null, prepareComposeSwitch: null, messageWindows: [],
-        enabledPlugins: [], autoLockMinutes: 0, blockRemoteImages: true,
+        composing: false, composeData: null, prepareComposeSwitch: null, messageWindows: [], lockCompose: null,
+        enabledPlugins: [], autoLockMinutes: 0, sessionDays: 0, blockRemoteImages: true,
         imageWhitelist: { addresses: [], domains: [] }, shortcuts: {}, aiActions: null,
         hiddenFolders: {}, categorizationEnabled: false, gtdPetSlug: null,
-        autoOpenReplyDrafts: false, afterRemove: 'next',
+        autoOpenReplyDrafts: false, afterRemove: 'next', darkEmailBodies: true, autosaveDrafts: true,
+        // Undo Send (#769): the next user on this browser must not inherit a previous user's Off.
+        undoSendSeconds: 10,
+        // Folder shortcuts name the previous user's accounts and folders. Left in place, the
+        // next user's first favorite saved them into that user's own preferences.
+        favoriteFolders: [], recentFolders: [], defaultSender: '', listSort: {},
+        collapsedFolders: [], expandedAccounts: {},
       } : {}),
     }));
   },
   updateUser: (updates) => set(state => ({ user: state.user ? { ...state.user, ...updates } : state.user })),
+  // The sidebar and the lock screen sign out here, through the shared helper (#523, #310).
+  signOut: async () => {
+    // Before the request, not after it: if the page reloads while the request is out and the
+    // server did sign out, the next load clears the lock with no user signed in, which reopens
+    // this message for whoever signs in next.
+    localStorage.removeItem('mailflow_locked_message');
+    let loggedOut = false;
+    await signOutAndLeave({
+      setUser: get().setUser,
+      logout: async () => { const res = await api.logout(); loggedOut = true; return res; },
+      navigate: (url) => {
+        // If the sign-out failed, the session may still be alive, and unlocked if the lock
+        // request failed too. Keep the lock then, so the next load sends it again.
+        if (loggedOut) get().setLocked(false);
+        window.location.href = url;
+      },
+    });
+  },
 
   // Plugin activation — the per-user set of activated plugin ids (users.preferences.enabledPlugins).
   // Hydrated in loadPreferences and mutated only via setPluginActivated (the Plugins settings
@@ -183,6 +269,19 @@ export const useStore = create((set, get) => ({
   isLocked: localStorage.getItem('mailflow_locked') === '1',
   setLocked: (locked) => {
     if (locked) {
+      // The lock screen replaces the mail view, and with it an open composer: this lets the
+      // composer hand what it holds to keepComposeForLock first, so it reopens with it on unlock.
+      if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent('mailflow:will-lock'));
+      // The open composer's state (just handed over by mailflow:will-lock) goes to the server, and
+      // the page keeps only a token for it. A lock that repeats (a 423 while already locked) finds
+      // it already put away.
+      const { composing, composeData, composeSession, lockCompose } = get();
+      if (composing && !lockCompose) {
+        const token = randomStashToken();
+        const kept = { token, session: composeSession, data: composeData ?? null, patch: null };
+        set({ lockCompose: kept, composeData: null });
+        uploadLockCompose(get, set, token, kept.data);
+      }
       const { selectedMessageId } = get();
       if (selectedMessageId) localStorage.setItem('mailflow_locked_message', selectedMessageId);
       localStorage.setItem('mailflow_locked', '1');
@@ -198,23 +297,89 @@ export const useStore = create((set, get) => ({
         accounts: [], accountsReady: false,
         folders: {}, selectedMessageId: null,
         unreadCounts: { total: 0, byAccount: {} },
+        snoozedCount: 0,
+        ...SCHEDULED_RESET,
         notifications: [], threadMessages: {}, expandedThreadId: null,
         backfillProgress: {},
-        gtdSections: null, categoryCounts: {}, activeGtdTab: null,
+        gtdSections: null, categoryCounts: {}, categoryTotals: {}, activeGtdTab: null,
       });
     } else {
-      const restoredMessageId = localStorage.getItem('mailflow_locked_message') || null;
+      // Only for a signed-in user, who is the one unlocking. With nobody signed in (after a
+      // lockout, or on a cold load that found the locked session expired), it is the previous
+      // user's message, and it would open for whoever signs in next: signing in doesn't reload.
+      const restoredMessageId = (get().user && localStorage.getItem('mailflow_locked_message')) || null;
       localStorage.removeItem('mailflow_locked_message');
       localStorage.removeItem('mailflow_locked');
       set({ isLocked: false, selectedMessageId: restoredMessageId });
     }
   },
+  // The composer that was open when the screen locked (GHSA-9gm3-4jrr-28mw): { token, session,
+  // data, patch }. Its state goes to the server (uploadLockCompose) and `data` is dropped once
+  // stored, so a page shown a forged unlock answer has nothing to show; restoreLockedCompose
+  // fetches it back, which the server allows only after the PIN is verified. `data` stays here
+  // only while the upload is under way or if it was refused, so nothing written is lost. `patch`
+  // is a draft pointer from an autosave that answered after the lock.
+  lockCompose: null,
+  // Run after the unlock answer, before the lock screen goes. Always asks the server, even with a
+  // copy still here, since that request is the check that the unlock was genuine:
+  // 'locked' (the server still refuses: stay on the lock screen), 'retry' (the server could not be
+  // reached: stay, and keep the copy there for the next try), 'restored', 'failed' (nothing to
+  // restore from: the composer stays closed, with a notice) or 'none'.
+  restoreLockedCompose: async () => {
+    const kept = get().lockCompose;
+    if (!kept) return 'none';
+    let fetched;
+    try {
+      fetched = (await api.takeComposeStash(kept.token))?.data ?? null;
+    } catch (err) {
+      if (err?.status === 423) return 'locked';
+      if (err?.status !== 404) return 'retry';
+      fetched = undefined; // not stored (the upload failed or is still out): the page's copy
+    }
+    // Compared by token: an autosave answering meanwhile replaces the object, not the composer.
+    const current = get().lockCompose;
+    if (current?.token !== kept.token) return 'none';
+    const data = fetched !== undefined ? fetched : current.data;
+    if (data === undefined) {
+      set({ lockCompose: null, composing: false, composeData: null });
+      get().addNotification({ type: 'error', title: i18n.t('lockScreen.composeLostTitle'), body: i18n.t('lockScreen.composeLostBody') });
+      return 'failed';
+    }
+    const { patch } = current;
+    set({
+      lockCompose: null,
+      composing: true,
+      composeData: data && patch ? { ...data, ...patch } : (data ?? (patch ? { ...patch } : null)),
+    });
+    return 'restored';
+  },
   // Lock now: tell the server (it then 423s the API until unlocked), then drop into
   // the lock overlay locally. Lock the UI even if the server call fails (#235).
   lockScreen: () => {
-    // Lock the UI immediately (never block on the network), then enforce server-side.
+    // Lock the UI immediately (never block on the network), then enforce server-side. The lock
+    // request waits for the next task: what locking sends first (actions still in their undo
+    // window, see flushUndoables) must reach the server before it, or it is refused.
     get().setLocked(true);
-    api.lock().catch(() => {});
+    // The next task, not a timer: auto-lock fires in a hidden tab, where timers are throttled
+    // to once a minute and the server would stay unlocked that long.
+    const channel = new MessageChannel();
+    channel.port1.onmessage = () => { channel.port1.close(); api.lock().catch(() => {}); };
+    channel.port2.postMessage(null);
+  },
+  // How long a sign-in lasts without use (D#400): 0 follows the server default, which the
+  // server reports as sessionDaysDefault. Saved at once rather than batched with other
+  // preferences, so Settings can say whether it worked.
+  sessionDays: 0,
+  sessionDaysDefault: 7,
+  setSessionDays: async (days) => {
+    const previous = get().sessionDays;
+    set({ sessionDays: days });
+    try {
+      await api.savePreferences({ sessionDays: days });
+    } catch (err) {
+      set({ sessionDays: previous });
+      throw err;
+    }
   },
   autoLockMinutes: 0,
   setAutoLockMinutes: (m) => {
@@ -232,7 +397,12 @@ export const useStore = create((set, get) => ({
     // because localStorage restores it on every load. See utils/accountScope.js.
     const previous = get().selectedAccountId;
     const selectedAccountId = resolveSelectedAccount(accounts, previous);
-    const reselected = selectedAccountId !== previous;
+    // Sent, Drafts or Archive across accounts (#856) is chosen from the All Inboxes row, which a
+    // single account does not have: back to that account's inbox rather than a view the sidebar
+    // no longer offers or highlights.
+    const lostRoleView = selectedAccountId === null && isRoleView(get().selectedFolder)
+      && accounts.filter(a => a.enabled).length < 2;
+    const reselected = selectedAccountId !== previous || lostRoleView;
     if (reselected) {
       // Mirror setSelectedAccount's persistence so the fallback survives a reload.
       localStorage.setItem('mailflow_selected_account', '');
@@ -254,6 +424,10 @@ export const useStore = create((set, get) => ({
   selectedAccountId: localStorage.getItem('mailflow_selected_account') || null, // '' stored as null
   selectedFolder: localStorage.getItem('mailflow_selected_folder') || 'INBOX',
   messagesRefreshToken: 0, // incremented on every nav click so the effect always re-fires
+  // The folders the open Sent, Drafts or Archive view across accounts was listed from (#856,
+  // utils/roleViews.js): [{ accountId, path }], or null outside one, or before its list loads.
+  roleViewFolders: null,
+  setRoleViewFolders: (roleViewFolders) => set({ roleViewFolders }),
   setSelectedAccount: (accountId, folder = 'INBOX') => {
     localStorage.setItem('mailflow_selected_account', accountId ?? '');
     localStorage.setItem('mailflow_selected_folder', folder);
@@ -278,6 +452,7 @@ export const useStore = create((set, get) => ({
         expandedThreadId: null,
         threadMessages: {},
         showContacts: false,
+        roleViewFolders: null,
         ...(navChanged && wasScopedSearch ? { searchQuery: '' } : {}),
       };
     });
@@ -301,7 +476,7 @@ export const useStore = create((set, get) => ({
     return messages === state.messages ? {} : { messages };
   }),
   updateMessage: (id, updates) => set(state => {
-    const apply = (m) => m.id === id ? { ...m, ...updates } : m;
+    const apply = (m) => m.id === id ? applyMessageUpdate(m, updates) : m;
     const threadMessages = Object.fromEntries(
       Object.entries(state.threadMessages).map(([tid, msgs]) => [tid, msgs.map(apply)])
     );
@@ -316,12 +491,24 @@ export const useStore = create((set, get) => ({
       const tid = m.thread_id || m.id;
       const subs = threadMessages[tid];
       if (!subs) return updated;
-      const unread_count = subs.filter(s => !s.is_read).length;
-      return { ...updated, unread_count, is_read: unread_count === 0 };
+      // In one account's view the list counts that account's copies only, and the row's actions
+      // take only those, but the cached conversation also holds other accounts' (#476). Counting
+      // them would let the echo of the reader's own mark-read flip the row back to unread.
+      const counted = state.selectedAccountId ? subs.filter(s => s.account_id === m.account_id) : subs;
+      const unread_count = counted.filter(s => !s.is_read).length;
+      const next = { ...updated, unread_count, is_read: unread_count === 0 };
+      // A star on one of its messages, from the expanded row, the reading pane or another device:
+      // whether one besides the row's own is starred (#903). The server counts the messages the
+      // list shows, those in the row's folder, so this does too: a copy in Gmail's Starred or a
+      // reply in Sent does not star an Inbox row here any more than after a reload.
+      if (subs.some(s => s.id === id) && updates && 'is_starred' in updates) {
+        next.others_starred = counted.some(s => s.id !== m.id && s.folder === m.folder && s.is_starred);
+      }
+      return next;
     });
     return { messages, searchResults: state.searchResults.map(apply), threadMessages };
   }),
-  removeMessage: (id) => set(state => ({
+  removeMessage: (id) => set(state => (noteRemoved(state, new Set([id])), {
     messages: state.messages.filter(m => m.id !== id),
     searchResults: state.searchResults.filter(m => m.id !== id),
     selectedMessageId: state.selectedMessageId === id ? null : state.selectedMessageId,
@@ -333,6 +520,7 @@ export const useStore = create((set, get) => ({
   removeMessages: (ids) => set(state => {
     const idSet = ids instanceof Set ? ids : new Set(ids);
     if (idSet.size === 0) return {};
+    noteRemoved(state, idSet);
     return {
       messages: state.messages.filter(m => !idSet.has(m.id)),
       searchResults: state.searchResults.filter(m => !idSet.has(m.id)),
@@ -340,17 +528,45 @@ export const useStore = create((set, get) => ({
     };
   }),
   restoreMessages: (msgs) => set(state => {
-    const list = Array.isArray(msgs) ? msgs : [msgs];
+    const view = listViewOf(state);
+    const listedRows = new Map();
+    const list = (Array.isArray(msgs) ? msgs : [msgs]).filter(m => {
+      const from = removedFromView.get(m?.id);
+      removedFromView.delete(m?.id);
+      const row = removedListedRows.get(m?.id);
+      removedListedRows.delete(m?.id);
+      if (row && from === view) listedRows.set(m.id, row);
+      return from === undefined || from === view;
+    });
+    if (!list.length) return {};
+    // In a list of conversations, a conversation whose row this list showed takes that row back,
+    // not the newest of its messages: that can be the reader's own reply from Sent, drawn as a
+    // single message in the Inbox while the message the row stood for stayed missing.
+    const threadedList = isThreadedList(state);
+    const listedKeys = new Set([...listedRows.values()].map(row => listRowKey(row, true)));
+    const forList = threadedList && listedRows.size
+      ? list.flatMap(m => (listedRows.has(m.id) ? [listedRows.get(m.id)]
+        : listedKeys.has(listRowKey(m, true)) ? [] : [m]))
+      : list;
+    // Back where the server would list it: the folder's order (#528), newest first for search.
     const sort = arr => [...arr].sort((a, b) => new Date(b.date) - new Date(a.date));
+    const sortList = arr => [...arr].sort(compareListOrder(listOrderFor(state.listSort, state.selectedAccountId, state.selectedFolder)));
     // Deduplicate against both the main list and searchResults by stable identity (Message-ID when
     // present, else id): if the message is already present — including re-added by a network
     // refresh under a regenerated id (matched via Message-ID) — skip it. The local copy carries the
     // freshest optimistic state, so we prefer it over the server view. See missingByIdentity.
-    const missing = missingByIdentity(state.messages, list);
+    // A list of conversations takes back one row per conversation, and none for a conversation it
+    // lists already: a conversation acted on as a whole is put back message by message, and a
+    // refresh can have listed it again meanwhile (utils/listRows.js).
+    const missingRows = (held, threaded, from) => {
+      const listed = new Set(held.map(m => listRowKey(m, threaded)));
+      return uniqueListRows(missingByIdentity(held, from).filter(m => !listed.has(listRowKey(m, threaded))), threaded);
+    };
+    const missing = missingRows(state.messages, threadedList, forList);
     if (missing.length === 0 && !state.searchQuery.trim()) return {};
-    const missingFromSearch = missingByIdentity(state.searchResults, list);
+    const missingFromSearch = missingRows(state.searchResults, isThreadedList(state, { search: true }), list);
     return {
-      messages: missing.length ? sort([...state.messages, ...missing]) : state.messages,
+      messages: missing.length ? sortList([...state.messages, ...missing]) : state.messages,
       searchResults: state.searchQuery.trim() && missingFromSearch.length
         ? sort([...state.searchResults, ...missingFromSearch])
         : state.searchResults,
@@ -372,6 +588,24 @@ export const useStore = create((set, get) => ({
   serverUnreadCounts: { total: 0, byAccount: {}, snapshots: {} },
   pendingCounts: {},
   unreadCounts: { total: 0, byAccount: {}, snapshots: {}, complete: false },
+  // How many messages are snoozed (#269), from the same server count as the badges.
+  snoozedCount: 0,
+  // Scheduled send (#543, design 5.3): the pending count and how many need attention, from the
+  // same server count; the Scheduled view's list as GET /mail/scheduled last returned it (null
+  // until it is loaded), the subjects and recipients seen for each message (the server deletes them
+  // once it is sent, so a message sent while this tab was open still shows what it was), and the
+  // message a notification link asked to show.
+  ...SCHEDULED_RESET,
+  setScheduledList: (list) => set(state => {
+    if (state.isLocked) return {};
+    const summaries = {};
+    for (const m of list?.messages || []) {
+      const summary = m.summary || state.scheduledSummaries[m.id];
+      if (summary) summaries[m.id] = summary;
+    }
+    return { scheduledList: list, scheduledSummaries: summaries };
+  }),
+  setScheduledHighlight: (id) => set({ scheduledHighlight: id || null }),
   setUnreadCounts: (counts) => set(state => {
     if (state.isLocked) return {};
     const server = mergeCountSnapshots(state.serverUnreadCounts, counts);
@@ -381,21 +615,30 @@ export const useStore = create((set, get) => ({
     const pending = settleCountPending(state.pendingCounts, server);
     if (!Object.keys(pending).length) { clearTimeout(pendingCountTimer); pendingCountTimer = null; }
     return { serverUnreadCounts: server, pendingCounts: pending,
-      unreadCounts: displayCountSnapshot(server, pending, state.accounts) };
+      unreadCounts: displayCountSnapshot(server, pending, state.accounts),
+      ...(typeof counts?.snoozed === 'number' ? { snoozedCount: counts.snoozed } : {}),
+      ...(counts?.scheduled && typeof counts.scheduled.pending === 'number' ? {
+        scheduledCount: counts.scheduled.pending, scheduledAttention: Number(counts.scheduled.attention) || 0,
+      } : {}) };
   }),
-  adjustUnread: (accountId, delta) => {
+  // { undoable: true } marks a change the server only hears about once its undo window closes.
+  adjustUnread: (accountId, delta, { undoable = false } = {}) => {
+    // No change opens no window: an empty one would still hold the badge at its old count, and
+    // keep an arrival off it, for PENDING_COUNT_MS (utils/inboxBadge.js charges 0 often).
+    if (!Number.isFinite(delta) || delta === 0) return;
     set(state => {
       if (state.isLocked) return {};
       const displayed = displayCountSnapshot(state.serverUnreadCounts, state.pendingCounts, state.accounts);
-      const pending = adjustCountPending(state.pendingCounts, displayed, accountId, delta);
+      const pending = adjustCountPending(state.pendingCounts, displayed, accountId, delta, Date.now(),
+        { commitDelayMs: undoable ? UNDO_COMMIT_DELAY_MS : 0 });
       return { pendingCounts: pending,
         unreadCounts: displayCountSnapshot(state.serverUnreadCounts, pending, state.accounts) };
     });
-    // Do not reset this timer on subsequent clicks: continuous activity cannot freeze counts.
+    // Not reset per click: when it fires, it re-arms for a window a later change extended.
     if (!pendingCountTimer) expirePendingCounts();
   },
-  decrementUnread: (accountId, count = 1) => get().adjustUnread(accountId, -count),
-  incrementUnread: (accountId, count = 1) => get().adjustUnread(accountId, count),
+  decrementUnread: (accountId, count = 1, options) => get().adjustUnread(accountId, -count, options),
+  incrementUnread: (accountId, count = 1, options) => get().adjustUnread(accountId, count, options),
 
   // Folder badges always show observed server values. Row-level read/move optimism
   // remains immediate; aggregate thread estimates must not overwrite these snapshots.
@@ -403,6 +646,11 @@ export const useStore = create((set, get) => ({
   setFolders: (accountId, folders) => set(state => state.isLocked ? {} : ({
     folders: { ...state.folders, [accountId]: mergeFolderSnapshots(state.folders[accountId], folders) }
   })),
+
+  // Where a resync after the app resumes stands (utils/resumeRefresh.js), for the list to say so:
+  // 'idle', 'syncing', 'failed' or 'retrying' (#748).
+  resumeSync: 'idle',
+  setResumeSync: (resumeSync) => set({ resumeSync }),
 
   // UI state
   sidebarCollapsed: localStorage.getItem('mailflow_sidebar_collapsed') === 'true',
@@ -488,7 +736,25 @@ export const useStore = create((set, get) => ({
   },
   replyDrafts: {},
   replyDraftRevision: 0,
-  invalidateReplyDrafts: () => set(state => ({ replyDrafts: {}, replyDraftRevision: state.replyDraftRevision + 1 })),
+  // A draft changed: every status is looked up again. What is known stays on screen until its new
+  // status arrives, marked stale (source 'stale', which a cached result replaces): emptied, the
+  // Reply draft marker disappeared and came back on every autosave of a reply, and the reading
+  // pane jumped with it (#810). A status the new lookup does not answer for is dropped after it
+  // (dropStaleReplyDrafts), so a marker never outlives its draft.
+  invalidateReplyDrafts: () => set(state => ({
+    replyDrafts: Object.fromEntries(Object.entries(state.replyDrafts)
+      .filter(([, status]) => status?.exists === true)
+      .map(([id, status]) => [id, { ...status, source: 'stale' }])),
+    replyDraftRevision: state.replyDraftRevision + 1,
+  })),
+  dropStaleReplyDrafts: (ids, revision) => set(state => {
+    if (revision !== state.replyDraftRevision) return {};
+    const stale = ids.filter(id => state.replyDrafts[id]?.source === 'stale');
+    if (!stale.length) return {};
+    const next = { ...state.replyDrafts };
+    for (const id of stale) delete next[id];
+    return { replyDrafts: next };
+  }),
   setReplyDraftStatus: (id, status, source, revision) => set(state => {
     if (revision !== undefined && revision !== state.replyDraftRevision) return {};
     if (source === 'cached' && state.replyDrafts[id]?.source === 'live') return {};
@@ -505,9 +771,18 @@ export const useStore = create((set, get) => ({
   composeSession: 0,
   prepareComposeSwitch: null,
   setPrepareComposeSwitch: prepare => set({ prepareComposeSwitch: prepare }),
-  updateComposePersistedKey: (session, persistedKey) => set(state =>
-    state.composing && state.composeSession === session
-      ? { composeData: { ...state.composeData, persistedKey } } : {}),
+  // The open composer's current state, kept across the lock screen (see setLocked).
+  keepComposeForLock: (session, data) => set(state =>
+    state.composing && state.composeSession === session ? { composeData: data } : {}),
+  // `draft` ({ draftUid, draftFolder, draftAccountId }): the copy the save wrote. A save that
+  // answers after the composer was put away for the lock screen (keepComposeForLock) points the
+  // composer that reopens at it, rather than at the copy it replaced.
+  updateComposePersistedKey: (session, persistedKey, draft = {}) => set(state =>
+    state.lockCompose?.session === session
+      // Answered while locked: only the draft pointer is kept, applied when the composer returns.
+      ? { lockCompose: { ...state.lockCompose, patch: { ...state.lockCompose.patch, persistedKey, ...draft } } }
+      : state.composing && state.composeSession === session
+      ? { composeData: { ...state.composeData, persistedKey, ...draft } } : {}),
   openCompose: (data = null, { preparedSession } = {}) => {
     const initial = get();
     if (initial.composing && data?.persistedKey && data.persistedKey === initial.composeData?.persistedKey) return true;
@@ -534,7 +809,9 @@ export const useStore = create((set, get) => ({
       finally { unsubscribe(); }
     })();
   },
-  closeCompose: () => set({ composing: false, composeData: null, prepareComposeSwitch: null }),
+  // Also forgets a composer put away for the lock screen: one whose send finished while locked
+  // must not reopen on unlock.
+  closeCompose: () => set({ composing: false, composeData: null, prepareComposeSwitch: null, lockCompose: null }),
 
   // Detached message windows (#219): floating, draggable/resizable in-app windows
   // that each show one message via a MessagePane instance. Desktop-only; mounted by
@@ -553,8 +830,12 @@ export const useStore = create((set, get) => ({
           w.messageId === messageId ? { ...w, minimized: false, z: seq } : w),
       };
     }
-    const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
-    const vh = typeof window !== 'undefined' ? window.innerHeight : 800;
+    // The screen in the window's own pixels: MailApp scales the interface by the font size, so at
+    // 125% a screen-sized window in screen pixels opens a quarter taller than the screen, with its
+    // resize handle out of reach (#591).
+    const scale = (state.fontSize || 100) / 100;
+    const vw = (typeof window !== 'undefined' ? window.innerWidth : 1280) / scale;
+    const vh = (typeof window !== 'undefined' ? window.innerHeight : 800) / scale;
     const w = Math.min(660, Math.max(360, vw - 80));
     const h = Math.min(740, Math.max(280, vh - 80));
     // Cascade each new window down-right so they don't stack exactly on top.
@@ -604,7 +885,8 @@ export const useStore = create((set, get) => ({
   // Notifications
   notifications: [],
   addNotification: (n) => set(state => ({
-    notifications: [{ ...n, id: crypto.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}` }, ...state.notifications].slice(0, 5)
+    // createdAt: an Undo bar counts its window from here, wherever it shows (utils/undoBarHost.js).
+    notifications: [{ createdAt: Date.now(), ...n, id: crypto.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}` }, ...state.notifications].slice(0, 5)
   })),
   dismissUndoNotifications: (matches = () => true) => set(state => ({
     notifications: state.notifications.filter(n => typeof n.onUndo !== 'function' || !matches(n)),
@@ -618,6 +900,10 @@ export const useStore = create((set, get) => ({
   adminTab: 'accounts', // 'accounts' | 'appearance' | 'integrations' | 'users'
   setShowAdmin: (v) => set({ showAdmin: v }),
   setAdminTab: (t) => set({ adminTab: t }),
+  // Settings > Accounts opened for one account from elsewhere (the sidebar's error label or
+  // menu): { accountId, action: 'focus' | 'signIn' }, consumed by the Accounts tab.
+  accountsIntent: null,
+  setAccountsIntent: (intent) => set({ accountsIntent: intent }),
 
   // Contacts view
   showContacts: false,
@@ -641,6 +927,18 @@ export const useStore = create((set, get) => ({
     set({ language: lng });
     i18n.changeLanguage(lng);
     schedulePrefSave({ language: lng });
+  },
+
+  // Time format (#758): 'auto' follows the language as before, '12' / '24' force a
+  // 12- or 24-hour clock wherever formatDate.js renders a time. Read by that helper
+  // straight from localStorage, so the list and reading pane pick it up on render.
+  timeFormat: ['auto', '12', '24'].includes(localStorage.getItem('mailflow_time_format'))
+    ? localStorage.getItem('mailflow_time_format') : 'auto',
+  setTimeFormat: (val) => {
+    const v = ['auto', '12', '24'].includes(val) ? val : 'auto';
+    localStorage.setItem('mailflow_time_format', v);
+    set({ timeFormat: v });
+    schedulePrefSave({ timeFormat: v });
   },
 
   // How conversations are shown: 'off', 'list' (threads expand inline in the list) or
@@ -764,6 +1062,25 @@ export const useStore = create((set, get) => ({
     schedulePrefSave({ afterRemove: val });
   },
 
+  // Show email bodies dark in a dark theme where that is safe (#228, utils/darkScheme.js). On by
+  // default; a light theme never darkens an email, and any message can be switched back on its own.
+  darkEmailBodies: localStorage.getItem('mailflow_dark_email_bodies') !== 'false',
+  setDarkEmailBodies: (value) => {
+    localStorage.setItem('mailflow_dark_email_bodies', String(Boolean(value)));
+    set({ darkEmailBodies: Boolean(value) });
+    schedulePrefSave({ darkEmailBodies: Boolean(value) });
+  },
+
+  // Save drafts while writing: on a pause, about every 30s of steady typing, and when the tab is hidden
+  // (ComposeModal). On by default. Off, a draft is saved only when the user asks: Save draft,
+  // saving on close, or starting another message while this one is open (#810).
+  autosaveDrafts: localStorage.getItem('mailflow_autosave_drafts') !== 'false',
+  setAutosaveDrafts: (value) => {
+    localStorage.setItem('mailflow_autosave_drafts', String(Boolean(value)));
+    set({ autosaveDrafts: Boolean(value) });
+    schedulePrefSave({ autosaveDrafts: Boolean(value) });
+  },
+
   markReadBehavior: localStorage.getItem('mailflow_mark_read_behavior') || 'immediate',
   setMarkReadBehavior: (val) => {
     localStorage.setItem('mailflow_mark_read_behavior', val);
@@ -776,6 +1093,21 @@ export const useStore = create((set, get) => ({
     localStorage.setItem('mailflow_mark_read_delay', String(n));
     set({ markReadDelay: n });
     schedulePrefSave({ markReadDelay: n });
+  },
+
+  // Undo Send delay (#769): how long a sent message can be undone — 0 (Off), 5, 10, 20 or
+  // 30 seconds. 0 is a valid stored value, so the read uses includes() on the parsed number
+  // rather than `|| default`, which would clobber it (see folderSyncInterval above).
+  // Default 10, matching UNDO_SEND_SECONDS (utils/heldSend.js).
+  undoSendSeconds: (() => {
+    const n = parseInt(localStorage.getItem('mailflow_undo_send_seconds'));
+    return [0, 5, 10, 20, 30].includes(n) ? n : 10;
+  })(),
+  setUndoSendSeconds: (seconds) => {
+    const n = [0, 5, 10, 20, 30].includes(Number(seconds)) ? Number(seconds) : 10;
+    localStorage.setItem('mailflow_undo_send_seconds', String(n));
+    set({ undoSendSeconds: n });
+    schedulePrefSave({ undoSendSeconds: n });
   },
 
   // Thread expansion cache (not persisted — reset on navigation)
@@ -847,10 +1179,13 @@ export const useStore = create((set, get) => ({
     schedulePrefSave({ categorizationEnabled: val });
   },
 
-  // Unread counts per category for the tab bar badges { primary: N, newsletter: N, ... }
+  // Per category of the Inbox, for the tab bar: unread { primary: N, newsletter: N, ... } and how
+  // many messages each holds (#597). A caller with only unread counts leaves the totals as they are.
   categoryCounts: {},
-  setCategoryCounts: (counts) => set({ categoryCounts: counts }),
+  categoryTotals: {},
+  setCategoryCounts: (counts, totals) => set(totals ? { categoryCounts: counts, categoryTotals: totals } : { categoryCounts: counts }),
   adjustCategoryCount: (category, delta) => set(state => {
+    if (!Number.isFinite(delta) || delta === 0) return {};
     const key = category || 'primary';
     const current = state.categoryCounts[key] || 0;
     return { categoryCounts: { ...state.categoryCounts, [key]: Math.max(0, current + delta) } };
@@ -1105,6 +1440,30 @@ export const useStore = create((set, get) => ({
     schedulePrefSave({ collapsedFolders: next });
   },
 
+  // Each folder's list order (#528, #196): { "<accountId or all>:<folder>": { sort, dir, starredFirst } }.
+  // A folder at the default order has no entry.
+  listSort: (() => {
+    try {
+      const v = JSON.parse(localStorage.getItem('mailflow_list_sort') || '{}');
+      return v && typeof v === 'object' && !Array.isArray(v) ? v : {};
+    } catch { return {}; }
+  })(),
+  setListOrder: (accountId, folder, order) => {
+    const key = listSortKey(accountId, folder);
+    // eslint-disable-next-line no-unused-vars
+    const { [key]: _old, ...rest } = get().listSort;
+    let next = isDefaultListOrder(order)
+      ? rest
+      : { ...rest, [key]: { sort: order.sort, dir: order.dir, starredFirst: Boolean(order.starredFirst) } };
+    // The server refuses more than 500 (and with them every preference saved alongside), so the
+    // folders sorted longest ago give way first.
+    const keys = Object.keys(next);
+    if (keys.length > 400) next = Object.fromEntries(keys.slice(keys.length - 400).map(k => [k, next[k]]));
+    localStorage.setItem('mailflow_list_sort', JSON.stringify(next));
+    set({ listSort: next });
+    schedulePrefSave({ listSort: next });
+  },
+
   // Favorite folders — [{ accountId, path }, ...] ordered by insertion
   favoriteFolders: (() => {
     try { return JSON.parse(localStorage.getItem('mailflow_favorite_folders') || '[]'); }
@@ -1157,11 +1516,13 @@ export const useStore = create((set, get) => ({
 
   // Fetch server preferences and apply them — call after any successful login.
   // Sets localStorage so subsequent page loads apply the right values instantly.
-  loadPreferences: async () => {
+  // prefetched: the launch's answer from bootPrefetch.js, asked alongside the session. Should it
+  // have failed, the preferences are asked for again here, as before.
+  loadPreferences: async (prefetched = null) => {
     const userId = get().user?.id;
     const faviconEpoch = get().senderFaviconsEpoch;
     try {
-      const prefs = await api.getPreferences();
+      const prefs = await (prefetched ? prefetched.catch(() => api.getPreferences()) : api.getPreferences());
       if (get().user?.id !== userId) return;
       // Per-user plugin activation. Absent = nothing activated (new users start with GTD off);
       // existing GTD users were grandfathered into ['gtd'] by migration 0042.
@@ -1235,6 +1596,11 @@ export const useStore = create((set, get) => ({
       // blockRemoteImages: explicit false disables blocking; anything else keeps the default (true)
       if (prefs.blockRemoteImages === false) set({ blockRemoteImages: false });
       else if (prefs.blockRemoteImages === true) set({ blockRemoteImages: true });
+      if (prefs.sessionDays != null) {
+        const n = Number(prefs.sessionDays);
+        set({ sessionDays: [7, 14, 30, 60, 90].includes(n) ? n : 0 });
+      }
+      if (Number(prefs.sessionDaysDefault) > 0) set({ sessionDaysDefault: Number(prefs.sessionDaysDefault) });
       if (prefs.autoLockMinutes != null) {
         const n = Number(prefs.autoLockMinutes);
         set({ autoLockMinutes: [0, 1, 5, 15, 30].includes(n) ? n : 0 });
@@ -1266,6 +1632,10 @@ export const useStore = create((set, get) => ({
         localStorage.setItem('mailflow_collapsed_folders', JSON.stringify(prefs.collapsedFolders));
         set({ collapsedFolders: prefs.collapsedFolders });
       }
+      if (prefs.listSort && typeof prefs.listSort === 'object' && !Array.isArray(prefs.listSort)) {
+        localStorage.setItem('mailflow_list_sort', JSON.stringify(prefs.listSort));
+        set({ listSort: prefs.listSort });
+      }
       if (Array.isArray(prefs.favoriteFolders)) {
         localStorage.setItem('mailflow_favorite_folders', JSON.stringify(prefs.favoriteFolders));
         set({ favoriteFolders: prefs.favoriteFolders });
@@ -1278,6 +1648,10 @@ export const useStore = create((set, get) => ({
         localStorage.setItem('mailflow_language', prefs.language);
         set({ language: prefs.language });
         i18n.changeLanguage(prefs.language);
+      }
+      if (['auto', '12', '24'].includes(prefs.timeFormat)) {
+        localStorage.setItem('mailflow_time_format', prefs.timeFormat);
+        set({ timeFormat: prefs.timeFormat });
       }
       if (isConversationMode(prefs.conversationMode) || typeof prefs.threadedView === 'boolean') {
         const mode = resolveConversationMode(prefs);
@@ -1318,6 +1692,14 @@ export const useStore = create((set, get) => ({
         localStorage.setItem('mailflow_reply_default', prefs.replyDefault);
         set({ replyDefault: prefs.replyDefault });
       }
+      if (typeof prefs.darkEmailBodies === 'boolean') {
+        localStorage.setItem('mailflow_dark_email_bodies', String(prefs.darkEmailBodies));
+        set({ darkEmailBodies: prefs.darkEmailBodies });
+      }
+      if (typeof prefs.autosaveDrafts === 'boolean') {
+        localStorage.setItem('mailflow_autosave_drafts', String(prefs.autosaveDrafts));
+        set({ autosaveDrafts: prefs.autosaveDrafts });
+      }
       if (['next', 'previous', 'list'].includes(prefs.afterRemove)) {
         localStorage.setItem('mailflow_after_remove', prefs.afterRemove);
         set({ afterRemove: prefs.afterRemove });
@@ -1330,6 +1712,13 @@ export const useStore = create((set, get) => ({
         const n = Math.max(1, Math.min(10, parseInt(prefs.markReadDelay) || 1));
         localStorage.setItem('mailflow_mark_read_delay', String(n));
         set({ markReadDelay: n });
+      }
+      if (prefs.undoSendSeconds != null) {
+        const n = parseInt(prefs.undoSendSeconds);
+        if ([0, 5, 10, 20, 30].includes(n)) {
+          localStorage.setItem('mailflow_undo_send_seconds', String(n));
+          set({ undoSendSeconds: n });
+        }
       }
       if (prefs.sidebarWidth) {
         const n = parseInt(prefs.sidebarWidth);

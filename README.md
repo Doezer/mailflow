@@ -9,18 +9,21 @@
 <p align="center">
   <a href="#installation">Quick Start</a> ·
   <a href="#email-provider-setup">Setup Guide</a> ·
-  <a href="https://mailflow.sh/#supporters">Contributing</a> ·
+  <a href="#supporters">Support MailFlow</a> ·
   <a href="https://mailflow.sh/#roadmap">Roadmap</a>
 </p>
 
 ## Licensing
 
-MailFlow is dual-licensed:
+Licensing and paid options:
 
-- **[AGPL-3.0](LICENSE)** — free for personal use, self-hosting, and open-source projects. If you modify and distribute or host MailFlow, you must publish your changes under the same license.
-- **[Commercial License](LICENSE-COMMERCIAL)** — $500 per installation, one-time. For businesses or deployments where AGPL obligations cannot be met. [Purchase here](https://mailflow.sh/#pricing).
+- **[AGPL-3.0](LICENSE)**: free for everyone, individuals and businesses, to self-host. If you modify MailFlow and let others use it over a network, you must publish your changes under the same license.
+- **Business License**: $100 per instance per year, plus tax. MailFlow is free for everyone under the AGPL, including businesses. If you use it in a business, we ask you to buy a yearly license to support development. It isn't legally required or enforced. [Buy one here](https://mailflow.sh/#pricing), or sponsor at $40/month on [GitHub Sponsors](https://github.com/sponsors/maathimself), which includes one.
+- **[Private modifications license](LICENSE-COMMERCIAL)** (commercial license): $500 per installation, one-time, plus tax. Only for a business that wants to modify MailFlow and run it without publishing its changes; most businesses don't need it. [Purchase here](https://mailflow.sh/#pricing).
+- **Hosting providers and MSPs**: partner plans for offering MailFlow to your customers: a revenue share for hosting platforms, or MSP plans: Starter at $500 per year for 5 client instances, and Partner at $1,200 per year for 20 (plus tax). Partners are listed on mailflow.sh and get an email before each security release with its date and severity; the fix itself is public to everyone at the same time. [Details](https://mailflow.sh/#pricing), or get in touch at contact@mailflow.sh.
+- **Business support**: from $600 per year, plus tax, for teams that rely on MailFlow, with help setting up, priority answers and a say in the roadmap. Includes a business license. Get in touch at contact@mailflow.sh.
 
-**Personal self-hosting is free and always will be.** This licensing model exists to protect the project from commercial exploitation while keeping MailFlow freely available to individuals and families.
+**Personal self-hosting is free and always will be.**
 
 If you contribute code, please read the [Contributor License Agreement](CLA.md). By submitting a pull request you agree to its terms.
 
@@ -29,7 +32,7 @@ If you contribute code, please read the [Contributor License Agreement](CLA.md).
 
 - **Unified inbox** — all accounts merged in one view, sorted by date
 - **Sender imagery** — real manual/CardDAV contact photos take priority, with optional domain favicons proxied and cached through Twenty Icons and deterministic initials as the offline fallback; disable sender favicons under Appearance to prevent lookups for your user
-- **Email categorization** — automatic inbox tabs (Primary, Newsletters, Social, Notifications, Other) sort incoming mail by type using header detection and sender heuristics; AI reclassify button for misclassifications
+- **Email categorization** — inbox tabs (Primary, Newsletters, Promotions, Automated, Social) sort incoming mail by type using header detection and sender heuristics; off by default, turn it on under Settings → Categories; AI reclassify button for misclassifications
 - **Unsubscribe** — one-click unsubscribe button appears in the message pane for detected newsletters; sends the request or opens the unsubscribe URL automatically
 - **Conversation threads** — messages grouped into reply chains with inline sent replies
 - **Rich text compose** — WYSIWYG editor with font family, size, color, highlight, tables, emoji, links, attachments, image resize handles, and Excel table paste
@@ -41,18 +44,19 @@ If you contribute code, please read the [Contributor License Agreement](CLA.md).
 - **Real-time notifications** — WebSocket-powered new-mail toasts and web push notifications
 - **PWA** — installable as a desktop or mobile app with push notification support
 - **Command palette** — Cmd+K / Ctrl+K quick-access for actions and navigation
-- **Keyboard shortcuts** — full shortcut set, fully customisable per user
+- **Keyboard shortcuts** — full shortcut set, fully customizable per user
 - **Smart contact autocomplete** — learns from sent mail to rank suggestions
 - **Reply / Forward / Compose** — correct per-account SMTP routing; font family groups, email priority
 - **Folder navigation** — expand any account to browse folders
 - **Folder-structure sync** — folders created or renamed in other clients appear automatically, on a configurable interval or on demand
 - **Star, archive, delete, mark read/unread** — synced back to IMAP
 - **Mark-as-read behavior** — choose immediate (on open), after a configurable delay in seconds, or manual (button only) per-user preference
-- **Inbox rules** — automate actions (move, archive, delete, mark read, star) based on sender, subject, recipient, headers, body, or attachments
+- **Inbox rules** — move, archive, trash, mark read, star, forward, categorize, label or notify, based on sender, recipient, subject, body, headers, attachments or read status
 - **Block list** — automatically move mail from blocked senders to trash before inbox rules run
-- **Spam reporting** — mark messages as spam or not spam from the context menu, toolbar, or bulk actions; feedback will feed into automated filtering in a future release
-- **Snooze** — snooze messages until a chosen time; they reappear at the top of the inbox
-- **AI assistant** — use an OpenAI-compatible API provider or a ChatGPT Codex subscription; summarise threads, draft replies, ask questions about a message
+- **Server filters (Sieve)**: view, edit, check, activate, rename and delete the Sieve scripts on your mail server over ManageSieve, for IMAP servers that offer it (Dovecot, Stalwart and others); they run on the server even when MailFlow is closed. See [Server filters](#server-filters-sieve)
+- **Spam reporting and filtering** — mark messages as spam or not spam from the context menu, toolbar, or bulk actions; each report trains a per-user spam filter that can check new mail automatically (Settings → Antispam, turned on per account)
+- **Snooze** — snooze messages until a chosen time, up to a year ahead; they come back unread to the folder they came from
+- **AI assistant** — use an OpenAI-compatible API provider or a ChatGPT Codex subscription; summarize a message, write and improve drafts, reply with AI, and run your own saved AI actions; admins choose which users may use it
 - **Password recovery** — recover your account via a recovery email address configured in profile settings
 - **User management** — admin panel, invite-only registration, invite emails
 - **Two-factor authentication** — TOTP (any authenticator app), email OTP fallback, persistent device trust; admin-configurable enforcement policy
@@ -115,7 +119,11 @@ with GTD off behave exactly as before.
 
 ## Installation
 
-There are three ways to run MailFlow. The pre-built image method is recommended for most users.
+There are three ways to run MailFlow on your own server. The pre-built image method is recommended for most users.
+
+Don't want to run a server? MailFlow is also available as managed hosting on [PikaPods](https://www.pikapods.com/apps/mailflow), which runs and updates it for you.
+
+[![Run on PikaPods](https://www.pikapods.com/static/run-button.svg)](https://www.pikapods.com/apps/mailflow)
 
 ---
 
@@ -159,40 +167,39 @@ MailFlow will be available on port 443 (HTTPS, self-signed certificate) and port
 |---|---|---|
 | `APP_PORT` | `443` | HTTPS port |
 | `APP_HTTP_PORT` | `80` | HTTP port |
-| `NGINX_TLS` | `on` | `off` stops serving HTTPS on `APP_PORT` (see below) |
+| `TLS_MODE` | `self-signed` | `letsencrypt` or `off` (see below) |
 
-**Optional — automatic HTTPS via Let's Encrypt:** set `DOMAIN` and `ACME_EMAIL` in `.env`, download the HTTPS overlay, then restart:
+**Optional — automatic HTTPS via Let's Encrypt:** set `TLS_MODE=letsencrypt`, `DOMAIN` and (optionally) `ACME_EMAIL` in `.env`, then run `docker compose up -d` again. MailFlow gets a certificate for `DOMAIN` and renews it automatically. Requires a public domain with DNS pointing at the server, and ports 80/443 open.
 
-```bash
-curl -o docker-compose.https.yml https://raw.githubusercontent.com/maathimself/mailflow/main/docker-compose.https.yml
-docker compose -f docker-compose.yml -f docker-compose.https.yml --profile https up -d
-```
+**Optional — behind your own reverse proxy:** point your proxy at port 80. Set `APP_HTTP_PORT` in `.env` if you need a different host port. Your proxy should forward `X-Forwarded-Proto: https` so that session cookies are marked Secure correctly. To stop MailFlow serving HTTPS on port 443 and generating a certificate, set `TLS_MODE=off` in `.env`.
 
-This adds a Caddy reverse proxy that handles certificate issuance and renewal automatically. Requires Docker Compose 2.21+, a public domain with DNS pointing at the server, and ports 80/443 open.
-
-**Optional — behind your own reverse proxy:** point your proxy at port 80. Set `APP_HTTP_PORT` in `.env` if you need a different host port. Your proxy should forward `X-Forwarded-Proto: https` so that session cookies are marked Secure correctly. To stop MailFlow's nginx serving HTTPS on port 443 and generating a certificate, set `NGINX_TLS=off` in `.env`. This needs a writable `/etc/nginx/conf.d`, so on a read-only filesystem mount a certificate in `/etc/nginx/ssl` instead. The `--profile https` setup always keeps HTTPS on, because Caddy connects to it.
+**Optional — stay signed in longer:** a sign-in lasts 7 days without use, and each visit starts the count again. Each user can pick 7 to 90 days under Settings → Security. Set `SESSION_IDLE_DAYS` in `.env` (1 to 365) to change the default for users who haven't picked, then run `docker compose up -d` again. If your `docker-compose.yml` has no `SESSION_IDLE_DAYS` line, download it again with the first command in step 1, or the setting never reaches the backend.
 
 If clients can reach MailFlow only through your proxy, also set `TRUST_PROXY_HOPS=2` in `.env`, so the login rate limit sees each client's address rather than the proxy's. Docker publishes `APP_PORT` and `APP_HTTP_PORT` on every interface, and firewalls such as ufw do not filter them, so first bind both to an address only your proxy can reach, for example `APP_HTTP_PORT=127.0.0.1:8080` and `APP_PORT=127.0.0.1:8443` for a proxy on the same host. Without that, leave `TRUST_PROXY_HOPS` unset: a client that connects directly could choose the address it is rate-limited and logged under. If your `docker-compose.yml` has no `TRUST_PROXY_HOPS` line, download it again with the first command in step 1, or the setting never reaches the backend.
 
 ### 4. Create your admin account
 
 Open `https://your-domain.com` in a browser. The **first account registered becomes
-the admin**. After registering, you can close registration and manage users from the
-settings panel → Users tab.
+the admin**, and registration then closes by itself. Invite others, add users or reopen
+registration from the settings panel → Users tab.
 
 ### 5. Add your email accounts
 
-In the settings panel → Accounts → Add Account.
-Select a preset (Gmail, iCloud) or Custom for any IMAP server.
+In the settings panel → Accounts → Add account. Type your email address, or choose
+Outlook.com, Microsoft 365, Gmail, Yahoo, iCloud or Other (IMAP) for any IMAP server.
 
 ### Updating
 
 ```bash
 docker compose pull
-docker compose up -d
+docker compose up -d --remove-orphans
 ```
 
-To pin to a specific version instead of `latest`, add `MAILFLOW_VERSION=2.7.0` to your `.env`.
+`--remove-orphans` removes containers of services MailFlow no longer uses. Since 4.4 that is the Redis container and, if you used the old `https` profile, the separate Caddy container, which would otherwise keep ports 80 and 443 and stop MailFlow's frontend from starting.
+
+**If you used the `https` profile before 4.4** (`--profile https`, or `-f docker-compose.https.yml`): before updating, add `TLS_MODE=letsencrypt` to `.env` next to your `DOMAIN` and `ACME_EMAIL`, and remove `TRUST_PROXY_HOPS=2` if you set it for that profile. MailFlow's own frontend now gets the Let's Encrypt certificate. Without `TLS_MODE=letsencrypt` it starts with a self-signed certificate instead, which browsers that have visited your site refuse outright, as the site told them to accept only valid HTTPS (HSTS). Keeping `-f docker-compose.https.yml` in your commands also works: it sets the same for you.
+
+To pin to a specific version instead of `latest`, add `MAILFLOW_VERSION=4.5.3` (or `4.5` for that release's fixes) to your `.env`.
 
 ---
 
@@ -232,39 +239,43 @@ docker compose up -d --build
 
 First build takes 2–3 minutes. MailFlow will be available on port 443 (HTTPS, self-signed certificate) and port 80 (HTTP).
 
-**Optional — automatic HTTPS via Let's Encrypt:** set `DOMAIN` and `ACME_EMAIL` in `.env`, then start with the HTTPS overlay (requires Docker Compose 2.21+):
+**Optional — automatic HTTPS via Let's Encrypt:** set `TLS_MODE=letsencrypt`, `DOMAIN` and (optionally) `ACME_EMAIL` in `.env`, then run `docker compose up -d --build` again. MailFlow gets a certificate for `DOMAIN` and renews it automatically. Requires a public domain with DNS pointing at the server, and ports 80/443 open.
+
+**Optional — behind your own reverse proxy:** point your proxy at port 80. Your proxy should forward `X-Forwarded-Proto: https` so that session cookies are marked Secure correctly. To stop MailFlow serving HTTPS on port 443 and generating a certificate, set `TLS_MODE=off` in `.env`.
+
+### Updating
 
 ```bash
-docker compose -f docker-compose.yml -f docker-compose.https.yml --profile https up -d --build
+git pull
+docker compose up -d --build --remove-orphans
 ```
 
-**Optional — behind your own reverse proxy:** point your proxy at port 80. Your proxy should forward `X-Forwarded-Proto: https` so that session cookies are marked Secure correctly. To stop MailFlow's nginx serving HTTPS on port 443 and generating a certificate, set `NGINX_TLS=off` in `.env`. This needs a writable `/etc/nginx/conf.d`, so on a read-only filesystem mount a certificate in `/etc/nginx/ssl` instead. The `--profile https` setup always keeps HTTPS on, because Caddy connects to it.
+See the note on `--remove-orphans` under Option A.
 
 If clients can reach MailFlow only through your proxy, also set `TRUST_PROXY_HOPS=2` in `.env`, so the login rate limit sees each client's address rather than the proxy's. Docker publishes `APP_PORT` and `APP_HTTP_PORT` on every interface, and firewalls such as ufw do not filter them, so first bind both to an address only your proxy can reach, for example `APP_HTTP_PORT=127.0.0.1:8080` and `APP_PORT=127.0.0.1:8443` for a proxy on the same host. Without that, leave `TRUST_PROXY_HOPS` unset: a client that connects directly could choose the address it is rate-limited and logged under.
 
 ### 4. Create your admin account
 
 Open `https://your-domain.com` in a browser. The **first account registered becomes
-the admin**. After registering, you can close registration and manage users from the
-settings panel → Users tab.
+the admin**, and registration then closes by itself. Invite others, add users or reopen
+registration from the settings panel → Users tab.
 
 ### 5. Add your email accounts
 
-In the settings panel → Accounts → Add Account.
-Select a preset (Gmail, iCloud) or Custom for any IMAP server.
+In the settings panel → Accounts → Add account. Type your email address, or choose
+Outlook.com, Microsoft 365, Gmail, Yahoo, iCloud or Other (IMAP) for any IMAP server.
 
 ---
 
 ## Option C — Native install (no Docker)
 
-Run MailFlow directly on any Linux, macOS, or BSD machine using Node.js, PostgreSQL, and Redis.
+Run MailFlow directly on any Linux, macOS, or BSD machine using Node.js and PostgreSQL.
 No container runtime required. The steps below use Ubuntu/Debian; adapt package manager commands for other platforms.
 
 ### Prerequisites
 
 - **Node.js 22 (LTS)** — [nodejs.org](https://nodejs.org) or via your package manager. Newer majors break the backend: Node's built-in `fetch` conflicts with the pinned `undici` dispatcher.
 - **PostgreSQL 16+**
-- **Redis 7+**
 - **nginx** — serves the built frontend and proxies API/WebSocket requests to the backend
 
 ### 1. Install system dependencies
@@ -273,14 +284,13 @@ No container runtime required. The steps below use Ubuntu/Debian; adapt package 
 ```bash
 # Node.js 22 via NodeSource
 curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash -
-sudo apt-get install -y nodejs postgresql redis-server nginx
+sudo apt-get install -y nodejs postgresql nginx
 ```
 
 **macOS (Homebrew):**
 ```bash
-brew install node@22 postgresql@16 redis nginx
+brew install node@22 postgresql@16 nginx
 brew services start postgresql@16
-brew services start redis
 ```
 
 ### 2. Create the database
@@ -316,10 +326,14 @@ Edit `.env`. In addition to the required secrets, set these for a native install
 | `DB_NAME` | `mailflow` |
 | `DB_USER` | `mailflow` |
 | `DB_PASSWORD` | password you set in step 2 |
-| `REDIS_URL` | `redis://localhost:6379` — or `redis+unix:///path/to/redis.sock` for a Unix socket |
-
-For Docker installs, the bundled Postgres/Redis work out of the box. To point at **external** database or cache servers (any host/port), or to store data on a host **bind mount** (e.g. an Unraid appdata share with `PUID`/`PGID`), see the "Database & Redis" and "Storage & permissions" sections of [`.env.example`](.env.example).
+| `DATABASE_URL` | optional, e.g. `postgres://mailflow:password@localhost:5432/mailflow` |
 | `ENCRYPTION_KEY` | `openssl rand -hex 32` |
+| `HOST` | optional, the address the backend listens on (default `::`) |
+| `SESSION_IDLE_DAYS` | optional, days a sign-in lasts without use, 1 to 365 (default `7`); users can pick 7 to 90 days in Settings |
+
+When `DATABASE_URL` is set, the backend connects with it alone and ignores `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER` and `DB_PASSWORD`. Connection parameters in the URL, such as `sslmode`, apply as written. The bundled `postgres` service in Docker Compose still takes its password from `DB_PASSWORD`.
+
+For Docker installs, the bundled Postgres works out of the box. To point at an **external** database server (any host/port), or to store data on a host **bind mount** (e.g. an Unraid appdata share with `PUID`/`PGID`), see the "Database" and "Storage & permissions" sections of [`.env.example`](.env.example).
 
 ### 5. Build the frontend
 
@@ -397,7 +411,7 @@ node src/index.js
 
 ### 9. Create your admin account
 
-Open the app in a browser. The **first account registered becomes the admin**. After registering, close open registration from Settings → Users.
+Open the app in a browser. The **first account registered becomes the admin**, and registration then closes by itself. Invite others or add users from Settings → Users.
 
 ### 10. Add your email accounts
 
@@ -450,16 +464,47 @@ Gmail requires an **App Password** (not your normal password):
 ### Microsoft 365 / Outlook (OAuth2)
 
 Microsoft has disabled basic (password) auth for Outlook.com, Hotmail, and most
-Microsoft 365 accounts, so they connect via OAuth2 under **Settings → Integrations →
-Microsoft 365** (not the normal Add Account form). This is a one-time setup: you
-create a free [Microsoft Entra app registration](https://portal.azure.com) once, and
-the same app then serves every account and user on your instance.
+Microsoft 365 accounts, so they connect with **Sign in with Microsoft**: in **Settings →
+Accounts → Add account**, type the address or pick **Outlook.com, Hotmail, Live, MSN** or
+**Microsoft 365 (work or school)**. Administrators configure how this works under
+**Settings → Email providers**.
+
+**Personal accounts (Outlook.com, Hotmail, Live, MSN) need no setup.** MailFlow shows a
+code and a link to Microsoft's sign-in page (currently [microsoft.com/link](https://www.microsoft.com/link));
+open it on any device and enter the code. In Outlook.com, IMAP must be allowed first: **Settings → Mail → Forwarding
+and IMAP → Let devices and apps use IMAP**. When your instance has no Microsoft app of
+its own that accepts personal accounts, this sign-in uses MailFlow's registered public
+app, which accepts personal Microsoft accounts only. The app only identifies MailFlow to Microsoft: you
+sign in on Microsoft's own page in your browser, Microsoft sends the tokens straight
+to your server, and MailFlow's maintainers never see your mail or tokens. Microsoft
+may label the app **"unverified"** on the consent screen; that refers to the
+publisher verification status of the app registration and does not change what the
+app can access.
+
+To stop offering the shared app, turn off **Let people sign in with MailFlow's shared
+app** in Settings → Email providers, or set `MS_BUILTIN_APP=false` in `.env`.
+Once the switch has been used, its setting takes precedence over `MS_BUILTIN_APP`.
+Turning it off stops new sign-ins through the shared app; accounts already connected
+through it keep refreshing through it. Personal accounts then need your own app
+registration, as below.
+
+**Your own app registration** is needed for work / school accounts, and is an
+option for admins who prefer not to use the shared app. Once its Client ID is saved,
+work and school sign-ins use it, and so do personal ones if its tenant admits them
+(`common` or `consumers`); with a tenant limited to organizations, personal accounts keep
+using the shared app while it is on. Personal accounts already connected
+through MailFlow's shared app keep working through it when you add your own app,
+because each account remembers the app it was connected with. It is a one-time
+setup: you create a free [Microsoft Entra app registration](https://portal.azure.com)
+once, and the same app then serves every account and user on your instance. If you
+later replace the app with a different one, reconnect the accounts that were connected
+through the old one.
 
 **1. Register the app.** In the Azure portal, go to **Microsoft Entra ID → App
 registrations → New registration**. Under **Supported account types**, choose
 **"Accounts in any organizational directory and personal Microsoft accounts"** so it
 covers both Outlook.com/Hotmail and work/school accounts. After creating it, copy the
-**Application (Client) ID**.
+**Application (client) ID**.
 
 **2. Grant the mail permissions.** Open the app's **API permissions** page and add
 both of these, then follow the consent note:
@@ -478,30 +523,69 @@ both of these, then follow the consent note:
 
 Then follow the steps for your account type:
 
-**Personal accounts (Outlook.com / Hotmail)** (public client, device code):
+**Personal accounts with your own app** (public client, device code):
 
 1. In the Azure app, open **Authentication** and set **"Allow public client flows"**
    to **Yes**. No client secret or redirect URI is needed.
-2. In Integrations → Microsoft 365, enter the **Client ID** and **Tenant ID**
-   (`common`), leave Client Secret and Redirect URI blank, then save.
-3. Start the device-code flow shown there. MailFlow displays a short code; visit
-   [microsoft.com/devicelogin](https://microsoft.com/devicelogin) and enter it to
-   authorise.
+2. In Settings → Email providers → **Set up your own Microsoft Entra app**, enter the
+   **Application (client) ID** and **Directory (tenant) ID** (`common`), leave Client
+   secret and Redirect URI blank, then save.
+3. People then add their accounts under Accounts → Add account, which shows the code and
+   a link to the Microsoft page where they enter it.
 
 **Work / school accounts (Microsoft 365)** (confidential client):
 
 1. In the Azure app, open **Authentication → Add a platform → Web**, and set the
    redirect URI to `https://<your-mailflow-host>/oauth/microsoft/callback` (the exact
-   value is shown on the Integrations screen).
+   value is shown under Settings → Email providers).
 2. Under **Certificates & secrets → New client secret**, create a secret and copy its
    **Value** (not the Secret ID).
-3. In Integrations → Microsoft 365, enter the Client ID, Tenant ID, Client Secret,
-   and Redirect URI, then save and click **Connect Microsoft account**.
+3. In Settings → Email providers, enter the Application (client) ID, Directory (tenant) ID,
+   Client secret and Redirect URI, then save. People then add their accounts under
+   Accounts → Add account → **Microsoft 365 (work or school)**, which signs in on
+   Microsoft's page.
 
 ### Custom IMAP
 
 Any standard IMAP/SMTP server works. Use port 993 for IMAP (TLS) and
 587 (STARTTLS) or 465 (TLS) for SMTP.
+
+### Server filters (Sieve)
+
+Settings → Rules → Server Filters lists the Sieve scripts on an account's mail server
+and lets you edit, check, activate, rename and delete them. MailFlow talks ManageSieve
+(RFC 5804) to the account's IMAP host on port 4190 with the account's username and
+password; set a different host or port under **Connection** on that page if your
+provider uses one. The server checks every script before storing it, and a script it
+refuses is not saved. Only the active script runs, on the server, as mail arrives.
+
+Server filters are separate from MailFlow's inbox rules, which MailFlow runs itself.
+They need an IMAP account with a password (accounts signed in with Microsoft or Google
+don't support ManageSieve). The admin's Mail Server Connection Policy (Settings →
+Security) applies as it does for IMAP and SMTP: a port other than 4190 needs **Allow
+non-standard ports**, a private host needs **Allow private / local hosts**, and a
+self-signed certificate is accepted only when **Allow insecure TLS** is on and the
+account skips certificate checks. MailFlow sends the password only over an encrypted
+connection, unless **Allow insecure TLS** is on and the account's IMAP itself doesn't
+use a TLS port (993).
+
+### Exchange with ActiveSync only (third-party bridge)
+
+Some on-premises Exchange servers close IMAP and SMTP and allow only Exchange
+ActiveSync. MailFlow does not speak ActiveSync, but
+[EASBridge](https://github.com/Raed-Alghamdi/easbridge) can run next to it: the
+bridge talks ActiveSync to Exchange and offers IMAP, SMTP and a read-only CardDAV
+address book on MailFlow's Docker network. You then add the mailbox as a **Custom**
+account and, optionally, connect the address book under CardDAV Contacts. Its
+[install guide for MailFlow](https://github.com/Raed-Alghamdi/easbridge/blob/main/INSTALL.md)
+covers the compose override and the account settings. MailFlow needs **Allow private /
+local hosts** turned on (Settings → Security, Mail Server Connection Policy, admins
+only) to reach it.
+
+It works with on-premises Exchange that allows Basic authentication for ActiveSync,
+not Microsoft 365, and has no calendar. EASBridge is a separate project: MailFlow's
+maintainers don't maintain or review it, and it handles your Exchange password, so
+decide for yourself whether to trust it.
 
 ---
 
@@ -521,7 +605,10 @@ docker compose down
 docker compose down -v
 
 # Update to latest images (pre-built install)
-docker compose pull && docker compose up -d
+docker compose pull && docker compose up -d --remove-orphans
+
+# Update a build-from-source install
+git pull && docker compose up -d --build --remove-orphans
 
 # Rebuild after a code change (Docker build-from-source install)
 docker compose up -d --build
@@ -543,18 +630,22 @@ The file holds password hashes, pending invite links and the accounts' credentia
 
 Restoring replaces everything on the server with the file's contents, then MailFlow restarts. Docker, pm2 and the systemd unit in `contrib/` start it again; a MailFlow started by hand has to be started again the same way. Anyone whose account is not in the backup is signed out, and the passwords are the ones in the backup. A backup restores only on a MailFlow version with the same database schema as the one that made it; releases with no migration between them share one. To move to a version with a newer schema, restore the backup on the version that made it, then update, so the update converts its data as usual.
 
-If your own reverse proxy sits in front of MailFlow, let `/api/admin/backup` through without a request size limit, without buffering and with long timeouts, as `frontend/nginx.conf` does. A native install set up before this version needs that location copied from `contrib/nginx.conf` into its nginx config.
+If your own reverse proxy sits in front of MailFlow, let `/api/admin/backup` through without a request size limit, without buffering and with long timeouts, as MailFlow's own frontend (`frontend/caddy/Caddyfile`) does. A native install set up before this version needs that location copied from `contrib/nginx.conf` into its nginx config.
 
-The database can also be copied as-is with a dump:
+The database can also be copied as-is with a dump. Restore a dump into an empty database: restored over the running one, it fails with errors and leaves old and new rows mixed. Restore on the MailFlow version that made the dump, then update.
 
 ```bash
-# Backup database
+# Backup database (in a crontab, write \% for each %)
 docker exec mailflow-postgres pg_dump -U mailflow mailflow \
   > mailflow-$(date +%Y%m%d).sql
 
 # Restore database
+docker compose stop backend
+docker exec mailflow-postgres dropdb -U mailflow mailflow
+docker exec mailflow-postgres createdb -U mailflow mailflow
 cat mailflow-YYYYMMDD.sql | \
-  docker exec -i mailflow-postgres psql -U mailflow -d mailflow
+  docker exec -i mailflow-postgres psql -U mailflow -d mailflow -v ON_ERROR_STOP=1
+docker compose start backend
 ```
 
 ---
@@ -567,18 +658,17 @@ cat mailflow-YYYYMMDD.sql | \
 Browser (HTTPS / HTTP)
   │
   ▼
-nginx  (frontend container — ports 443 + 80)
+Caddy  (frontend container — ports 443 + 80; serves the app, terminates HTTPS)
   │
   ├── /api/*  → Node.js backend (port 3000)
   ├── /oauth/ → Node.js backend (port 3000)
   └── /ws     → Node.js backend WebSocket (port 3000)
                     │
-                    ├── PostgreSQL  (messages, accounts, users)
-                    ├── Redis       (sessions)
+                    ├── PostgreSQL  (messages, accounts, users, sessions)
                     └── IMAP        (outbound to mail servers)
 ```
 
-nginx and the backend communicate on an internal Docker network. PostgreSQL and Redis are not exposed outside that network.
+The frontend and the backend communicate on an internal Docker network. PostgreSQL is not exposed outside that network.
 
 ### With your own reverse proxy
 
@@ -589,23 +679,20 @@ Browser (HTTPS)
 Your proxy  (Nginx / Traefik / Caddy / etc. — TLS termination)
   │  X-Forwarded-Proto: https
   ▼
-nginx  (frontend container — port 80)
+Caddy  (frontend container — port 80, TLS_MODE=off)
   │
-  └── backend, PostgreSQL, Redis (internal network, unchanged)
+  └── backend, PostgreSQL (internal network, unchanged)
 ```
 
-### With automatic HTTPS (--profile https)
+### With automatic HTTPS (TLS_MODE=letsencrypt)
 
 ```
 Browser (HTTPS)
   │
   ▼
-Caddy  (ports 80/443 — TLS termination, auto Let's Encrypt)
+Caddy  (frontend container — ports 80/443, certificate from Let's Encrypt)
   │
-  ▼
-nginx  (frontend container — internal only)
-  │
-  └── backend, PostgreSQL, Redis (internal network, unchanged)
+  └── backend, PostgreSQL (internal network, unchanged)
 ```
 
 ## Desktop and Android apps
@@ -617,7 +704,7 @@ MailFlow remains a self-hosted web app, but the repository includes native wrapp
 - On first launch, the native wrapper prompts for the MailFlow server URL, such as `https://mail.your-domain.com`, stores it locally, and connects to that server.
 - Native package sources live under `frontend/packages`.
 
-> **Note:** Prebuilt, signed native apps are not published yet — they are in development and will be attached to a future MailFlow release. For now you can build them locally from source:
+Prebuilt apps for Windows, macOS, Linux and Android are attached to each [GitHub release](https://github.com/maathimself/mailflow/releases/latest). The Android app is also on [Google Play](https://play.google.com/store/apps/details?id=sh.mailflow.app). To build them yourself from source:
 
 ```bash
 cd frontend
@@ -628,7 +715,7 @@ npm run android:dist    # Android package (.apk / .aab)
 
 ## Supporters
 
-MailFlow is free and open source. If it's useful to you, consider supporting development:
+MailFlow is free and open source, and built and maintained by one person. Sponsorships pay for the time that goes into fixes, reviews and releases. Sponsors appear below; businesses that sponsor get their logo here and on mailflow.sh.
 
 [![Ko-fi](https://img.shields.io/badge/Ko--fi-Support_MailFlow-FF5E5B?logo=ko-fi&logoColor=white&style=for-the-badge)](https://ko-fi.com/mailflow)
 [![GitHub Sponsors](https://img.shields.io/badge/GitHub_Sponsors-Sponsor-ea4aaa?logo=github-sponsors&logoColor=white&style=for-the-badge)](https://github.com/sponsors/maathimself)
@@ -636,8 +723,16 @@ MailFlow is free and open source. If it's useful to you, consider supporting dev
 ### GitHub Sponsors
 
 <!-- SPONSORS-START -->
-<a href="https://github.com/shamoon" title="shamoon"><img src="https://avatars.githubusercontent.com/u/4887959?s=64&v=4" width="48" height="48" alt="shamoon" style="border-radius:50%;margin:4px"></a>
-<a href="https://github.com/chip-well" title="chip-well"><img src="https://avatars.githubusercontent.com/u/80933507?s=64&u=a1ab1fc07b1cf5a6822453c007abfe24a581a420&v=4" width="48" height="48" alt="chip-well" style="border-radius:50%;margin:4px"></a>
+#### Sponsors
+
+<a href="https://github.com/Samuarcher" title="Samuarcher"><img src="https://avatars.githubusercontent.com/u/3508826?s=192&amp;u=b51d075a84fc497706806bb220253de08683bf1c&amp;v=4" width="48" height="48" alt="Samuarcher" style="border-radius:50%;margin:4px"></a>
+<a href="https://github.com/GabrielNatucci" title="GabrielNatucci"><img src="https://avatars.githubusercontent.com/u/95428236?s=192&amp;u=1ce0da80c47a676c46fa6e2e22806ab2dc16b870&amp;v=4" width="48" height="48" alt="GabrielNatucci" style="border-radius:50%;margin:4px"></a>
+<a href="https://github.com/philweber" title="philweber"><img src="https://avatars.githubusercontent.com/u/1858352?s=192&amp;u=e29467571ace97634ed0c00f39e30bbb16d84266&amp;v=4" width="48" height="48" alt="philweber" style="border-radius:50%;margin:4px"></a>
+<a href="https://github.com/euklid123" title="euklid123"><img src="https://avatars.githubusercontent.com/u/68469912?s=192&amp;u=348cde708f1ec860b85ff6d762e4dc0434792a75&amp;v=4" width="48" height="48" alt="euklid123" style="border-radius:50%;margin:4px"></a>
+
+#### Past supporters
+
+<sub><a href="https://github.com/Rainson12">Rene Steen</a>, <a href="https://github.com/rahhing">rahh</a>, <a href="https://github.com/MikeScanlan5">Mike Scanlan</a>, <a href="https://github.com/lindstrm">Joachim Lindström</a>, <a href="https://github.com/shamoon">shamoon</a>, <a href="https://github.com/chip-well">Christopher Hipwell</a>, <a href="https://github.com/phillip9933">phillip9933</a></sub>
 <!-- SPONSORS-END -->
 
 ---
@@ -649,6 +744,8 @@ MailFlow is free and open source. If it's useful to you, consider supporting dev
 ---
 
 ## Upgrading
+
+From v3 on, each release's notes on [GitHub Releases](https://github.com/maathimself/mailflow/releases) list its upgrade steps. The notes below cover older versions.
 
 ### GTD
 
@@ -690,15 +787,17 @@ If any accounts were configured with **Skip TLS verification** (e.g. for a self-
 
 ## Security notes
 
+To report a vulnerability, see [SECURITY.md](SECURITY.md). Please don't open a public issue.
+
 - The first registered user becomes the admin automatically
-- Close open registration in Settings → Users once you've set up your accounts
+- Registration closes by itself once the first account exists; leave Open registration off in Settings → Users
 - Use the invite system to onboard additional users
 - Enable two-factor authentication in Settings → Security — supports TOTP (authenticator app), email OTP fallback, and persistent device trust. TOTP codes are one-time and cannot be replayed within their validity window
-- Session cookies are `HttpOnly`, `SameSite=Lax`, with a 7-day TTL. The `Secure` flag is set automatically when the connection is HTTPS (direct or via a proxy that forwards `X-Forwarded-Proto: https`)
+- Session cookies are `HttpOnly` and `SameSite=Lax`, and expire after 7 days without use by default (`SESSION_IDLE_DAYS`; each user can choose 7 to 90 days). The `Secure` flag is set automatically when the connection is HTTPS (direct or via a proxy that forwards `X-Forwarded-Proto: https`)
 - Passwords are bcrypt-hashed (cost factor 12)
-- Login and registration endpoints are rate-limited (10 attempts per 15 minutes per IP)
+- Sign-in, registration, password reset and two-factor endpoints are rate-limited (10 attempts per 15 minutes per IP by default, adjustable under Settings → Security → Login Protection)
 - Password reset tokens are consumed atomically — concurrent reset requests cannot both succeed
-- Database and Redis are not exposed outside the Docker network
+- The database is not exposed outside the Docker network
 - IMAP/SMTP credentials are stored at rest in the database (standard for webmail clients — protect access to your server and database volume accordingly)
 - Responses set a strict `Content-Security-Policy`, clickjacking protection via `X-Frame-Options`, and a restrictive `Referrer-Policy`
 - Email HTML is sanitized before rendering, including stripping external `url()` references from CSS style blocks to prevent tracking

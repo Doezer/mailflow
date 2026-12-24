@@ -33,6 +33,12 @@ describe('safeFetch — SSRF guard', () => {
     )).toBe('ERR_BLOCKED_PRIVATE_IP');
   });
 
+  it('blocks an IPv4-mapped IPv6 literal, which the URL parser rewrites to hex', async () => {
+    expect(await causeCode(
+      safeFetch(`http://[::ffff:127.0.0.1]:${port}/ok`, {}, { allowPrivate: false, requireHttps: false })
+    )).toBe('ERR_BLOCKED_PRIVATE_IP');
+  });
+
   it('blocks a hostname that resolves to a private IP', async () => {
     expect(await causeCode(
       safeFetch(`http://localhost:${port}/ok`, {}, { allowPrivate: false, requireHttps: false })
@@ -65,5 +71,19 @@ describe('safeFetch — scheme policy', () => {
     await expect(
       safeFetch('http://example.com/x', {}, { allowPrivate: false })
     ).rejects.toThrow(/HTTP/i);
+  });
+});
+
+describe('safeFetch restricted private networks', () => {
+  it('does not reuse a permissive connection pool for restricted requests', async () => {
+    await safeFetch(`http://127.0.0.1:${port}/ok`, {}, { allowPrivate: true });
+    await expect(safeFetch(`http://127.0.0.1:${port}/ok`, {}, {
+      allowPrivate: true, allowPrivateNetworks: true, requireHttps: false,
+    })).rejects.toMatchObject({ cause: { code: 'ERR_BLOCKED_PRIVATE_IP' } });
+  });
+  it.each(['169.254.169.254', '[::1]', '[::ffff:127.0.0.1]', '[fe80::1]'])('rejects forbidden %s before connecting', async host => {
+    await expect(safeFetch(`http://${host}/`, {}, {
+      allowPrivateNetworks: true, requireHttps: false,
+    })).rejects.toMatchObject({ cause: { code: 'ERR_BLOCKED_PRIVATE_IP' } });
   });
 });

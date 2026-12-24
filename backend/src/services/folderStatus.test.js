@@ -1,7 +1,7 @@
 import { beforeEach, afterEach, describe, it, expect, vi } from 'vitest';
 vi.mock('./db.js', () => ({ query: vi.fn() }));
 import { query } from './db.js';
-import { validFolderStatus, observeFolder, folderNeedsSync, publicFolderCounts, FolderStatusMonitor, folderStaleMs, STATUS_FOLDER_BATCH, STATUS_STALE_MS } from './folderStatus.js';
+import { validFolderStatus, observeFolder, folderNeedsSync, checkpointFolderStatus, publicFolderCounts, FolderStatusMonitor, folderStaleMs, STATUS_FOLDER_BATCH, STATUS_STALE_MS } from './folderStatus.js';
 const good = { messages: 10, unseen: 3, uidNext: 42, uidValidity: 8n, highestModseq: 9007199254740993n };
 beforeEach(() => { query.mockReset(); });
 afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
@@ -20,6 +20,20 @@ describe('independent server observations', () => {
     expect(query.mock.calls[1][0]).toContain('status_attempt_revision < $9');
     expect(query.mock.calls[1][1]).toEqual(['a', 'Sent', 10, 3, 42, '8', '9007199254740993', new Date(0), '13']);
     expect(query.mock.calls[1][0]).not.toContain('status_synced_at');
+  });
+  it.each([0, -1, 1.5, '42', Number.MAX_SAFE_INTEGER + 1])('still rejects a UIDNEXT that is no UID: %s', uidNext => {
+    expect(validFolderStatus({ ...good, uidNext })).toBe(false);
+  });
+  it('accepts a STATUS without UIDNEXT (163.com Coremail, #927)', () => {
+    const coremail = { messages: good.messages, unseen: good.unseen, uidValidity: good.uidValidity };
+    expect(validFolderStatus(coremail)).toBe(true);
+    expect(validFolderStatus({ ...coremail, uidNext: null })).toBe(true);
+  });
+  it('saves a STATUS without UIDNEXT with UIDNEXT unknown, not undefined', async () => {
+    query.mockResolvedValueOnce({ rows: [{ revision: '14', started_at: new Date(0) }] }).mockResolvedValueOnce({ rows: [{ id: 'f' }] });
+    const coremail = { messages: 61, unseen: 0, uidValidity: 1 };
+    expect(await observeFolder({ status: async () => coremail }, 'a', 'INBOX')).toBe(coremail);
+    expect(query.mock.calls[1][1]).toEqual(['a', 'INBOX', 61, 0, null, '1', null, new Date(0), '14']);
   });
   it('does not return a superseded observation for scheduling', async () => {
     query.mockResolvedValueOnce({ rows: [{ revision: '1', started_at: new Date(0) }] }).mockResolvedValueOnce({ rows: [] });
@@ -49,6 +63,22 @@ describe('completed sync checkpoints', () => {
     { ...good, uidNext: 43 }, { ...good, uidValidity: 9n }, { ...good, unseen: 2 },
     { ...good, messages: 9 }, { ...good, highestModseq: 9007199254740994n },
   ])('notices arrivals, rebuilds, flags, expunges, and exact modseq changes', status => expect(folderNeedsSync(row, status, 1)).toBe(true));
+  describe('without UIDNEXT (#927)', () => {
+    const noNext = { ...good, uidNext: undefined };
+    it('skips a recently verified unchanged folder instead of resyncing it every cycle', () => {
+      expect(folderNeedsSync({ ...row, status_synced_uid_next: null }, noNext, 1)).toBe(false);
+      // A server that stops sending UIDNEXT after it once did is not a change either.
+      expect(folderNeedsSync(row, noNext, 1)).toBe(false);
+    });
+    it.each([{ ...noNext, messages: 11 }, { ...noNext, unseen: 2 }, { ...noNext, uidValidity: 9n }])(
+      'still notices arrivals, read changes and rebuilds: %o', status => expect(folderNeedsSync(row, status, 1)).toBe(true));
+    it('still verifies membership periodically', () => expect(folderNeedsSync(row, noNext, 15 * 60000)).toBe(true));
+  });
+  it('checkpoints a completed sync without UIDNEXT as unknown', async () => {
+    query.mockResolvedValueOnce({ rows: [] });
+    await checkpointFolderStatus('a', 'INBOX', { messages: 61, unseen: 0, uidValidity: 1 });
+    expect(query.mock.calls[0][1]).toEqual(['a', 'INBOX', null, '1', null]);
+  });
   it('periodically verifies equal-count membership and retries uncompleted ingestion', () => {
     expect(folderNeedsSync(row, good, 15*60000)).toBe(true);
     expect(folderNeedsSync({ ...row, status_synced_at: null }, good, 1)).toBe(true);
@@ -75,7 +105,7 @@ describe('bounded background monitor', () => {
     expect(events).toEqual(['open', 'close', 'sync']);
     expect(query.mock.calls[0][0]).toContain('NOT f.no_select');
     expect(query.mock.calls[0][0]).toContain('LIMIT $2');
-    expect(query.mock.calls[0][1]).toEqual(['a', STATUS_FOLDER_BATCH]);
+    expect(query.mock.calls[0][1]).toEqual(['a', STATUS_FOLDER_BATCH, []]);
   });
   it('does not let repeated Inbox ingestion failures starve unattempted folders', async () => {
     query.mockImplementation(async sql => sql.includes('SELECT f.*')
@@ -116,6 +146,80 @@ describe('bounded background monitor', () => {
     expect(client.status).toHaveBeenCalledTimes(1); // Sent and Trash waited for the next cycle
   });
 
+  // #701: the STATUS after a delete was dropped when another cycle had started less than 5s
+  // before, so the deleted message stayed on the badge until the next periodic cycle.
+  const countingMonitor = () => {
+    query.mockImplementation(async sql => sql.includes('SELECT f.*') ? { rows: [{ path: 'INBOX' }] }
+      : sql.includes('nextval') ? { rows: [{ revision: '1', started_at: new Date(0) }] } : { rows: [{ id: 'f' }] });
+    const withClient = vi.fn(async (_a, fn) => fn({ status: async () => good }));
+    return { withClient, monitor: new FolderStatusMonitor({ withClient, enqueueSync: () => false, broadcast: vi.fn() }) };
+  };
+  it('holds a forced refresh asked for inside the minimum interval instead of dropping it', async () => {
+    vi.useFakeTimers();
+    const { withClient, monitor } = countingMonitor();
+    const a = { id: 'a' };
+    await monitor.refresh(a);
+    await vi.advanceTimersByTimeAsync(2000);
+    await monitor.refresh(a, { force: true });
+    await monitor.refresh(a, { force: true });
+    expect(withClient).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(withClient).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(60000);
+    expect(withClient).toHaveBeenCalledTimes(2);
+  });
+  it('runs a forced refresh asked for during a cycle again once that cycle is done', async () => {
+    vi.useFakeTimers();
+    const { withClient, monitor } = countingMonitor();
+    let release;
+    withClient.mockImplementationOnce(async (_a, fn) => { await new Promise(r => { release = r; }); return fn({ status: async () => good }); });
+    const a = { id: 'a' };
+    const first = monitor.refresh(a);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(monitor.refresh(a, { force: true })).toBe(first);
+    release();
+    await first;
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(withClient).toHaveBeenCalledTimes(2);
+  });
+  it('does not hold a forced refresh for an account in failure backoff', async () => {
+    vi.useFakeTimers();
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const { withClient, monitor } = countingMonitor();
+    withClient.mockRejectedValueOnce(new Error('offline'));
+    const a = { id: 'a' };
+    await monitor.refresh(a);
+    await vi.advanceTimersByTimeAsync(2000);
+    await monitor.refresh(a, { force: true });
+    await vi.advanceTimersByTimeAsync(10000);
+    expect(withClient).toHaveBeenCalledTimes(1);
+  });
+  it('checks the folders a change touched in the next cycle, on top of the rotation (#708)', async () => {
+    vi.useFakeTimers();
+    const { monitor } = countingMonitor();
+    const a = { id: 'a' };
+    monitor.noteChangedFolders('a', ['Projects', undefined, '', 'Trash', 'Projects']);
+    await monitor.refresh(a);
+    const selects = () => query.mock.calls.filter(([sql]) => sql.includes('SELECT f.*'));
+    expect(selects()[0][0]).toContain("(f.path='INBOX') DESC, (f.path = ANY($3::text[])) DESC");
+    expect(selects()[0][1]).toEqual(['a', STATUS_FOLDER_BATCH + 2, ['Projects', 'Trash']]);
+    await vi.advanceTimersByTimeAsync(60000);
+    await monitor.refresh(a);
+    expect(selects()[1][1]).toEqual(['a', STATUS_FOLDER_BATCH, []]);
+  });
+  it('still owes a changed folder its check when the cycle that took it fails', async () => {
+    vi.useFakeTimers();
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const { withClient, monitor } = countingMonitor();
+    withClient.mockRejectedValueOnce(new Error('offline'));
+    const a = { id: 'a' };
+    monitor.noteChangedFolders('a', ['Projects']);
+    await monitor.refresh(a);
+    await vi.advanceTimersByTimeAsync(60000);
+    await monitor.refresh(a);
+    const selects = query.mock.calls.filter(([sql]) => sql.includes('SELECT f.*'));
+    expect(selects.map(c => c[1][2])).toEqual([['Projects'], ['Projects']]);
+  });
   it('backs off login failures and does not enqueue work', async () => {
     vi.useFakeTimers();
     vi.spyOn(console, 'warn').mockImplementation(() => {});

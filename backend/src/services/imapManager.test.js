@@ -2,7 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 vi.mock('imapflow', () => ({ ImapFlow: vi.fn() }));
 vi.mock('./db.js', () => ({ query: vi.fn() }));
-vi.mock('./messageParser.js', () => ({ parseMessage: vi.fn(), parseMailboxList: vi.fn(() => [{ name: 'Hidden', email: 'hidden@example.test' }]), buildSnippetFromHtml: vi.fn(), snippetFromBody: vi.fn(), decodeMimeWords: vi.fn(), detectBulkFromParsedHeaders: vi.fn(), parseRawHeaders: vi.fn(), enrichParsedMetadata: vi.fn((parsed) => parsed) }));
+vi.mock('./messageParser.js', () => ({ parseMessage: vi.fn(), parseMailboxList: vi.fn(() => [{ name: 'Hidden', email: 'hidden@example.test' }]), buildSnippetFromHtml: vi.fn(), snippetFromBody: vi.fn(), decodeMimeWords: vi.fn(), detectBulkFromParsedHeaders: vi.fn(), parseRawHeaders: vi.fn(), enrichParsedMetadata: vi.fn((parsed) => parsed), MAX_HEADER_FIELD: 500 }));
 vi.mock('../routes/oauth.js', () => ({ refreshMicrosoftToken: vi.fn(), refreshGoogleToken: vi.fn() }));
 vi.mock('./emailSanitizer.js', () => ({ sanitizeEmail: vi.fn() }));
 vi.mock('./encryption.js', () => ({ decrypt: vi.fn() }));
@@ -14,15 +14,22 @@ vi.mock('./connectionPolicy.js', () => ({ getConnectionPolicy: vi.fn() }));
 vi.mock('./spamPipeline.js', () => ({ classifyAndTagMessage: vi.fn() }));
 vi.mock('./mailAccess.js', () => ({ getAccountAddresses: vi.fn(async () => []) }));
 
-import { ImapManager, PREFETCH_MAX_CONSECUTIVE_ERRORS, INLINE_IMAGE_REPEAT_BUDGET, hasIdlePooledClient, shouldPrewarmPool, acquirePooledClient, releasePooledClient, MIN_SYNC_INTERVAL_MS, AUTO_IDLE_DELAY_MS, countMissingInboxCopies, fetchBackfillBatch, providerProfile, makeClientCfg, relocateExemptGuard, insertCopiedSibling, deleteMessageCopyRow, emitSectionsChanged, ensureMailbox, createKeyedSemaphore, isConnectionRefusal, connectCooldownMs, effectiveSyncIntervalMs, folderSyncDue, planModseqSync, connectStaggerFor, walkStructure, extractBodyFromMsg, attachmentsFromStructure, bodyFallbackApplies, parsePersistentCap, resolvePersistentCap, persistentEligible, shouldRetryIPv4, classifyMoveBySearch, computeThreadId, noteDraftsChanged } from './imapManager.js';
+import { ImapManager, PREFETCH_MAX_CONSECUTIVE_ERRORS, INLINE_IMAGE_REPEAT_BUDGET, hasIdlePooledClient, shouldPrewarmPool, acquirePooledClient, releasePooledClient, MIN_SYNC_INTERVAL_MS, AUTO_IDLE_DELAY_MS, countMissingInboxCopies, fetchBackfillBatch, providerProfile, makeClientCfg, relocateExemptGuard, insertCopiedSibling, rollbackCopiedMessageOnInsertFailure, deleteMessageCopyRow, emitSectionsChanged, ensureMailbox, createdPathFor, createKeyedSemaphore, isConnectionRefusal, connectCooldownMs, effectiveSyncIntervalMs, folderSyncDue, planModseqSync, connectStaggerFor, walkStructure, extractBodyFromMsg, attachmentsFromStructure, contentLocationFromMimeHeader, bodyFallbackApplies, parsePersistentCap, resolvePersistentCap, persistentEligible, shouldRetryIPv4, classifyMoveBySearch, pairMovedCopies, computeThreadId, noteDraftsChanged } from './imapManager.js';
 import { pluginRegistry } from '../plugins/registry.js';
+import { PROVIDERS } from './providers.js';
+import { ensureFreshToken, clearChangedSinceIgnored, isServerLimitFailure } from './imapManager.js';
+import { fetchSnippetBatch, structureParts } from './imapManager.js';
+import { withFreshClient } from './imapManager.js';
+import { clearCarries, hasCarries, rememberDroppedRows } from './movedRowCarry.js';
+import { clearRefreshFailure, noteFreshToken, noteRefreshFailure, refreshFailureFor } from './accountErrorCode.js';
+import { refreshMicrosoftToken } from '../routes/oauth.js';
 import { EventEmitter } from 'node:events';
 import { ImapFlow } from 'imapflow';
 import { query } from './db.js';
 import { resolveForConnection } from './hostValidation.js';
 import { getConnectionPolicy } from './connectionPolicy.js';
 import { invalidateGtdConfigCache } from '../plugins/gtd/gtdConfig.js';
-import { parseMessage } from './messageParser.js';
+import { parseMessage, decodeMimeWords } from './messageParser.js';
 import { classifyAndTagMessage } from './spamPipeline.js';
 import { getAccountAddresses } from './mailAccess.js';
 
@@ -182,8 +189,9 @@ describe('providerProfile — host detection', () => {
     expect(providerProfile(account(host)).pushesFlags).toBe(false);
     expect(providerProfile(account(host)).speculativeFetch).toBe(false);
     expect(providerProfile(account(host)).snippetIndex).toBe(false);
-    // secondaryOverPool is a session-limited-provider knob, not a global flip.
-    expect(providerProfile(account(host)).secondaryOverPool).toBeUndefined();
+    // Gmail's 15-session limit: a pool of two, and folder status and the staleness probe ride it.
+    expect(providerProfile(account(host)).poolSize).toBe(2);
+    expect(providerProfile(account(host)).secondaryOverPool).toBe(true);
   });
 
   it.each([
@@ -196,6 +204,29 @@ describe('providerProfile — host detection', () => {
     expect(providerProfile(account(host)).snippetIndex).toBe(true);
     // Round 5 (#474): periodic secondary work rides the pool instead of fresh logins.
     expect(providerProfile(account(host)).secondaryOverPool).toBe(true);
+  });
+
+  it.each([
+    ['imap.zoho.com'],
+    ['imappro.zoho.com'],
+    ['imap.zoho.eu'],
+    ['imappro.zoho.in'],
+    ['imap.zoho.com.au'],
+    ['imap.zohocloud.ca'],
+  ])('detects zoho for %s, with its session budget', host => {
+    const profile = providerProfile(account(host));
+    expect(profile).toBe(PROVIDERS.zoho);
+    // Zoho allows about three sessions at once: one pooled session the periodic work shares,
+    // no pre-warm. Everything else as generic.
+    expect(profile).toEqual({ ...PROVIDERS.generic, poolSize: 1, poolPrewarm: false, secondaryOverPool: true });
+  });
+
+  it.each([
+    ['zoho.example.org'],
+    ['mail.notzoho.com'],
+    ['imap.zoho.com.example.net'],
+  ])('does not take %s for zoho', host => {
+    expect(providerProfile(account(host))).toBe(PROVIDERS.generic);
   });
 
   it.each([
@@ -515,6 +546,8 @@ describe('insertCopiedSibling', () => {
     expect(ins[0]).toContain('delivery_addresses');
     // So is a draft's Bcc (0061), in both the INSERT list and the SELECT.
     expect(ins[0].match(/\bbcc_addresses\b/g)).toHaveLength(2);
+    // A label copy keeps the provider identity alongside the RFC Message-ID.
+    expect(ins[0].match(/\bprovider_msgid\b/g)).toHaveLength(2);
   });
 
   it('increments destination unread only when the copied message is unread', async () => {
@@ -539,6 +572,36 @@ describe('insertCopiedSibling', () => {
   });
 });
 
+describe('rollbackCopiedMessageOnInsertFailure', () => {
+  it('removes the confirmed server copy before rethrowing the insert failure', async () => {
+    const manager = { permanentDeleteMessage: vi.fn().mockResolvedValue(true) };
+    const account = { id: 'acct-1' };
+    const insertError = new Error('database unavailable');
+    await expect(rollbackCopiedMessageOnInsertFailure(
+      manager, account, 'Delegated', 5001, insertError, 42n,
+    )).rejects.toBe(insertError);
+    expect(manager.permanentDeleteMessage).toHaveBeenCalledWith(account, 5001, 'Delegated', { expectUidValidity: 42n });
+  });
+
+  it.each(['rejects', 'refuses', 'unknown validity'])('logs an uncompensated copy when rollback %s and preserves the insert error', async failure => {
+    const account = { id: 'rollback-log-fixture' };
+    const manager = { permanentDeleteMessage: failure === 'rejects'
+      ? vi.fn().mockRejectedValue(new Error('rollback connection lost'))
+      : vi.fn().mockResolvedValue(false) };
+    const insertError = new Error('insert failed');
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      await expect(rollbackCopiedMessageOnInsertFailure(manager, account, 'Delegated', 5001, insertError,
+        failure === 'unknown validity' ? null : 42n)).rejects.toBe(insertError);
+      expect(log).toHaveBeenCalledOnce();
+      const message = log.mock.calls[0].join(' ');
+      const reason = failure === 'rejects' ? 'rollback connection lost' : 'Cannot safely roll back copy';
+      for (const part of [account.id, 'Delegated', '5001', reason]) expect(message).toContain(part);
+      if (failure === 'unknown validity') expect(manager.permanentDeleteMessage).not.toHaveBeenCalled();
+    } finally { log.mockRestore(); }
+  });
+});
+
 // ── upsertDraftMessageRecord — the row a reopened draft is built from ───────
 
 describe('upsertDraftMessageRecord', () => {
@@ -547,7 +610,7 @@ describe('upsertDraftMessageRecord', () => {
     query.mockResolvedValue({ rows: [] });
   });
 
-  const save = (meta) => ImapManager.prototype.upsertDraftMessageRecord.call({}, { id: 'acct-1' }, 'Drafts', 5, {
+  const save = (meta, account = { id: 'acct-1' }) => ImapManager.prototype.upsertDraftMessageRecord.call({}, account, 'Drafts', 5, {
     messageId: '<d1@example.com>', subject: 's', fromName: 'A', fromEmail: 'a@example.com',
     to: [{ name: '', email: 'to@example.com' }], ...meta,
   });
@@ -575,6 +638,28 @@ describe('upsertDraftMessageRecord', () => {
     await save({ bcc: [] });
     const [sql] = findCall('INSERT INTO messages');
     expect(sql).toMatch(/bcc_addresses = EXCLUDED\.bcc_addresses/);
+  });
+
+  it('stores the Gmail provider identity when one is available', async () => {
+    await save({ providerMsgid: '9007199254740993' }, { id: 'acct-1', imap_host: 'imap.gmail.com' });
+    expect(insertedValue('provider_msgid')).toBe('9007199254740993');
+    expect(findCall('INSERT INTO messages')[0]).toMatch(/provider_msgid = COALESCE\(EXCLUDED\.provider_msgid, messages\.provider_msgid\)/);
+  });
+});
+
+describe('upsertSentMessageRecord provider identity', () => {
+  beforeEach(() => {
+    query.mockReset();
+    query.mockResolvedValue({ rows: [] });
+  });
+
+  it('stores the Gmail provider identity when one is available', async () => {
+    await ImapManager.prototype.upsertSentMessageRecord.call({},
+      { id: 'acct-1', email_address: 'me@example.test', imap_host: 'imap.gmail.com' }, 'Sent', 5,
+      { messageId: '<sent@example.test>', providerMsgid: '9007199254740993' });
+    const [sql, params] = findCall('INSERT INTO messages');
+    expect(sql).toMatch(/provider_msgid = COALESCE\(EXCLUDED\.provider_msgid, messages\.provider_msgid\)/);
+    expect(params.at(-1)).toBe('9007199254740993');
   });
 });
 
@@ -610,6 +695,104 @@ describe('deleteMessageCopyRow', () => {
   });
 });
 
+describe('syncFolderOnDemand coalescing', () => {
+  it('a facade release cannot discard an in-progress core sync', async () => {
+    const mgr = new ImapManager({ clients: new Set() });
+    clearInterval(mgr._folderStatusTimer);
+    const acct = { id: 'core-owner', user_id: 'u' };
+    let finish;
+    const sync = vi.spyOn(mgr, 'syncFolderViaPool').mockReturnValue(new Promise(resolve => { finish = resolve; }));
+    const owner = mgr.syncFolderOnDemand(acct, 'Todo');
+    const entry = mgr.onDemandSyncing.get(`${acct.id}:Todo`);
+    try {
+      mgr.pluginFacade.releaseFolderSync(acct.id, 'Todo');
+      expect(mgr.onDemandSyncing.get(`${acct.id}:Todo`)).toBe(entry);
+      expect(mgr.pluginFacade.tryClaimFolderSync(acct.id, 'Todo')).toBe(false);
+      let settled = false;
+      const waiter = mgr.syncFolderOnDemand(acct, 'Todo').then(() => { settled = true; });
+      await new Promise(resolve => setImmediate(resolve));
+      expect(settled).toBe(false);
+      finish();
+      await Promise.all([owner, waiter]);
+      expect(sync).toHaveBeenCalledOnce();
+    } finally { finish(); await owner; sync.mockRestore(); }
+  });
+
+  it('keeps one 30-second wait budget across an active-claim handoff', async () => {
+    vi.useFakeTimers();
+    const mgr = new ImapManager({ clients: new Set() });
+    clearInterval(mgr._folderStatusTimer);
+    vi.clearAllTimers();
+    const acct = { id: 'handoff-owner', user_id: 'u' };
+    const sync = vi.spyOn(mgr, 'syncFolderViaPool').mockResolvedValue();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      mgr.pluginFacade.tryClaimFolderSync(acct.id, 'Todo');
+      let settled = false;
+      const waiting = mgr.syncFolderOnDemand(acct, 'Todo', { freshAfterActive: true }).finally(() => { settled = true; });
+      const failure = expect(waiting).rejects.toThrow(/timeout/i);
+      await vi.advanceTimersByTimeAsync(20000);
+      mgr.pluginFacade.releaseFolderSync(acct.id, 'Todo');
+      mgr.pluginFacade.tryClaimFolderSync(acct.id, 'Todo');
+      const replacement = mgr.onDemandSyncing.get(`${acct.id}:Todo`);
+      await vi.advanceTimersByTimeAsync(9999);
+      expect(settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      await failure;
+      expect(settled).toBe(true);
+      expect(warn).toHaveBeenCalledOnce();
+      expect(sync).not.toHaveBeenCalled();
+      expect(mgr.onDemandSyncing.get(`${acct.id}:Todo`)).toBe(replacement);
+      mgr.pluginFacade.releaseFolderSync(acct.id, 'Todo');
+    } finally { vi.useRealTimers(); vi.restoreAllMocks(); }
+  });
+
+  it('bounds a stuck claim wait without releasing its owner', async () => {
+    vi.useFakeTimers();
+    const mgr = new ImapManager({ clients: new Set() });
+    clearInterval(mgr._folderStatusTimer);
+    vi.clearAllTimers();
+    const acct = { id: 'stuck-claim', user_id: 'u' };
+    const sync = vi.spyOn(mgr, 'syncFolderViaPool').mockResolvedValue();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      mgr.pluginFacade.tryClaimFolderSync(acct.id, 'Todo');
+      const entry = mgr.onDemandSyncing.get(`${acct.id}:Todo`);
+      let settled = false;
+      const waiting = mgr.pluginFacade.syncFolderOnDemand(acct, 'Todo').finally(() => { settled = true; });
+      const failure = expect(waiting).rejects.toThrow(/timeout/i);
+      await vi.advanceTimersByTimeAsync(29999);
+      expect(settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(settled).toBe(true);
+      expect(warn).toHaveBeenCalledWith(expect.stringMatching(/active folder sync.*timeout/i));
+      expect(mgr.onDemandSyncing.get(`${acct.id}:Todo`)).toBe(entry);
+      expect(sync).not.toHaveBeenCalled();
+      expect(mgr.pluginFacade.tryClaimFolderSync(acct.id, 'Todo')).toBe(false);
+      mgr.pluginFacade.releaseFolderSync(acct.id, 'Todo');
+      await failure;
+      await mgr.syncFolderOnDemand(acct, 'Todo');
+      expect(sync).toHaveBeenCalledOnce();
+    } finally { vi.useRealTimers(); vi.restoreAllMocks(); }
+  });
+
+  it('runs a fresh sync after an older claimed sync when post-copy freshness is required', async () => {
+    const mgr = new ImapManager({ clients: new Set() });
+    clearInterval(mgr._folderStatusTimer);
+    const acct = { id: 'acct-1', user_id: 'user-1', email_address: 'user@example.test' };
+    expect(mgr.pluginFacade.tryClaimFolderSync(acct.id, 'Delegated')).toBe(true);
+    const syncNow = vi.spyOn(mgr, 'syncFolderViaPool').mockResolvedValue(undefined);
+
+    const waiting = mgr.pluginFacade.syncFolderOnDemand(acct, 'Delegated', { freshAfterActive: true });
+    await Promise.resolve();
+    expect(syncNow).not.toHaveBeenCalled();
+    mgr.pluginFacade.releaseFolderSync(acct.id, 'Delegated');
+    await waiting;
+
+    expect(syncNow).toHaveBeenCalledTimes(1);
+    expect(syncNow).toHaveBeenCalledWith(acct, 'Delegated');
+  });
+});
 
 // ── ensureMailbox — provider-correct folder creation ─────────────────────────
 // The namespace matrix (no-prefix + '/', 'INBOX.' + '.') is resolved INSIDE imapflow's
@@ -698,12 +881,49 @@ describe('ensureMailbox — namespace + already-exists matrix', () => {
   });
 });
 
+// ── ensureMailbox — a plain-NO already-exists on a nested name (D#751) ─────────
+// GreenMail (and other servers without RFC 5530 codes) answer a repeated CREATE with a plain NO and
+// no path. The path is then the one the CREATE asked for, spelled as imapflow spelled it: the bare
+// requested 'Reading/Later' named no folder on a '.'-delimited server, so every later COPY failed.
+describe('ensureMailbox — the path of a folder that already existed, without a code', () => {
+  const alreadyExists = () => Object.assign(new Error('Command failed'), { responseText: 'CREATE failed. Mailbox Reading.Later already exists.' });
+
+  it.each([
+    [{ prefix: '', delimiter: '.' }, 'Reading/Later', 'Reading.Later'],
+    [{ prefix: 'INBOX.', delimiter: '.' }, 'Reading/Later', 'INBOX.Reading.Later'],
+    [{ prefix: 'INBOX.', delimiter: '.' }, 'Receipt', 'INBOX.Receipt'],
+    [{ prefix: '', delimiter: '/' }, 'Reading/Later', 'Reading/Later'],
+    [{ prefix: 'INBOX.', delimiter: '.' }, 'inbox', 'INBOX'],
+  ])('namespace %j: %s is %s', async (namespace, requested, expected) => {
+    const client = { namespace, mailboxCreate: vi.fn().mockRejectedValue(alreadyExists()) };
+    expect(await ensureMailbox(client, requested)).toEqual({ path: expected, created: false });
+  });
+
+  it('then resolves the casing of that path, not of the bare name', async () => {
+    const client = {
+      namespace: { prefix: '', delimiter: '.' },
+      mailboxCreate: vi.fn().mockRejectedValue(alreadyExists()),
+      list: vi.fn().mockResolvedValue([{ path: 'INBOX' }, { path: 'Reading' }, { path: 'Reading.later' }]),
+    };
+    expect(await ensureMailbox(client, 'Reading/Later', { resolvePath: true })).toEqual({ path: 'Reading.later', created: false });
+  });
+
+  it('createdPathFor matches imapflow normalizePath for the arrays ensureMailbox hands it', async () => {
+    const { default: tools } = await import('imapflow/lib/tools.js');
+    for (const namespace of [{ prefix: '', delimiter: '.' }, { prefix: 'INBOX.', delimiter: '.' }, { prefix: '', delimiter: '/' }]) {
+      for (const name of ['Todo', 'Work/Todo', 'INBOX', 'INBOX.Todo', 'a/b/c']) {
+        expect(createdPathFor({ namespace }, name)).toBe(tools.normalizePath({ namespace }, name.split('/')));
+      }
+    }
+  });
+});
+
 // ── ensureMailbox — case-insensitive casing resolution ────────────────────────
 // On a case-insensitive server an existing "TODO" satisfies a "Todo" CREATE, but imapflow's
 // already-exists result echoes the REQUESTED casing. Persisting that (planGtdFolderPersist)
-// never case-matches the synced rows' folder value. With resolvePath set (only /folders/ensure,
-// which persists), the already-exists branches resolve the real casing from the folder LIST;
-// classify/snooze leave it off so they skip the extra round-trip.
+// never case-matches the synced rows' folder value. With resolvePath set (by the callers that
+// persist the path), the already-exists branches resolve the real casing from the folder LIST;
+// classify leaves it off so it skips the extra round-trip.
 describe('ensureMailbox — case-insensitive casing resolution', () => {
   it('ALREADYEXISTS return + resolvePath: resolves the server casing from LIST', async () => {
     const client = {
@@ -734,6 +954,15 @@ describe('ensureMailbox — case-insensitive casing resolution', () => {
     const res = await ensureMailbox(client, 'Todo');
     expect(res).toEqual({ path: 'Todo', created: false });
     expect(client.list).not.toHaveBeenCalled();
+  });
+
+  it('prefers an exact match to a case variant listed before it (case-sensitive server)', async () => {
+    const client = {
+      mailboxCreate: vi.fn().mockResolvedValue({ path: 'INBOX.Snoozed', created: false }),
+      list: vi.fn().mockResolvedValue([{ path: 'INBOX' }, { path: 'INBOX.snoozed' }, { path: 'INBOX.Snoozed' }]),
+    };
+    const res = await ensureMailbox(client, 'Snoozed', { resolvePath: true });
+    expect(res).toEqual({ path: 'INBOX.Snoozed', created: false });
   });
 
   it('falls back to the known path when the LIST has no case-insensitive match', async () => {
@@ -1234,10 +1463,10 @@ describe('syncMessages — empty local cache vs nonempty server (wiring)', () =>
       noop: vi.fn(async () => true),
       getMailboxLock: vi.fn().mockResolvedValue({ release: vi.fn() }),
       mailbox: { exists: 1, uidValidity: 100, highestModseq: 500n },
-      fetch: vi.fn(async function* () { yield { uid: 501 }; }),
+      fetch: vi.fn(async function* () { yield { uid: 501, seq: 1 }; }),
     };
     query.mockImplementation((sql) => {
-      if (sql.includes('SELECT uid_validity, highest_modseq FROM folders')) {
+      if (sql.includes('SELECT uid_validity, highest_modseq, notify_from_uid, notify_uid_validity FROM folders')) {
         return Promise.resolve({ rows: [{ uid_validity: 100, highest_modseq: '500' }] });
       }
       if (sql.includes('COUNT(*) FILTER (WHERE is_read = false)')) return Promise.resolve({ rows: [{ n: 0 }] });
@@ -1291,6 +1520,84 @@ describe('syncMessages — empty local cache vs nonempty server (wiring)', () =>
     expect(result).toEqual(expect.objectContaining({ insertedCount: 1 }));
   });
 
+  // A message a move dropped the row of (no new uid, #665) is filed again by this sync: it gets
+  // back what MailFlow knew and is not new mail. Any other new message still is.
+  it('gives a message filed again after a move without a new uid its kept state, and does not treat it as new', async () => {
+    const account = {
+      id: 'acct-sync-carry', user_id: 'user-1', email_address: 'me@example.com',
+      gtd_enabled: false, categorization_enabled: false, imap_host: 'imap.example.com',
+    };
+    const client = {
+      noop: vi.fn(async () => true),
+      getMailboxLock: vi.fn().mockResolvedValue({ release: vi.fn() }),
+      mailbox: { exists: 2, uidValidity: 100, highestModseq: 500n },
+      fetch: vi.fn(async function* () { yield { uid: 501 }; yield { uid: 502 }; }),
+    };
+    query.mockImplementation((sql, params) => {
+      if (sql.includes('SELECT uid_validity, highest_modseq, notify_from_uid, notify_uid_validity FROM folders')) return Promise.resolve({ rows: [{ uid_validity: 100, highest_modseq: '500' }] });
+      if (sql.includes('COUNT(*) FILTER (WHERE is_read = false)')) return Promise.resolve({ rows: [{ n: 0 }] });
+      if (sql.includes('COALESCE(MAX(uid), 0)')) return Promise.resolve({ rows: [{ max_uid: 0 }] });
+      if (sql.includes('SELECT gtd_enabled, gtd_folders FROM email_accounts')) return Promise.resolve({ rows: [{ gtd_enabled: false, gtd_folders: {} }] });
+      if (sql.includes("preferences->>'categorizationEnabled'")) return Promise.resolve({ rows: [{ val: false }] });
+      if (sql.includes('INSERT INTO messages')) return Promise.resolve({ rows: [{ id: `row-${params[1]}`, is_new: true }] });
+      return Promise.resolve({ rows: [] });
+    });
+    const base = {
+      fromName: 'Them', fromEmail: 'them@example.com', to: [], cc: [], replyTo: [], inReplyTo: null, references: null,
+      snippet: 'hi', isStarred: false, hasAttachments: false, isBulk: false, parsedHeaders: {},
+    };
+    parseMessage
+      .mockResolvedValueOnce({ ...base, uid: 501, messageId: '<moved@x>', subject: 'Moved', date: new Date('2026-11-04T10:00:00Z'), isRead: false, flags: [] })
+      .mockResolvedValueOnce({ ...base, uid: 502, messageId: '<fresh@x>', subject: 'Fresh', date: new Date('2026-11-04T11:00:00Z'), isRead: true, flags: ['\\Seen'] });
+    clearCarries();
+    rememberDroppedRows('Archive', [{ account_id: 'acct-sync-carry', message_id: '<moved@x>', date: '2026-11-04T10:00:00Z', spam_analyzed_at: '2026-11-04T10:00:05Z', spam_user_override: 'ham', category: 'social' }]);
+    const mgr = { maybeClassifyNewMessage: vi.fn(), broadcast: vi.fn() };
+
+    const result = await ImapManager.prototype.syncMessages.call(mgr, account, client, 'Archive', 50, false, true);
+
+    expect(result).toEqual(expect.objectContaining({ insertedCount: 2 }));
+    const carry = query.mock.calls.find(([sql]) => sql.startsWith('UPDATE messages SET spam_'));
+    expect(carry).toEqual(['UPDATE messages SET spam_analyzed_at = $2, spam_user_override = $3, category = $4 WHERE id = $1', ['row-501', '2026-11-04T10:00:05Z', 'ham', 'social']]);
+    // Only the fresh message is classified; the moved one, though unread, raises no new mail.
+    expect(mgr.maybeClassifyNewMessage).toHaveBeenCalledTimes(1);
+    expect(mgr.maybeClassifyNewMessage.mock.calls[0][1]).toBe('row-502');
+    expect(mgr.broadcast.mock.calls.filter(([m]) => m?.type === 'new_messages')).toEqual([]);
+    expect(hasCarries()).toBe(false);
+  });
+
+  // A rule can move a message before its spam check lands; the re-filed copy still gets one.
+  it('still spam-checks a message filed again before it was ever analyzed', async () => {
+    const account = { id: 'acct-sync-carry2', user_id: 'user-1', email_address: 'me@example.com', gtd_enabled: false, categorization_enabled: false, imap_host: 'imap.example.com' };
+    const client = {
+      noop: vi.fn(async () => true),
+      getMailboxLock: vi.fn().mockResolvedValue({ release: vi.fn() }),
+      mailbox: { exists: 1, uidValidity: 100, highestModseq: 500n },
+      fetch: vi.fn(async function* () { yield { uid: 501 }; }),
+    };
+    query.mockImplementation((sql, params) => {
+      if (sql.includes('SELECT uid_validity, highest_modseq, notify_from_uid, notify_uid_validity FROM folders')) return Promise.resolve({ rows: [{ uid_validity: 100, highest_modseq: '500' }] });
+      if (sql.includes('COUNT(*) FILTER (WHERE is_read = false)')) return Promise.resolve({ rows: [{ n: 0 }] });
+      if (sql.includes('COALESCE(MAX(uid), 0)')) return Promise.resolve({ rows: [{ max_uid: 0 }] });
+      if (sql.includes('SELECT gtd_enabled, gtd_folders FROM email_accounts')) return Promise.resolve({ rows: [{ gtd_enabled: false, gtd_folders: {} }] });
+      if (sql.includes('INSERT INTO messages')) return Promise.resolve({ rows: [{ id: `row-${params[1]}`, is_new: true }] });
+      return Promise.resolve({ rows: [] });
+    });
+    parseMessage.mockResolvedValueOnce({
+      uid: 501, messageId: '<early@x>', subject: 'Early', fromName: 'Them', fromEmail: 'them@example.com', to: [], cc: [], replyTo: [],
+      inReplyTo: null, references: null, date: new Date('2026-11-04T10:00:00Z'), snippet: 'hi', isRead: false, isStarred: false,
+      hasAttachments: false, flags: [], isBulk: false, parsedHeaders: {},
+    });
+    clearCarries();
+    rememberDroppedRows('Archive', [{ account_id: 'acct-sync-carry2', message_id: '<early@x>', date: '2026-11-04T10:00:00Z', spam_analyzed_at: null, category: 'social' }]);
+    const mgr = { maybeClassifyNewMessage: vi.fn(), broadcast: vi.fn() };
+
+    await ImapManager.prototype.syncMessages.call(mgr, account, client, 'Archive', 50, false, true);
+
+    expect(mgr.maybeClassifyNewMessage).toHaveBeenCalledTimes(1);
+    expect(mgr.maybeClassifyNewMessage.mock.calls[0][1]).toBe('row-501');
+    expect(mgr.broadcast.mock.calls.filter(([m]) => m?.type === 'new_messages')).toEqual([]);
+  });
+
   it('populated cache keeps the old UID-watermark behavior', async () => {
     const account = {
       id: 'acct-sync-watermark',
@@ -1307,7 +1614,7 @@ describe('syncMessages — empty local cache vs nonempty server (wiring)', () =>
       fetch: vi.fn(async function* () {}),
     };
     query.mockImplementation((sql) => {
-      if (sql.includes('SELECT uid_validity, highest_modseq FROM folders')) {
+      if (sql.includes('SELECT uid_validity, highest_modseq, notify_from_uid, notify_uid_validity FROM folders')) {
         return Promise.resolve({ rows: [{ uid_validity: 100, highest_modseq: '500' }] });
       }
       if (sql.includes('COUNT(*) FILTER (WHERE is_read = false)')) return Promise.resolve({ rows: [{ n: 0 }] });
@@ -1331,6 +1638,48 @@ describe('syncMessages — empty local cache vs nonempty server (wiring)', () =>
     expect(query.mock.calls.some(([sql]) => sql.includes('UPDATE folders SET highest_modseq'))).toBe(false);
   });
 
+  // A read or star set elsewhere on old mail is pulled too: CHANGEDSINCE keeps the answer to what
+  // changed, so the scan covers the whole mailbox, except on a server that ignores it (iCloud).
+  describe('the flag delta scan', () => {
+    const deltaScanFor = async (account) => {
+      clearChangedSinceIgnored();
+      const client = {
+        noop: vi.fn(async () => true),
+        getMailboxLock: vi.fn().mockResolvedValue({ release: vi.fn() }),
+        mailbox: { exists: 9000, uidValidity: 100, highestModseq: 500n },
+        fetch: vi.fn(async function* () {}),
+      };
+      query.mockImplementation((sql) => {
+        if (sql.includes('SELECT uid_validity, highest_modseq, notify_from_uid, notify_uid_validity FROM folders')) {
+          return Promise.resolve({ rows: [{ uid_validity: 100, highest_modseq: '400' }] });
+        }
+        if (sql.includes('COUNT(*) FILTER (WHERE is_read = false)')) return Promise.resolve({ rows: [{ n: 0 }] });
+        if (sql.includes('COALESCE(MAX(uid), 0)')) return Promise.resolve({ rows: [{ max_uid: 9000 }] });
+        if (sql.includes('SELECT gtd_enabled, gtd_folders FROM email_accounts')) {
+          return Promise.resolve({ rows: [{ gtd_enabled: false, gtd_folders: {} }] });
+        }
+        return Promise.resolve({ rows: [] });
+      });
+      const mgr = { _applyFlagUpdates: vi.fn(async () => 0), broadcast: vi.fn() };
+      await ImapManager.prototype.syncMessages.call(mgr, account, client, 'Archive', 50, false, true);
+      return client.fetch.mock.calls.find(([, fields]) => fields.flags && !fields.envelope);
+    };
+    const base = {
+      user_id: 'user-1', email_address: 'me@example.com', gtd_enabled: false, categorization_enabled: false,
+    };
+
+    it('asks for every UID changed since the watermark, not only recent ones', async () => {
+      const call = await deltaScanFor({ ...base, id: 'acct-delta-gmail', imap_host: 'imap.gmail.com' });
+      expect(call[0]).toBe('1:*');
+      expect(call[2]).toEqual({ uid: true, changedSince: 400n });
+    });
+
+    it('keeps a recent window on iCloud, which ignores changedSince', async () => {
+      const call = await deltaScanFor({ ...base, id: 'acct-delta-icloud', imap_host: 'imap.mail.me.com' });
+      expect(call[0]).toBe('4001:*');
+    });
+  });
+
   it('hands a newly-inserted INBOX row to the inboxIngest hook when a plugin is active', async () => {
     // wire: an active inbox-ingest plugin makes syncMessages collect the new row's id and
     // dispatch runHook('inboxIngest', …). We spy the registry rather than register a real
@@ -1349,7 +1698,7 @@ describe('syncMessages — empty local cache vs nonempty server (wiring)', () =>
         fetch: vi.fn(async function* () { yield { uid: 501 }; }),
       };
       query.mockImplementation((sql) => {
-        if (sql.includes('SELECT uid_validity, highest_modseq FROM folders')) {
+        if (sql.includes('SELECT uid_validity, highest_modseq, notify_from_uid, notify_uid_validity FROM folders')) {
           return Promise.resolve({ rows: [{ uid_validity: 100, highest_modseq: '500' }] });
         }
         if (sql.includes('COUNT(*) FILTER (WHERE is_read = false)')) return Promise.resolve({ rows: [{ n: 0 }] });
@@ -1400,7 +1749,7 @@ describe('syncMessages — empty local cache vs nonempty server (wiring)', () =>
         fetch: vi.fn(async function* () { yield { uid: 501 }; }),
       };
       query.mockImplementation((sql) => {
-        if (sql.includes('SELECT uid_validity, highest_modseq FROM folders')) return Promise.resolve({ rows: [{ uid_validity: 100, highest_modseq: '500' }] });
+        if (sql.includes('SELECT uid_validity, highest_modseq, notify_from_uid, notify_uid_validity FROM folders')) return Promise.resolve({ rows: [{ uid_validity: 100, highest_modseq: '500' }] });
         if (sql.includes('COUNT(*) FILTER (WHERE is_read = false)')) return Promise.resolve({ rows: [{ n: 0 }] });
         if (sql.includes('COALESCE(MAX(uid), 0)')) return Promise.resolve({ rows: [{ max_uid: 0 }] });
         if (sql.includes('INSERT INTO messages')) return Promise.resolve({ rows: [{ id: 'x', is_new: true }] });
@@ -1441,7 +1790,7 @@ describe('syncMessages — unread_count recompute ordering (folder badge fix)', 
       };
       query.mockReset();
       query.mockImplementation((sql) => {
-        if (sql.includes('SELECT uid_validity, highest_modseq FROM folders')) return Promise.resolve({ rows: [{ uid_validity: 100, highest_modseq: '500' }] });
+        if (sql.includes('SELECT uid_validity, highest_modseq, notify_from_uid, notify_uid_validity FROM folders')) return Promise.resolve({ rows: [{ uid_validity: 100, highest_modseq: '500' }] });
         if (sql.includes('COUNT(*) FILTER (WHERE is_read = false)') && !sql.includes('UPDATE folders')) return Promise.resolve({ rows: [{ n: 0 }] });
         if (sql.includes('COALESCE(MAX(uid), 0)')) return Promise.resolve({ rows: [{ max_uid: 0 }] });
         if (sql.includes('INSERT INTO messages')) return Promise.resolve({ rows: [{ id: 'new-1', is_new: true }] });
@@ -1479,7 +1828,7 @@ describe('_syncSpamFolder — periodic spam poll guards', () => {
   it('no-ops when the account has no resolvable spam folder', async () => {
     query.mockReset();
     query.mockResolvedValue({ rows: [] }); // resolveSpamFolder finds nothing
-    const ctx = { _secondaryConnectBlocked: () => null, onDemandSyncing: new Set(), broadcast: vi.fn(), syncMessages: vi.fn() };
+    const ctx = { _secondaryConnectBlocked: () => null, onDemandSyncing: new Map(), broadcast: vi.fn(), syncMessages: vi.fn() };
     await ImapManager.prototype._syncSpamFolder.call(ctx, account);
     expect(ctx.syncMessages).not.toHaveBeenCalled();
     expect(ctx.broadcast).not.toHaveBeenCalled();
@@ -1490,7 +1839,13 @@ describe('_syncSpamFolder — periodic spam poll guards', () => {
     // resolveSpamFolder's special-use lookup (identified by its name-regex clause) yields "Junk".
     query.mockImplementation((sql) =>
       sql.includes('lower(name) ~') ? Promise.resolve({ rows: [{ path: 'Junk' }] }) : Promise.resolve({ rows: [] }));
-    const ctx = { _secondaryConnectBlocked: () => null, onDemandSyncing: new Set(['a1:Junk']), broadcast: vi.fn(), syncMessages: vi.fn() };
+    const ctx = {
+      _secondaryConnectBlocked: () => null,
+      onDemandSyncing: new Map([['a1:Junk', { promise: Promise.resolve(), release: null }]]),
+      _tryClaimFolderSync: ImapManager.prototype._tryClaimFolderSync,
+      broadcast: vi.fn(),
+      syncMessages: vi.fn(),
+    };
     await ImapManager.prototype._syncSpamFolder.call(ctx, account);
     expect(ctx.syncMessages).not.toHaveBeenCalled();
     expect(ctx.broadcast).not.toHaveBeenCalled();
@@ -1730,18 +2085,51 @@ describe('walkStructure attached messages', () => {
     expect(results.attachments.map(a => [a.part, a.filename, a.type])).toEqual([['2', 'x.eml', 'message/rfc822']]);
   });
 
-  it('keeps walking into an embedded message with no file marker, as a bounce report has', () => {
-    const results = walk({
-      type: 'multipart/report',
-      childNodes: [
-        { part: '1', type: 'text/plain', encoding: '7bit', parameters: { charset: 'utf-8' } },
-        { part: '2', type: 'message/delivery-status', encoding: '7bit' },
-        { part: '3', type: 'message/rfc822', encoding: '7bit', envelope: { subject: 'Original' },
-          childNodes: [{ part: '3', type: 'text/plain', encoding: '7bit', parameters: { charset: 'utf-8' } }] },
-      ],
-    });
+  // #812: a report's own notice is its body, and the original it carries is listed as an .eml. It
+  // used to be walked into, and an original with HTML replaced the notice: a bounce showed the
+  // message that bounced and not why.
+  const bounce = (notice, original) => ({
+    type: 'multipart/report',
+    childNodes: [
+      ...notice,
+      { part: '2', type: 'message/delivery-status', encoding: '7bit' },
+      { part: '3', type: 'message/rfc822', encoding: '7bit', size: 2048, envelope: { subject: 'Original' }, childNodes: original },
+    ],
+  });
+  const plainNotice = [{ part: '1', type: 'text/plain', encoding: '7bit', parameters: { charset: 'utf-8' } }];
+  const htmlOriginal = [{ part: '3', type: 'multipart/alternative', childNodes: [
+    { part: '3.1', type: 'text/plain', encoding: '7bit', parameters: { charset: 'utf-8' } },
+    { part: '3.2', type: 'text/html', encoding: 'quoted-printable', parameters: { charset: 'utf-8' } },
+  ] }];
+
+  it('shows a bounce\'s own notice and lists the message that bounced as an .eml (Postfix)', () => {
+    const results = walk(bounce(plainNotice, htmlOriginal));
+    expect(results.textParts.map(p => p.part)).toEqual(['1']);
+    expect(results.attachments).toEqual([{
+      part: '3', filename: 'Original.eml', type: 'message/rfc822', encoding: '7bit', size: 2048, disposition: '',
+    }]);
+  });
+
+  it('takes a notice with plain and HTML alternatives as the report\'s own text (Exchange)', () => {
+    const results = walk(bounce([{ part: '1', type: 'multipart/alternative', childNodes: [
+      { part: '1.1', type: 'text/plain', encoding: '7bit', parameters: { charset: 'utf-8' } },
+      { part: '1.2', type: 'text/html', encoding: '7bit', parameters: { charset: 'utf-8' } },
+    ] }], htmlOriginal));
+    expect(results.textParts.map(p => p.part)).toEqual(['1.1', '1.2']);
+    expect(results.attachments.map(a => [a.part, a.filename])).toEqual([['3', 'Original.eml']]);
+  });
+
+  it('still shows the original inline when a report has no text of its own', () => {
+    const results = walk(bounce([], htmlOriginal));
     expect(results.attachments).toEqual([]);
-    expect(results.textParts.map(p => p.part)).toEqual(['1', '3']);
+    expect(results.textParts.map(p => p.part)).toEqual(['3.1', '3.2']);
+  });
+
+  it('does not take an attached file in a report for its own text', () => {
+    const results = walk(bounce([{ part: '1', type: 'text/plain', encoding: '7bit', disposition: 'attachment',
+      dispositionParameters: { filename: 'log.txt' } }], htmlOriginal));
+    expect(results.textParts.map(p => p.part)).toEqual(['3.1', '3.2']);
+    expect(results.attachments.map(a => a.filename)).toEqual(['log.txt']);
   });
 
   it('records files nested in a forward of a forward, flattened and capped', () => {
@@ -1838,6 +2226,7 @@ describe('inline images the body never shows are listed as attachments', () => {
   let seq = 700;
   function serve(structure, parts) {
     const account = { id: `acct-parts-${++seq}`, user_id: 'u1', imap_host: 'imap.example.test', email_address: 'p@example.test', auth_user: 'p', auth_pass: 'enc' };
+    const requested = [];
     ImapFlow.mockImplementation(function () {
       const client = new EventEmitter();
       client.usable = true;
@@ -1846,6 +2235,7 @@ describe('inline images the body never shows are listed as attachments', () => {
       client.close = vi.fn();
       client.getMailboxLock = vi.fn(async () => ({ release() {} }));
       client.fetch = vi.fn(async function* (range, fetchQuery) {
+        requested.push(...(fetchQuery.bodyParts || []));
         yield {
           uid: 42,
           bodyStructure: fetchQuery.bodyStructure ? structure : undefined,
@@ -1858,7 +2248,7 @@ describe('inline images the body never shows are listed as attachments', () => {
     });
     getConnectionPolicy.mockResolvedValue({ allowPrivateHosts: true, allowInsecureTls: true });
     resolveForConnection.mockResolvedValue({ host: '127.0.0.1', addresses: ['127.0.0.1'], servername: null });
-    return { mgr: new ImapManager({ clients: new Set() }), account };
+    return { mgr: new ImapManager({ clients: new Set() }), account, requested };
   }
 
   it('lists an inline photo in a plain-text message', async () => {
@@ -1890,6 +2280,34 @@ describe('inline images the body never shows are listed as attachments', () => {
     const body = await mgr.fetchMessageBody(account, 42, 'INBOX');
     expect(body.html).toBe('<p>hi</p><img src="data:image/png;base64,iVBORw0KGgo=">');
     expect(body.attachments.map(a => a.filename)).toEqual(['logo.png', 'spacer.png']);
+  });
+
+  // #595: whether a cid: reference left in the HTML could resolve on another fetch.
+  const related = (...images) => ({
+    type: 'multipart/related',
+    childNodes: [
+      { part: '1', type: 'text/html', encoding: '7bit', parameters: { charset: 'utf-8' } },
+      ...images.map(([part, id]) => ({ part, type: 'image/png', encoding: 'base64', id, size: 12, disposition: 'inline', dispositionParameters: { filename: `${part}.png` } })),
+    ],
+  });
+
+  it('is complete when a reference names a Content-ID no part has: it can never resolve', async () => {
+    const { mgr, account } = serve(related(['2', '<logo@x>']), { '1': '<img src="cid:logo@x"><img src="cid:missing@x">', '2': 'iVBORw0KGgo=' });
+    const body = await mgr.fetchMessageBody(account, 42, 'INBOX');
+    expect(body.html).toBe('<img src="data:image/png;base64,iVBORw0KGgo="><img src="cid:missing@x">');
+    expect(body.cidsComplete).toBe(true);
+  });
+
+  it('is not complete when an image the HTML references did not arrive: another fetch may get it', async () => {
+    const { mgr, account } = serve(related(['2', '<logo@x>']), { '1': '<img src="cid:logo@x">' });
+    const body = await mgr.fetchMessageBody(account, 42, 'INBOX');
+    expect(body.html).toBe('<img src="cid:logo@x">');
+    expect(body.cidsComplete).toBe(false);
+  });
+
+  it('is complete when every referenced image was embedded', async () => {
+    const { mgr, account } = serve(related(['2', '<logo@x>']), { '1': '<img src="cid:logo@x">', '2': 'iVBORw0KGgo=' });
+    expect((await mgr.fetchMessageBody(account, 42, 'INBOX')).cidsComplete).toBe(true);
   });
 
   it('lists an inline photo when the body is read from a synced message', () => {
@@ -1930,6 +2348,668 @@ describe('inline images the body never shows are listed as attachments', () => {
     }, { '1': 'logo attached', '2': svg });
     const buf = await mgr.fetchAttachment(account, 42, 'INBOX', '2');
     expect(buf.toString()).toBe(svg);
+  });
+
+  // #640: newsletters whose layout images are marked as attachments, or referenced inside a
+  // multipart/related by Content-Location or file name rather than cid:. Each structure mirrors
+  // a synthetic .eml: an HTML body with a header image and two badges, and a genuine attachment.
+  describe('images the HTML shows though marked as attachments (#640)', () => {
+    const PNG = 'iVBORw0KGgo=';
+    const html = (part = '1') => ({ part, type: 'text/html', encoding: '7bit', parameters: { charset: 'utf-8' } });
+    const attachedImage = (part, extra) => ({
+      part, type: 'image/png', encoding: 'base64', size: 3000, disposition: 'attachment', ...extra,
+    });
+    const report = { part: '3', type: 'application/pdf', encoding: 'base64', size: 9000, disposition: 'attachment', dispositionParameters: { filename: 'invoice.pdf' } };
+
+    it('shows a cid: image marked Content-Disposition: attachment and drops it from the list', async () => {
+      const { mgr, account } = serve({
+        type: 'multipart/mixed',
+        childNodes: [
+          { type: 'multipart/related', childNodes: [
+            html('1.1'),
+            attachedImage('1.2', { id: '<Header@News.Example>', dispositionParameters: { filename: 'header.png' } }),
+            attachedImage('1.3', { id: 'badge%1@news.example', dispositionParameters: { filename: 'badge.png' } }),
+            attachedImage('1.4', { id: '<photo@news.example>', dispositionParameters: { filename: 'photo.png' } }),
+          ] },
+          { ...report, part: '2' },
+        ],
+      }, {
+        // Angle brackets and another case, and the RFC 2392 percent-encoding of a '%'.
+        '1.1': '<img src="cid:<header@news.example>"><img src="cid:badge%251@news.example">',
+        '1.2': PNG, '1.3': 'AAAA', '1.4': 'BBBB', '2': 'JVBERi0=',
+      });
+      const body = await mgr.fetchMessageBody(account, 42, 'INBOX');
+      expect(body.html).toBe(`<img src="data:image/png;base64,${PNG}"><img src="data:image/png;base64,AAAA">`);
+      // The image the HTML never references is a genuine attachment and stays listed.
+      expect(body.attachments.map(a => a.filename)).toEqual(['photo.png', 'invoice.pdf']);
+      expect(body.cidsComplete).toBe(true);
+    });
+
+    it('shows images referenced by file name or Content-Location in a multipart/related', async () => {
+      const { mgr, account } = serve({
+        type: 'multipart/mixed',
+        childNodes: [
+          { type: 'multipart/alternative', childNodes: [
+            { part: '1.1', type: 'text/plain', encoding: '7bit' },
+            { type: 'multipart/related', childNodes: [
+              html('1.2.1'),
+              { part: '1.2.2', type: 'image/png', encoding: 'base64', size: 2000, parameters: { name: 'header.png' } },
+              // imapflow leaves out a Content-Location that ends the BODYSTRUCTURE, so it comes
+              // from the part's MIME header.
+              attachedImage('1.2.3', { dispositionParameters: { filename: 'app-store.png' } }),
+              { part: '1.2.4', type: 'image/gif', encoding: 'base64', size: 900 },
+              { part: '1.2.5', type: 'image/png', encoding: 'base64', size: 900, id: '<fb@news.example>', disposition: 'inline', location: 'fb.png', dispositionParameters: { filename: 'fb.png' } },
+            ] },
+          ] },
+          { ...report, part: '2' },
+        ],
+      }, {
+        '1.1': 'text',
+        '1.2.1': '<table background="header.png"><tr><td style="background:url( \'social.gif\' )">'
+          + '<img src="https://news.example/img/app-store.png?v=1&amp;w=2"><img src = fb.png></td></tr></table>',
+        '1.2.2': PNG, '1.2.3': 'AAAA', '1.2.4': 'R0lG', '1.2.5': 'CCCC', '2': 'JVBERi0=',
+        '1.2.3.MIME': 'Content-Type: image/png\r\nContent-Location:\r\n https://news.example/img/app-store.png?v=1&w=2\r\n\r\n',
+        '1.2.4.MIME': 'Content-Type: image/gif\r\nCONTENT-LOCATION: social.gif\r\n\r\n',
+      });
+      const body = await mgr.fetchMessageBody(account, 42, 'INBOX');
+      expect(body.html).toBe(`<table background="data:image/png;base64,${PNG}"><tr><td style="background:url( 'data:image/gif;base64,R0lG' )">`
+        + '<img src="data:image/png;base64,AAAA"><img src = "data:image/png;base64,CCCC"></td></tr></table>');
+      expect(body.attachments.map(a => a.filename)).toEqual(['invoice.pdf']);
+      expect(body.cidsComplete).toBe(true);
+      // The sanitizer keeps an embedded raster background, or the adopted header vanished.
+      const { sanitizeEmail: realSanitize } = await vi.importActual('./emailSanitizer.js');
+      const shown = realSanitize(body.html);
+      expect(shown).toContain(`background="data:image/png;base64,${PNG}"`);
+      expect(shown).toContain('url(');
+      expect(shown).toContain('data:image/gif;base64,R0lG');
+    });
+
+    it('keeps a file name that is only text, a link or an alt as an attachment', async () => {
+      const { mgr, account } = serve({
+        type: 'multipart/related',
+        childNodes: [html(), attachedImage('2', { dispositionParameters: { filename: 'chart.png' } })],
+      }, { '1': '<p>See chart.png</p><a href="chart.png">chart</a><img alt="chart.png" src="https://x.example/chart.png.jpg">', '2': PNG });
+      const body = await mgr.fetchMessageBody(account, 42, 'INBOX');
+      expect(body.html).not.toContain('data:');
+      expect(body.attachments.map(a => a.filename)).toEqual(['chart.png']);
+    });
+
+    it('matches a Content-Location only inside a multipart/related', async () => {
+      const { mgr, account } = serve({
+        type: 'multipart/mixed',
+        childNodes: [html(), attachedImage('2', { location: 'photo.png', dispositionParameters: { filename: 'IMG_1.png' } })],
+      }, { '1': '<img src="photo.png">', '2': PNG });
+      const body = await mgr.fetchMessageBody(account, 42, 'INBOX');
+      expect(body.html).toBe('<img src="photo.png">');
+      expect(body.attachments.map(a => a.filename)).toEqual(['IMG_1.png']);
+    });
+
+    it('ignores names written as text, in a comment or in a script', async () => {
+      const { mgr, account } = serve({
+        type: 'multipart/related',
+        childNodes: [html(), attachedImage('2', { dispositionParameters: { filename: 'chart.png' } })],
+      }, {
+        '1': '<p>Write src=chart.png or src="chart.png" in your template</p><!-- <img src="chart.png"> -->'
+          + '<script>var i = "<img src=\'chart.png\'>";</script><style>/* chart.png */</style>',
+        '2': PNG,
+      });
+      const body = await mgr.fetchMessageBody(account, 42, 'INBOX');
+      expect(body.html).not.toContain('data:');
+      expect(body.html).not.toContain('cid:');
+      expect(body.attachments.map(a => a.filename)).toEqual(['chart.png']);
+    });
+
+    it('matches a file name only on a part named like an image', async () => {
+      const { mgr, account } = serve({
+        type: 'multipart/related',
+        childNodes: [
+          html(),
+          attachedImage('2', { dispositionParameters: { filename: 'report.pdf' } }),
+          attachedImage('3', { dispositionParameters: { filename: 'LOGO' } }),
+        ],
+      }, { '1': '<img src="report.pdf"><img src="LOGO">', '2': PNG, '3': 'AAAA' });
+      const body = await mgr.fetchMessageBody(account, 42, 'INBOX');
+      expect(body.html).toBe('<img src="report.pdf"><img src="data:image/png;base64,AAAA">');
+      expect(body.attachments.map(a => a.filename)).toEqual(['report.pdf']);
+    });
+
+    it('keeps an image past the size cap as an attachment', async () => {
+      const { mgr, account } = serve({
+        type: 'multipart/related',
+        childNodes: [html(), attachedImage('2', { id: '<big@x>', size: 6 * 1024 * 1024, dispositionParameters: { filename: 'big.png' } })],
+      }, { '1': '<img src="cid:big@x"><img src="big.png">', '2': PNG });
+      const body = await mgr.fetchMessageBody(account, 42, 'INBOX');
+      expect(body.html).toBe('<img src="cid:big@x"><img src="big.png">');
+      expect(body.attachments.map(a => a.filename)).toEqual(['big.png']);
+    });
+
+    it('cannot be reached through a guessed MailFlow Content-ID', async () => {
+      const { mgr, account } = serve({
+        type: 'multipart/related',
+        childNodes: [html(), attachedImage('2', { dispositionParameters: { filename: 'secret.png' } })],
+      }, { '1': '<img src="cid:part-2@mailflow.invalid"><img src="cid:part-2-000000000000@mailflow.invalid">', '2': PNG });
+      const body = await mgr.fetchMessageBody(account, 42, 'INBOX');
+      expect(body.html).not.toContain('data:');
+      expect(body.attachments.map(a => a.filename)).toEqual(['secret.png']);
+    });
+
+    // A signature image and an attached photo sharing one Content-ID, as Outlook's image001.png@01D...
+    // numbering makes happen across a forward: the HTML's reference is the signature's.
+    it('adopts no second image for a Content-ID an inline image already has', async () => {
+      const { mgr, account } = serve({
+        type: 'multipart/mixed',
+        childNodes: [
+          { type: 'multipart/related', childNodes: [
+            html('1.1'),
+            { part: '1.2', type: 'image/png', encoding: 'base64', size: 900, id: '<image001.png@01D>', disposition: 'inline', dispositionParameters: { filename: 'image001.png' } },
+          ] },
+          { part: '2', type: 'image/jpeg', encoding: 'base64', size: 90000, id: '<image001.png@01D>', disposition: 'attachment', dispositionParameters: { filename: 'holiday.jpg' } },
+          { part: '3', type: 'image/jpeg', encoding: 'base64', size: 90000, id: '<image001.png@01D>', disposition: 'attachment', dispositionParameters: { filename: 'beach.jpg' } },
+        ],
+      }, { '1.1': '<p>Regards</p><img src="cid:image001.png@01D">', '1.2': PNG, '2': 'AAAA', '3': 'BBBB' });
+      const body = await mgr.fetchMessageBody(account, 42, 'INBOX');
+      expect(body.html).toBe(`<p>Regards</p><img src="data:image/png;base64,${PNG}">`);
+      expect(body.attachments.map(a => a.filename)).toEqual(['holiday.jpg', 'beach.jpg']);
+    });
+
+    it('adopts only the first of two attached images with one Content-ID', async () => {
+      const { mgr, account } = serve({
+        type: 'multipart/related',
+        childNodes: [
+          html(),
+          attachedImage('2', { id: '<dup@x>', dispositionParameters: { filename: 'first.png' } }),
+          attachedImage('3', { id: '<dup@x>', dispositionParameters: { filename: 'second.png' } }),
+        ],
+      }, { '1': '<img src="cid:dup@x">', '2': PNG, '3': 'AAAA' });
+      const body = await mgr.fetchMessageBody(account, 42, 'INBOX');
+      expect(body.html).toBe(`<img src="data:image/png;base64,${PNG}">`);
+      expect(body.attachments.map(a => a.filename)).toEqual(['second.png']);
+    });
+
+    it('shows a photo attached outside a multipart/related that the text cites, and keeps it listed', async () => {
+      const { mgr, account } = serve({
+        type: 'multipart/mixed',
+        childNodes: [
+          html(),
+          attachedImage('2', { id: '<photo@x>', type: 'image/jpeg', dispositionParameters: { filename: 'photo.jpg' } }),
+        ],
+      }, { '1': '<p>Here it is:</p><img src="cid:photo@x">', '2': '/9j/' });
+      const body = await mgr.fetchMessageBody(account, 42, 'INBOX');
+      expect(body.html).toBe('<p>Here it is:</p><img src="data:image/jpeg;base64,/9j/">');
+      expect(body.attachments).toEqual([expect.objectContaining({ part: '2', filename: 'photo.jpg', shownInline: true })]);
+      expect(body.inlineParts).toEqual(['2']);
+    });
+
+    // sanitizeEmail drops <body> and keeps a data: background on table tags only, so an image named
+    // only there would leave the list and then vanish from the message.
+    it('does not adopt an image named only where the sanitizer drops it', async () => {
+      const { mgr, account } = serve({
+        type: 'multipart/related',
+        childNodes: [html(), attachedImage('2', { id: '<bg@x>', dispositionParameters: { filename: 'bg.png' } })],
+      }, {
+        '1': '<body background="cid:bg@x" style="background:url(cid:bg@x)"><div background="cid:bg@x"><iframe src="cid:bg@x"></iframe><p>Hi</p></div></body>',
+        '2': PNG,
+      });
+      const body = await mgr.fetchMessageBody(account, 42, 'INBOX');
+      expect(body.attachments.map(a => a.filename)).toEqual(['bg.png']);
+      expect(body.inlineParts).toEqual([]);
+    });
+
+    it('ignores references inside raw-text and never-rendered elements, declarations and processing instructions', async () => {
+      const hidden = [
+        '<textarea><img src="cid:a@x"></textarea>',
+        '<title><img src="cid:a@x"></title>',
+        '<xmp><img src="cid:a@x"></xmp>',
+        '<noscript><img src="cid:a@x"></noscript>',
+        '<noembed><img src="cid:a@x"></noembed>',
+        '<noframes><img src="cid:a@x"></noframes>',
+        '<iframe srcdoc="x"><img src="cid:a@x"></iframe>',
+        '<!x <img src="cid:a@x">',
+        '<?php <img src="cid:a@x"> ?>',
+        '<plaintext></plaintext><img src="cid:a@x">',
+        '<TEXTAREA>a</textarea >b<img src="cid:b@x"></TEXTAREA><img src="cid:b@x">',
+      ];
+      for (const doc of hidden) {
+        const { mgr, account } = serve({
+          type: 'multipart/related',
+          childNodes: [html(), attachedImage('2', { id: '<a@x>', dispositionParameters: { filename: 'a.png' } })],
+        }, { '1': doc, '2': PNG });
+        const body = await mgr.fetchMessageBody(account, 42, 'INBOX');
+        expect(body.attachments.map(a => a.filename), doc).toEqual(['a.png']);
+      }
+      // After the raw text ends, markup counts again.
+      const { mgr, account } = serve({
+        type: 'multipart/related',
+        childNodes: [html(), attachedImage('2', { id: '<a@x>', dispositionParameters: { filename: 'a.png' } })],
+      }, { '1': '<textarea><img src="cid:a@x"></textarea><img src="cid:a@x">', '2': PNG });
+      expect((await mgr.fetchMessageBody(account, 42, 'INBOX')).attachments).toEqual([]);
+    });
+
+    it('marks a listed photo shown inline only where an <img> shows it, not a background', async () => {
+      const structure = (doc) => serve({
+        type: 'multipart/mixed',
+        childNodes: [html(), attachedImage('2', { id: '<photo@x>', type: 'image/jpeg', dispositionParameters: { filename: 'photo.jpg' } })],
+      }, { '1': doc, '2': '/9j/' });
+      let { mgr, account } = structure('<table background="cid:photo@x"><tr><td>Look</td></tr></table>');
+      let body = await mgr.fetchMessageBody(account, 42, 'INBOX');
+      expect(body.html).toBe('<table background="data:image/jpeg;base64,/9j/"><tr><td>Look</td></tr></table>');
+      expect(body.attachments).toEqual([expect.objectContaining({ filename: 'photo.jpg' })]);
+      expect(body.attachments[0].shownInline).toBeUndefined();
+      expect(body.inlineParts).toEqual([]);
+      ({ mgr, account } = structure('<table background="cid:photo@x"><tr><td><img src=" cid:photo@x"></td></tr></table>'));
+      body = await mgr.fetchMessageBody(account, 42, 'INBOX');
+      expect(body.attachments[0].shownInline).toBe(true);
+      expect(body.inlineParts).toEqual(['2']);
+    });
+
+    it('caps by the size the server reports, not the size= the sender wrote', async () => {
+      const { mgr, account } = serve({
+        type: 'multipart/related',
+        childNodes: [
+          html(),
+          attachedImage('2', { size: 6 * 1024 * 1024, dispositionParameters: { filename: 'big.png', size: '1' } }),
+          attachedImage('3', { size: 900, dispositionParameters: { filename: 'small.png', size: '99999999' } }),
+        ],
+      }, { '1': '<img src="big.png"><img src="small.png">', '2': PNG, '3': 'AAAA' });
+      const body = await mgr.fetchMessageBody(account, 42, 'INBOX');
+      expect(body.html).toBe('<img src="big.png"><img src="data:image/png;base64,AAAA">');
+      expect(body.attachments.map(a => a.filename)).toEqual(['big.png']);
+    });
+
+    it('adopts an image of unknown size only by cid: from inside its multipart/related', async () => {
+      const unsized = (part, extra) => ({ part, type: 'image/png', encoding: 'base64', disposition: 'attachment', ...extra });
+      const { mgr, account } = serve({
+        type: 'multipart/mixed',
+        childNodes: [
+          { type: 'multipart/related', childNodes: [
+            html('1.1'),
+            unsized('1.2', { id: '<logo@x>', dispositionParameters: { filename: 'logo.png' } }),
+            unsized('1.3', { dispositionParameters: { filename: 'badge.png' } }),
+          ] },
+          unsized('2', { id: '<photo@x>', dispositionParameters: { filename: 'photo.png' } }),
+        ],
+      }, { '1.1': '<img src="cid:logo@x"><img src="badge.png"><img src="cid:photo@x">', '1.2': PNG, '1.3': 'AAAA', '2': 'BBBB' });
+      const body = await mgr.fetchMessageBody(account, 42, 'INBOX');
+      expect(body.html).toBe(`<img src="data:image/png;base64,${PNG}"><img src="badge.png"><img src="cid:photo@x">`);
+      expect(body.attachments.map(a => a.filename)).toEqual(['badge.png', 'photo.png']);
+    });
+
+    it('looks up malformed percent-encoded references quickly', () => {
+      const structure = {
+        type: 'multipart/related',
+        childNodes: [html(), attachedImage('2', { id: '<a@x>', dispositionParameters: { filename: 'a.png' } })],
+      };
+      // Against the same number of plain references on the same machine, not a fixed time: a busy
+      // CI runner is several times slower across the board. Decoding every reference made these
+      // about 40 times slower than plain ones.
+      const time = (doc) => {
+        const started = performance.now();
+        extractBodyFromMsg({ bodyStructure: structure, bodyParts: new Map([['1', Buffer.from(doc)]]) });
+        return performance.now() - started;
+      };
+      const plain = time('<img src="cid:zz@x">'.repeat(80_000));
+      for (const doc of ['<img src="cid:%E0%A4%A">'.repeat(80_000), Array.from({ length: 80_000 }, (_, i) => `<img src="cid:%E0%A4%41${i}">`).join('')]) {
+        expect(time(doc)).toBeLessThan(plain * 8 + 100);
+      }
+    });
+
+    it('fetches an attached image only once the HTML is known to show it', async () => {
+      const { mgr, account, requested } = serve({
+        type: 'multipart/related',
+        childNodes: [
+          html(),
+          attachedImage('7', { id: '<a@x>', dispositionParameters: { filename: 'a.png' } }),
+          attachedImage('8', { id: '<b@x>', dispositionParameters: { filename: 'b.png' } }),
+        ],
+      }, { '1': '<img src="cid:a@x">', '7': PNG, '8': 'AAAA' });
+      const body = await mgr.fetchMessageBody(account, 42, 'INBOX');
+      expect(body.html).toBe(`<img src="data:image/png;base64,${PNG}">`);
+      expect(body.attachments.map(a => a.filename)).toEqual(['b.png']);
+      expect(requested).toContain('7');
+      expect(requested).not.toContain('8');
+    });
+
+    it('is not complete when an adopted image did not arrive', async () => {
+      const { mgr, account } = serve({
+        type: 'multipart/related',
+        childNodes: [html(), attachedImage('7', { location: 'a.png' })],
+      }, { '1': '<img src="a.png">' });
+      const body = await mgr.fetchMessageBody(account, 42, 'INBOX');
+      expect(body.html).toMatch(/^<img src="cid:part-7-[0-9a-f]{12}@mailflow\.invalid">$/);
+      expect(body.cidsComplete).toBe(false);
+      expect(body.attachments).toEqual([]);
+    });
+
+    it('turns references by name into cid: in a synced body, so opening it embeds them', () => {
+      const body = extractBodyFromMsg({
+        bodyStructure: {
+          type: 'multipart/related',
+          childNodes: [
+            html(),
+            { part: '2', type: 'image/png', encoding: 'base64', size: 900, parameters: { name: 'logo.png' } },
+            attachedImage('3', { id: '<x@y>', dispositionParameters: { filename: 'x.png' } }),
+          ],
+        },
+        bodyParts: new Map([['1', Buffer.from('<img src="logo.png"><img src="cid:x@y">')]]),
+      });
+      expect(body.html).toMatch(/^<img src="cid:part-2-[0-9a-f]{12}@mailflow\.invalid"><img src="cid:x@y">$/);
+      expect(body.attachments).toEqual([]);
+    });
+
+    it('leaves a synced body whose related image has no known Content-Location to the body fetch', () => {
+      const structure = {
+        type: 'multipart/related',
+        childNodes: [html(), { part: '2', type: 'image/png', encoding: 'base64' }],
+      };
+      const body = extractBodyFromMsg({ bodyStructure: structure, bodyParts: new Map([['1', Buffer.from('<img src="https://x.example/a.png">')]]) });
+      expect(body.deferred).toBe(true);
+      const known = extractBodyFromMsg({
+        bodyStructure: { ...structure, childNodes: [html(), { part: '2', type: 'image/png', encoding: 'base64', size: 900, location: 'https://x.example/a.png' }] },
+        bodyParts: new Map([['1', Buffer.from('<img src="https://x.example/a.png">')]]),
+      });
+      expect(known.deferred).toBe(false);
+      expect(known.html).toMatch(/^<img src="cid:part-2-[0-9a-f]{12}@mailflow\.invalid">$/);
+      // Nothing for a Content-Location to answer: no image URL, or only resolved ones.
+      for (const doc of ['<p>No images</p>', '<img src="data:image/png;base64,AA"><img src="cid:x@y">', '<p>src="a.png"</p>']) {
+        expect(extractBodyFromMsg({ bodyStructure: structure, bodyParts: new Map([['1', Buffer.from(doc)]]) }).deferred).toBe(false);
+      }
+    });
+
+    it('reads a Content-Location from a MIME header, folded or not', () => {
+      expect(contentLocationFromMimeHeader(Buffer.from('Content-Type: image/png\r\ncontent-location:   a/b.png  \r\n\r\n'))).toBe('a/b.png');
+      expect(contentLocationFromMimeHeader(Buffer.from('Content-Location:\r\n\thttps://x.example/a.png\r\n'))).toBe('https://x.example/a.png');
+      expect(contentLocationFromMimeHeader(Buffer.from('Content-Type: image/png\r\n'))).toBe('');
+      expect(contentLocationFromMimeHeader(undefined)).toBe('');
+    });
+
+    it('leaves the sync-time attachment list as before: the body is not known there', () => {
+      const atts = attachmentsFromStructure({
+        bodyStructure: {
+          type: 'multipart/related',
+          childNodes: [html(), attachedImage('2', { id: '<x@y>', dispositionParameters: { filename: 'x.png' } })],
+        },
+      });
+      expect(atts.map(a => a.filename)).toEqual(['x.png']);
+    });
+
+    // Shapes still broken in 4.0.3 (#640): a layout image outside any multipart/related named by
+    // file name, sent as application/octet-stream or with no type, cited as cid: with its file
+    // name, or typed image/x-png or another alias.
+    it('shows an attached image outside a multipart/related that the HTML names by file name, and keeps it listed', async () => {
+      for (const extra of [{ disposition: 'attachment' }, { disposition: 'inline' }, { disposition: undefined }]) {
+        const { mgr, account } = serve({
+          type: 'multipart/mixed',
+          childNodes: [
+            html(),
+            attachedImage('2', { type: 'image/jpeg', ...extra, dispositionParameters: { filename: 'hdr.jpg' } }),
+            { ...report },
+          ],
+        }, { '1': '<table><tr><td background="hdr.jpg"><img src="HDR.JPG"><img src=hdr.jpg></td></tr></table>', '2': '/9j/', '3': 'JVBERi0=' });
+        const body = await mgr.fetchMessageBody(account, 42, 'INBOX');
+        // A file name is matched exactly, as a URL: HDR.JPG is another file.
+        expect(body.html).toBe('<table><tr><td background="data:image/jpeg;base64,/9j/"><img src="HDR.JPG"><img src="data:image/jpeg;base64,/9j/"></td></tr></table>');
+        expect(body.attachments).toEqual([
+          expect.objectContaining({ part: '2', filename: 'hdr.jpg', shownInline: true }),
+          expect.objectContaining({ filename: 'invoice.pdf' }),
+        ]);
+        expect(body.attachments[1].shownInline).toBeUndefined();
+        expect(body.inlineParts).toEqual(['2']);
+        expect(body.cidsComplete).toBe(true);
+      }
+    });
+
+    it('leaves an attached image the HTML outside a multipart/related never names listed and unshown', async () => {
+      const { mgr, account } = serve({
+        type: 'multipart/mixed',
+        childNodes: [html(), attachedImage('2', { type: 'image/jpeg', dispositionParameters: { filename: 'holiday.jpg' } })],
+      }, { '1': '<p>See holiday.jpg</p><img src="https://x.example/holiday.jpg">', '2': '/9j/' });
+      const body = await mgr.fetchMessageBody(account, 42, 'INBOX');
+      expect(body.html).not.toContain('data:');
+      expect(body.attachments).toEqual([expect.objectContaining({ filename: 'holiday.jpg' })]);
+      expect(body.attachments[0].shownInline).toBeUndefined();
+      expect(body.inlineParts).toEqual([]);
+    });
+
+    it('shows an application/octet-stream or untyped part named like an image, typed by its bytes', async () => {
+      const octet = (part, extra) => ({ part, type: 'application/octet-stream', encoding: 'base64', size: 3000, ...extra });
+      const { mgr, account } = serve({
+        type: 'multipart/mixed',
+        childNodes: [
+          { type: 'multipart/related', childNodes: [
+            html('1.1'),
+            // Inline, with a Content-ID: an inline image.
+            octet('1.2', { id: '<hdr@x>', disposition: 'inline', dispositionParameters: { filename: 'hdr.JPG' } }),
+            // Marked as an attachment, with a Content-ID.
+            octet('1.3', { id: '<badge@x>', disposition: 'attachment', dispositionParameters: { filename: 'badge.png' } }),
+            // No type at all.
+            octet('1.4', { type: '', id: '<icon@x>', disposition: 'attachment', parameters: { name: 'icon.gif' } }),
+          ] },
+          // A real file sent as application/octet-stream is still a file.
+          octet('2', { id: '<doc@x>', disposition: 'attachment', dispositionParameters: { filename: 'notes.bin' } }),
+          octet('3', { disposition: 'attachment', dispositionParameters: { filename: 'scan.webp' } }),
+        ],
+      }, {
+        '1.1': '<img src="cid:hdr@x"><table background="cid:badge@x"><tr><td style="background:url(cid:icon@x)"><img src="cid:doc@x"></td></tr></table>',
+        '1.2': '/9j/', '1.3': PNG, '1.4': 'R0lGODlh', '2': 'AAAA', '3': 'UklGRgAAAABXRUJQ',
+      });
+      const body = await mgr.fetchMessageBody(account, 42, 'INBOX');
+      expect(body.html).toBe(`<img src="data:image/jpeg;base64,/9j/"><table background="data:image/png;base64,${PNG}">`
+        + '<tr><td style="background:url(data:image/gif;base64,R0lGODlh)"><img src="cid:doc@x"></td></tr></table>');
+      expect(body.attachments.map(a => a.filename)).toEqual(['notes.bin', 'scan.webp']);
+      expect(body.cidsComplete).toBe(true);
+      const { sanitizeEmail: realSanitize } = await vi.importActual('./emailSanitizer.js');
+      expect(realSanitize(body.html)).toContain(`background="data:image/png;base64,${PNG}"`);
+    });
+
+    it('lists an inline application/octet-stream image the HTML never references', async () => {
+      const { mgr, account } = serve({
+        type: 'multipart/mixed',
+        childNodes: [html(), { part: '2', type: 'application/octet-stream', encoding: 'base64', size: 3000, id: '<p@x>', disposition: 'inline', dispositionParameters: { filename: 'photo.jpeg' } }],
+      }, { '1': '<p>Hi</p>', '2': '/9j/' });
+      const body = await mgr.fetchMessageBody(account, 42, 'INBOX');
+      expect(body.attachments).toEqual([expect.objectContaining({ part: '2', filename: 'photo.jpeg', type: 'application/octet-stream' })]);
+    });
+
+    it('resolves a cid: that is an image part\'s file name rather than its Content-ID', async () => {
+      const { mgr, account } = serve({
+        type: 'multipart/mixed',
+        childNodes: [
+          { type: 'multipart/related', childNodes: [
+            html('1.1'),
+            // M: another Content-ID, inline.
+            { part: '1.2', type: 'image/jpeg', encoding: 'base64', size: 900, id: '<0123@mailer>', disposition: 'inline', dispositionParameters: { filename: 'hdr.jpg' } },
+            // M: another Content-ID, marked as an attachment.
+            attachedImage('1.3', { id: '<4567@mailer>', dispositionParameters: { filename: 'Badge.png' } }),
+            // N: no Content-ID.
+            { part: '1.4', type: 'image/gif', encoding: 'base64', size: 900, disposition: 'inline', dispositionParameters: { filename: 'spacer gif.gif' } },
+          ] },
+          // N, outside a multipart/related: shown and still listed.
+          attachedImage('2', { type: 'image/jpeg', dispositionParameters: { filename: 'photo.jpg' } }),
+        ],
+      }, {
+        // Case, angle brackets and percent-encoding as for a Content-ID.
+        '1.1': '<img src="cid:HDR.jpg"><img src="cid:<badge.png>"><img src="cid:spacer%20gif.gif"><img src="cid:photo.jpg">',
+        '1.2': '/9j/', '1.3': PNG, '1.4': 'R0lG', '2': 'BBBB',
+      });
+      const body = await mgr.fetchMessageBody(account, 42, 'INBOX');
+      expect(body.html).toBe(`<img src="data:image/jpeg;base64,/9j/"><img src="data:image/png;base64,${PNG}">`
+        + '<img src="data:image/gif;base64,R0lG"><img src="data:image/jpeg;base64,BBBB">');
+      expect(body.attachments).toEqual([expect.objectContaining({ part: '2', filename: 'photo.jpg', shownInline: true })]);
+      expect(body.cidsComplete).toBe(true);
+    });
+
+    it('leaves a cid: file name two image parts share, or one a Content-ID answers, as it is', async () => {
+      const { mgr, account } = serve({
+        type: 'multipart/related',
+        childNodes: [
+          html(),
+          attachedImage('2', { id: '<a@x>', dispositionParameters: { filename: 'logo.png' } }),
+          attachedImage('3', { id: '<b@x>', dispositionParameters: { filename: 'LOGO.png' } }),
+          // Its Content-ID is another image's file name: the Content-ID wins.
+          attachedImage('4', { id: '<pic.png>', dispositionParameters: { filename: 'one.png' } }),
+          attachedImage('5', { id: '<c@x>', dispositionParameters: { filename: 'pic.png' } }),
+        ],
+      }, { '1': '<img src="cid:logo.png"><img src="cid:pic.png">', '2': PNG, '3': 'AAAA', '4': 'BBBB', '5': 'CCCC' });
+      const body = await mgr.fetchMessageBody(account, 42, 'INBOX');
+      expect(body.html).toBe('<img src="cid:logo.png"><img src="data:image/png;base64,BBBB">');
+      expect(body.attachments.map(a => a.filename)).toEqual(['logo.png', 'LOGO.png', 'pic.png']);
+    });
+
+    it('builds a data: URI the sanitizer keeps from image/jpg, image/x-png and other aliases', async () => {
+      const { mgr, account } = serve({
+        type: 'multipart/related',
+        childNodes: [
+          html(),
+          { part: '2', type: 'IMAGE/JPG', encoding: 'base64', size: 900, id: '<a@x>', disposition: 'inline' },
+          { part: '3', type: 'image/x-png', encoding: 'base64', size: 900, id: '<b@x>' },
+          attachedImage('4', { type: 'image/pjpeg', id: '<c@x>', dispositionParameters: { filename: 'c.jpg' } }),
+          attachedImage('5', { type: 'image/x-ms-bmp', id: '<d@x>', dispositionParameters: { filename: 'd.bmp' } }),
+        ],
+      }, {
+        '1': '<table background="cid:a@x"><tr><td background="cid:b@x"></td><td background="cid:c@x"></td><th background="cid:d@x"></th></tr></table>',
+        '2': '/9j/', '3': PNG, '4': 'AAAA', '5': 'Qk0=',
+      });
+      const body = await mgr.fetchMessageBody(account, 42, 'INBOX');
+      const { sanitizeEmail: realSanitize } = await vi.importActual('./emailSanitizer.js');
+      const shown = realSanitize(body.html);
+      for (const uri of ['data:image/jpeg;base64,/9j/', `data:image/png;base64,${PNG}`, 'data:image/jpeg;base64,AAAA', 'data:image/bmp;base64,Qk0=']) {
+        expect(shown).toContain(`background="${uri}"`);
+      }
+      expect(body.attachments).toEqual([]);
+    });
+
+    it('still matches a file name in a synced body outside a multipart/related only once its size is known', () => {
+      const structure = (size) => ({
+        type: 'multipart/mixed',
+        childNodes: [html(), { part: '2', type: 'application/octet-stream', encoding: 'base64', size, disposition: 'attachment', dispositionParameters: { filename: 'hdr.jpg' } }],
+      });
+      const doc = new Map([['1', Buffer.from('<img src="hdr.jpg">')]]);
+      expect(extractBodyFromMsg({ bodyStructure: structure(900), bodyParts: doc }).html).toMatch(/^<img src="cid:part-2-[0-9a-f]{12}@mailflow\.invalid">$/);
+      expect(extractBodyFromMsg({ bodyStructure: structure(0), bodyParts: doc }).html).toBe('<img src="hdr.jpg">');
+    });
+
+    // An HTML page, an SVG and a PDF, each sent as application/octet-stream (or untyped) and named
+    // like a PNG: what the HTML names them is not shown, and they stay files to download.
+    it('keeps a part named like an image whose bytes are not one a file, in a multipart/related or not', async () => {
+      const notImages = {
+        html: Buffer.from('<html><body>Hi</body></html>').toString('base64'),
+        svg: Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><script>x()</script></svg>').toString('base64'),
+        pdf: Buffer.from('%PDF-1.4\n%x\n').toString('base64'),
+      };
+      const octet = (part, name, extra) => ({ part, type: 'application/octet-stream', encoding: 'base64', size: 900, disposition: 'attachment', dispositionParameters: { filename: name }, ...extra });
+      for (const [kind, bytes] of Object.entries(notImages)) {
+        for (const related of [true, false]) {
+          const parts = [
+            html(related ? '1.1' : '1'),
+            octet(related ? '1.2' : '2', 'scan.png'),
+            octet(related ? '1.3' : '3', 'logo.png', { id: '<logo@x>' }),
+            // Inline with a Content-ID: walked as an inline image, so it is listed again.
+            octet(related ? '1.4' : '4', 'icon.png', { id: '<icon@x>', disposition: 'inline', type: '' }),
+          ];
+          const n = (p) => (related ? `1.${p}` : String(p));
+          const { mgr, account } = serve(related ? { type: 'multipart/related', childNodes: parts } : { type: 'multipart/mixed', childNodes: parts }, {
+            [n(1)]: '<img src="scan.png"><img src="cid:logo@x"><img src="cid:icon@x">',
+            [n(2)]: bytes, [n(3)]: bytes, [n(4)]: bytes,
+          });
+          const body = await mgr.fetchMessageBody(account, 42, 'INBOX');
+          const label = `${kind} ${related ? 'related' : 'mixed'}`;
+          expect(body.html, label).not.toContain('data:');
+          expect(body.attachments.map(a => a.filename).sort(), label).toEqual(['icon.png', 'logo.png', 'scan.png']);
+          expect(body.attachments.every(a => !a.shownInline && a.type === 'application/octet-stream'), label).toBe(true);
+          expect(body.inlineParts, label).toEqual([]);
+          // A part that will never be an image is no reason to fetch the body again.
+          expect(body.cidsComplete, label).toBe(true);
+        }
+      }
+    });
+
+    it('drops a related part named like an image from the list only once its bytes are one', async () => {
+      const { mgr, account } = serve({
+        type: 'multipart/related',
+        childNodes: [html(), { part: '2', type: 'application/octet-stream', encoding: 'base64', size: 900, disposition: 'attachment', dispositionParameters: { filename: 'hdr.png' } }, report],
+      }, { '1': '<img src="hdr.png">', '2': 'R0lGODlhAQABAAAAACw=', '3': 'JVBERi0=' });
+      const body = await mgr.fetchMessageBody(account, 42, 'INBOX');
+      // Named .png, but a GIF: shown as what it is.
+      expect(body.html).toBe('<img src="data:image/gif;base64,R0lGODlhAQABAAAAACw=">');
+      expect(body.attachments.map(a => a.filename)).toEqual(['invoice.pdf']);
+    });
+
+    // Quoted-printable image bytes read like QP text (=3D, =D0), which counted the image as missing:
+    // the body was never marked settled and every view fetched it again.
+    it('embeds a quoted-printable image as its decoded bytes, and counts the fetch complete', async () => {
+      const png = Buffer.concat([Buffer.from('89504e470d0a1a0a', 'hex'), Buffer.from('=\u00d0\u00d1 rest of a picture')]);
+      const qp = [...png].map(b => (b >= 33 && b <= 126 && b !== 61 ? String.fromCharCode(b) : `=${b.toString(16).toUpperCase().padStart(2, '0')}`)).join('');
+      for (const type of ['image/png', 'application/octet-stream']) {
+        const { mgr, account } = serve({
+          type: 'multipart/related',
+          childNodes: [html(), { part: '2', type, encoding: 'quoted-printable', size: 900, id: '<q@x>', disposition: 'inline', dispositionParameters: { filename: 'q.png' } }],
+        }, { '1': '<img src="cid:q@x">', '2': qp });
+        const body = await mgr.fetchMessageBody(account, 42, 'INBOX');
+        expect(body.html, type).toBe(`<img src="data:image/png;base64,${png.toString('base64')}">`);
+        expect(body.cidsComplete, type).toBe(true);
+        expect(body.attachments, type).toEqual([]);
+      }
+    });
+
+    it('settles a body whose image part holds text, rather than fetching it again on every view', async () => {
+      const { mgr, account } = serve({
+        type: 'multipart/related',
+        childNodes: [html(), { part: '2', type: 'image/svg+xml', encoding: 'quoted-printable', size: 900, id: '<s@x>', disposition: 'inline' }],
+      }, { '1': '<img src="cid:s@x">', '2': '<svg xmlns=3D"http://www.w3.org/2000/svg"></svg>' });
+      const body = await mgr.fetchMessageBody(account, 42, 'INBOX');
+      expect(body.html).toBe('<img src="cid:s@x">');
+      expect(body.cidsComplete).toBe(true);
+    });
+
+    it('lists an unreferenced inline part named like an image but holding a PDF once', async () => {
+      const { mgr, account } = serve({
+        type: 'multipart/mixed',
+        childNodes: [html(), { part: '2', type: 'application/octet-stream', encoding: 'base64', size: 900, id: '<s@x>', disposition: 'inline', dispositionParameters: { filename: 'scan.png' } }],
+      }, { '1': '<p>Scan attached</p>', '2': Buffer.from('%PDF-1.4').toString('base64') });
+      const body = await mgr.fetchMessageBody(account, 42, 'INBOX');
+      expect(body.attachments.map(a => a.filename)).toEqual(['scan.png']);
+    });
+
+    it('stays fast on cid: file name references', () => {
+      const structure = {
+        type: 'multipart/mixed',
+        childNodes: [html(), ...Array.from({ length: 200 }, (_, i) => attachedImage(String(i + 2), { dispositionParameters: { filename: `${'n'.repeat(2000)}${i}.png` } }))],
+      };
+      const time = (doc) => {
+        const started = performance.now();
+        extractBodyFromMsg({ bodyStructure: structure, bodyParts: new Map([['1', Buffer.from(doc)]]) });
+        return performance.now() - started;
+      };
+      // Against plain image URLs of the same size on the same machine.
+      const plain = time('<img src="https://x.example/a.png">'.repeat(10_000));
+      for (const doc of [
+        '<img src="cid:nnnnnnnnnnnnnnnnnnnnnnnnn.png">'.repeat(10_000),
+        `<img src="cid:${'%41'.repeat(100_000)}">`,
+        Array.from({ length: 10_000 }, (_, i) => `<img src="cid:${i}.png">`).join(''),
+        `<img src="cid:${' '.repeat(300_000)}`,
+      ]) {
+        expect(time(doc)).toBeLessThan(plain * 8 + 100);
+      }
+    });
+
+    it('stays fast on hostile HTML and names', () => {
+      const names = Array.from({ length: 200 }, (_, i) => `${'a'.repeat(2000)}${i}`);
+      const structure = {
+        type: 'multipart/related',
+        childNodes: [html(), ...names.map((name, i) => attachedImage(String(i + 2), { location: `b${'a'.repeat(1999)}`, dispositionParameters: { filename: name } }))],
+      };
+      const hostile = [
+        'a'.repeat(1_000_000),
+        `src=${' '.repeat(500_000)}"${'a'.repeat(500_000)}`,
+        `src="${'src="'.repeat(200_000)}`,
+        `url(${'('.repeat(500_000)}`,
+      ];
+      for (const doc of hostile) {
+        const started = performance.now();
+        extractBodyFromMsg({ bodyStructure: structure, bodyParts: new Map([['1', Buffer.from(doc)]]) });
+        expect(performance.now() - started).toBeLessThan(2000);
+      }
+    });
   });
 });
 
@@ -2019,6 +3099,67 @@ describe("connectAccount attaches 'error' before connect (#360)", () => {
     expect(ImapFlow).toHaveBeenCalledTimes(1);
     expect(errorListenersAtConnect).toBeGreaterThanOrEqual(1);
     expect(emitThrew).toBe(false);
+  });
+});
+
+// An OAuth account whose refresh failed for good retries a stale token on every tick. With the
+// refresh failure remembered, the rejection takes the long auth backoff (#674); without it,
+// a rejection right after a new token stays on the short path, as before.
+describe('connectAccount: the auth backoff for an OAuth account with a dead refresh', () => {
+  const setup = () => {
+    resolveForConnection.mockReset().mockRejectedValue(new Error('AUTHENTICATE failed.'));
+    getConnectionPolicy.mockResolvedValue({ allowPrivateHosts: true, allowInsecureTls: false });
+    query.mockReset().mockResolvedValue({ rows: [] });
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const mgr = new ImapManager(null);
+    clearInterval(mgr._healthCheckTimer);
+    clearInterval(mgr._snippetSchedulerTimer);
+    mgr.disconnectAccount = vi.fn(() => Promise.resolve());
+    mgr.broadcast = vi.fn();
+    return mgr;
+  };
+  const acct = { id: 'acct-dead-refresh', user_id: 'u1', email_address: 'me@outlook.com', oauth_provider: 'microsoft', imap_host: 'outlook.office365.com', imap_port: 993, imap_tls: true, auth_user: 'me@outlook.com' };
+  afterEach(() => { clearRefreshFailure(acct.id); vi.restoreAllMocks(); });
+
+  it('arms the long auth backoff when the refresh is known to be dead', async () => {
+    const mgr = setup();
+    noteRefreshFailure(acct.id, { code: 'oauth_reauth', detail: 'AADSTS70008: expired' });
+    const before = Date.now();
+    expect(await mgr.connectAccount(acct)).toBe(false);
+    expect(mgr._connectCooldown.get(acct.id)?.until).toBeGreaterThanOrEqual(before + 5 * 60 * 1000);
+  });
+
+  it('does not, for the same rejection with no refresh failure remembered', async () => {
+    const mgr = setup();
+    expect(await mgr.connectAccount(acct)).toBe(false);
+    expect(mgr._connectCooldown.has(acct.id)).toBe(false);
+  });
+});
+
+// A host the address check refuses (or an OAuth refresh that fails) used to throw before the
+// try that releases the in-progress lock: the account stayed "connecting" until a restart.
+describe('connectAccount when the host is refused', () => {
+  it('releases the lock and records the error, so the next attempt runs', async () => {
+    resolveForConnection.mockReset().mockRejectedValue(new Error('Host cannot be a private or reserved IP address'));
+    getConnectionPolicy.mockResolvedValue({ allowPrivateHosts: false, allowInsecureTls: false });
+    query.mockReset().mockResolvedValue({ rows: [] });
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    const mgr = new ImapManager(null);
+    clearInterval(mgr._healthCheckTimer);
+    clearInterval(mgr._snippetSchedulerTimer);
+    mgr.disconnectAccount = vi.fn(() => Promise.resolve());
+    mgr.broadcast = vi.fn();
+    const acct = { id: 'acct-refused', user_id: 'u1', imap_host: '2130706433', imap_port: 993, imap_tls: true, auth_user: 'u', auth_pass: 'enc' };
+
+    expect(await mgr.connectAccount(acct)).toBe(false);
+    expect(mgr.connectingAccounts.has(acct.id)).toBe(false);
+    expect(query.mock.calls.some(([sql, params]) => /SET sync_error/.test(sql) && /private or reserved/.test(params[0]))).toBe(true);
+    // Not "Already connecting": the second attempt reaches the host check again.
+    expect(await mgr.connectAccount(acct)).toBe(false);
+    expect(resolveForConnection).toHaveBeenCalledTimes(2);
   });
 });
 
@@ -2139,6 +3280,17 @@ describe('syncFolders pruning', () => {
     expect(del[1]).toEqual(['acct-1', ['INBOX', 'Projects-Renamed', 'Projects-Renamed/Sub']]);
   });
 
+  // #914: QQ Mail lists its "Other folders" parent as \NoSelect. Attributes are case-insensitive.
+  it.each(['\\Noselect', '\\NoSelect', '\\NOSELECT', '\\NonExistent', '\\nonexistent'])('stores a folder listed with %s as not selectable', async (attr) => {
+    const client = { list: vi.fn().mockResolvedValue([
+      { path: 'INBOX', name: 'INBOX', delimiter: '/', flags: new Set(['\\HasNoChildren']) },
+      { path: 'Parent', name: 'Parent', delimiter: '/', flags: new Set([attr, '\\HasChildren']) },
+    ]) };
+    await ImapManager.prototype.syncFolders.call({}, account, client);
+    const inserts = query.mock.calls.filter(([sql]) => sql.includes('INSERT INTO folders (account_id, path, name, delimiter, special_use, no_select)'));
+    expect(inserts.map(([, p]) => [p[1], p[5]])).toEqual([['INBOX', false], ['Parent', true]]);
+  });
+
   it('never prunes on an empty LIST response', async () => {
     const client = { list: vi.fn().mockResolvedValue([]) };
     await ImapManager.prototype.syncFolders.call({}, account, client);
@@ -2159,6 +3311,22 @@ describe('syncFolders pruning', () => {
     const del = query.mock.calls.find(([sql]) => sql.includes('DELETE FROM messages'));
     expect(del).toBeTruthy();
     expect(del[1]).toEqual(['acct-1', ['Newsletter']]);
+  });
+
+  it('reports the folder and thread from the returned deletion row', async () => {
+    query.mockImplementation(async sql => {
+      if (sql.includes('DELETE FROM folders')) return { rows: [{ path: 'Todo' }, { path: 'Delegated' }] };
+      if (sql.includes('DELETE FROM messages')) return { rows: [{ folder: 'Delegated', thread_key: 'a' }], rowCount: 1 };
+      return { rows: [] };
+    });
+    const hook = vi.spyOn(pluginRegistry, 'runHook').mockResolvedValue([]);
+    try {
+      await ImapManager.prototype.syncFolders.call({}, account, { list: async () => [{ path: 'INBOX' }] });
+      expect(query.mock.calls.find(([sql]) => sql.includes('DELETE FROM messages'))[0]).toContain('RETURNING folder, thread_key');
+      expect(hook.mock.calls.filter(([name]) => name === 'messageRowsDeleted')).toEqual([
+        ['messageRowsDeleted', { account, folder: 'Delegated', threadKeys: ['a'] }],
+      ]);
+    } finally { hook.mockRestore(); }
   });
 
   it('touches no message rows when no folder was pruned', async () => {
@@ -2308,16 +3476,14 @@ describe('classifyMoveBySearch (#407 empty-uidMap reconciliation)', () => {
       expect(r.succeeded).toEqual([]);
       expect(r.failed).toEqual([4, 5, 6]);
       expect(r.staleCount).toBeNull();
-      expect(r.mappable).toBe(false);
     }
   });
 
-  it('clean move: all left source, all arrived -> succeeded + mappable', () => {
+  it('clean move: all left source, all arrived -> succeeded', () => {
     const r = classifyMoveBySearch([4, 5, 6], /*remaining*/ [], /*destArrived*/ 3);
     expect(r.succeeded).toEqual([4, 5, 6]);
     expect(r.failed).toEqual([]);
     expect(r.staleCount).toBe(0);
-    expect(r.mappable).toBe(true);
   });
 
   it('stale UID in batch: fewer arrived than left -> ALL failed, no wrong-deletion', () => {
@@ -2327,7 +3493,6 @@ describe('classifyMoveBySearch (#407 empty-uidMap reconciliation)', () => {
     expect(r.succeeded).toEqual([]);
     expect(r.failed).toEqual([2, 3, 4, 5, 6]);
     expect(r.staleCount).toBe(2);
-    expect(r.mappable).toBe(false);
   });
 
   it('partial move failure: some still in source -> those are failed, the rest succeeded', () => {
@@ -2336,7 +3501,6 @@ describe('classifyMoveBySearch (#407 empty-uidMap reconciliation)', () => {
     expect(r.succeeded).toEqual([4]);
     expect(r.failed).toEqual([5, 6]);
     expect(r.staleCount).toBe(0);
-    expect(r.mappable).toBe(true);
   });
 
   it('nothing left the source -> all failed (move did not happen)', () => {
@@ -2346,16 +3510,209 @@ describe('classifyMoveBySearch (#407 empty-uidMap reconciliation)', () => {
     expect(r.staleCount).toBe(0);
   });
 
-  it('destination not verifiable (null) -> trust source-absence, not mappable, stale unknown', () => {
+  it('destination not verifiable (null) -> trust source-absence, stale unknown', () => {
     const r = classifyMoveBySearch([4, 5, 6], /*remaining*/ [], /*destArrived*/ null);
     expect(r.succeeded).toEqual([4, 5, 6]);
     expect(r.failed).toEqual([]);
     expect(r.staleCount).toBeNull();
-    expect(r.mappable).toBe(false);
+  });
+
+  // What else reaches the destination meanwhile arrives in the same UID range, so the count can
+  // make up for a stale UID. The source as a FETCH found it before the move says which one it was.
+  it('with the source as it was before the move: a UID that was not there is stale, whatever arrived', () => {
+    const r = classifyMoveBySearch([5, 9], /*remaining*/ [], /*destArrived*/ 2, /*presentBefore*/ new Set([5]));
+    expect(r.succeeded).toEqual([5]);
+    expect(r.failed).toEqual([9]);
+    expect(r.staleCount).toBe(1);
+  });
+
+  it('with the source as it was before the move: one still there failed, one that left moved', () => {
+    const r = classifyMoveBySearch([4, 5, 6], /*remaining*/ [6], /*destArrived*/ null, new Set([4, 5, 6]));
+    expect(r.succeeded).toEqual([4, 5]);
+    expect(r.failed).toEqual([6]);
+    expect(r.staleCount).toBe(0);
+  });
+});
+
+// pairMovedCopies finds a moved message among the destination's arrivals by its content: the
+// Message-ID, sender, subject, Date header and size together. Each case below differs in one part
+// only, so it fails when that part is left out of the match.
+describe('pairMovedCopies', () => {
+  const copy = (uid, { size = 100, ...envelope } = {}) => ({
+    uid, size,
+    envelope: { messageId: '<a@example.com>', subject: 'Subject', from: [{ address: 'sender@example.com' }], date: new Date('2026-10-01T10:00:00Z'), ...envelope },
+  });
+  const pairs = (moved, arrivals) => [...pairMovedCopies(moved, arrivals)];
+
+  it.each([
+    ['size', { size: 200 }],
+    ['Date header', { date: new Date('2026-10-01T10:00:01Z') }],
+    ['subject', { subject: 'Re: Subject' }],
+    ['sender', { from: [{ address: 'other@example.com' }] }],
+    ['Message-ID', { messageId: '<b@example.com>' }],
+  ])('tells apart an arrival that differs only in its %s', (_part, other) => {
+    expect(pairs([copy(5)], [copy(40, other), copy(41)])).toEqual([[5, 41]]);
+  });
+
+  it('pairs a message with no Message-ID by the rest of its content', () => {
+    const none = { messageId: undefined };
+    expect(pairs([copy(5, none)], [copy(40), copy(41, none)])).toEqual([[5, 41]]);
+    expect(pairs([copy(5, { messageId: '<>' })], [copy(40), copy(41, none)])).toEqual([[5, 41]]);
+  });
+
+  it('pairs nothing when two arrivals carry the same content', () => {
+    expect(pairs([copy(5)], [copy(40), copy(41)])).toEqual([]);
+  });
+
+  it('pairs nothing for several identical moved messages, even when only one copy arrived', () => {
+    expect(pairs([copy(5), copy(6)], [copy(40)])).toEqual([]);
+    expect(pairs([copy(5), copy(6)], [copy(40), copy(41)])).toEqual([]);
+  });
+
+  it('pairs each of several different messages with its own arrival, whatever the order', () => {
+    expect(pairs([copy(5, { subject: 'A' }), copy(6, { subject: 'B' })], [copy(40, { subject: 'B' }), copy(41), copy(42, { subject: 'A' })]))
+      .toEqual([[5, 42], [6, 40]]);
   });
 });
 
 // ── sync_error recording — every path that gives up records, every success clears ──────────
+
+// What the UI is told to do about a failure (#674): every recording site goes through
+// _recordAccountError, so the code is decided there, next to the text.
+describe('_recordAccountError: sync_error_code', () => {
+  const ctx = () => ({ _syncErrorState: new Map(), _accountErrorStreak: new Map(), broadcast: vi.fn() });
+  const outlook = { id: 'ms-1', user_id: 'u1', email_address: 'maria.lopez@outlook.com', oauth_provider: 'microsoft', oauth_tenant_id: 'consumers' };
+  const work = { id: 'ms-2', user_id: 'u1', email_address: 'maria@contoso.example', oauth_provider: 'microsoft', oauth_tenant_id: 'common' };
+  const pw = { id: 'pw-1', user_id: 'u1', email_address: 'maria@example.com', oauth_provider: null };
+  const written = () => query.mock.calls.find(([sql]) => /SET sync_error = \$1/.test(sql))?.[1];
+
+  beforeEach(() => { query.mockReset(); query.mockResolvedValue({ rows: [] }); });
+  afterEach(() => { for (const a of [outlook, work, pw]) clearRefreshFailure(a.id); });
+
+  it.each([
+    [outlook, 'User is authenticated but not connected.', 'ms_imap_disabled_personal'],
+    [work, 'User is authenticated but not connected.', 'ms_imap_disabled_work'],
+    [outlook, 'AUTHENTICATE failed.', 'oauth_reauth'],
+    [pw, '[AUTHENTICATIONFAILED] Invalid credentials', 'auth_failed'],
+    [pw, 'getaddrinfo ENOTFOUND imap.example.com', 'connection'],
+  ])('records %#: %s as %s, in the row and to the client', async (account, detail, code) => {
+    const self = ctx();
+    await ImapManager.prototype._recordAccountError.call(self, account, detail);
+    expect(written()).toEqual([detail, account.id, code]);
+    expect(self.broadcast).toHaveBeenCalledWith({ type: 'account_error', accountId: account.id, error: detail, code }, 'u1');
+  });
+
+  it('records a refresh that failed for good instead of the AUTHENTICATE failure it caused', async () => {
+    const self = ctx();
+    noteRefreshFailure(outlook.id, { code: 'oauth_reauth', detail: 'AADSTS700082: The refresh token has expired due to inactivity.' });
+    await ImapManager.prototype._recordAccountError.call(self, outlook, 'AUTHENTICATE failed.');
+    expect(written()).toEqual(['AADSTS700082: The refresh token has expired due to inactivity.', outlook.id, 'oauth_reauth']);
+  });
+
+  it('rewrites the same text when its code changes', async () => {
+    const self = ctx();
+    const acct = { ...outlook, id: 'ms-dedup' };
+    noteFreshToken(acct.id);
+    await ImapManager.prototype._recordAccountError.call(self, acct, 'AUTHENTICATE failed.');
+    expect(written()).toEqual(['AUTHENTICATE failed.', acct.id, 'connection']);
+    // The token is no longer fresh: same text, now "sign in again".
+    noteFreshToken(acct.id, Date.now() - 60 * 60 * 1000);
+    query.mockClear();
+    await ImapManager.prototype._recordAccountError.call(self, acct, 'AUTHENTICATE failed.');
+    expect(written()).toEqual(['AUTHENTICATE failed.', acct.id, 'oauth_reauth']);
+    // And unchanged, it is not written again.
+    query.mockClear();
+    await ImapManager.prototype._recordAccountError.call(self, acct, 'AUTHENTICATE failed.');
+    expect(written()).toBeUndefined();
+  });
+
+  it('clears the code with the text', async () => {
+    const self = ctx();
+    await ImapManager.prototype._recordAccountError.call(self, outlook, 'User is authenticated but not connected.');
+    await ImapManager.prototype._clearAccountError.call(self, outlook);
+    expect(query).toHaveBeenLastCalledWith('UPDATE email_accounts SET sync_error = NULL, sync_error_code = NULL WHERE id = $1', [outlook.id]);
+    expect(self.broadcast).toHaveBeenLastCalledWith({ type: 'account_connected', accountId: outlook.id }, 'u1');
+  });
+});
+
+describe('ensureFreshToken: a refresh that cannot succeed is remembered, not swallowed', () => {
+  const soon = () => new Date(Date.now() + 60 * 1000).toISOString();
+  const account = () => ({ id: 'ms-9', email_address: 'me@outlook.com', oauth_provider: 'microsoft', oauth_token_expiry: soon() });
+
+  beforeEach(() => { vi.spyOn(console, 'error').mockImplementation(() => {}); vi.spyOn(console, 'log').mockImplementation(() => {}); });
+  afterEach(() => { clearRefreshFailure('ms-9'); vi.restoreAllMocks(); refreshMicrosoftToken.mockReset(); });
+
+  it('notes a terminal failure and goes on with the stored token', async () => {
+    const err = Object.assign(new Error('AADSTS70008: The refresh token has expired due to inactivity.'), { accountErrorCode: 'oauth_reauth' });
+    refreshMicrosoftToken.mockRejectedValueOnce(err);
+    const a = account();
+    await expect(ensureFreshToken(a)).resolves.toBe(a);
+    expect(refreshFailureFor('ms-9')).toEqual({ code: 'oauth_reauth', detail: err.message });
+  });
+
+  it('does not note a failure that may pass by itself', async () => {
+    refreshMicrosoftToken.mockRejectedValueOnce(new Error('fetch failed'));
+    await ensureFreshToken(account());
+    expect(refreshFailureFor('ms-9')).toBeNull();
+  });
+
+  it('writes a refreshed token into the account object its caller keeps', async () => {
+    const later = new Date(Date.now() + 3600 * 1000).toISOString();
+    refreshMicrosoftToken.mockImplementationOnce(async (a) => ({
+      ...a, oauth_access_token: 'new', oauth_refresh_token: 'rotated', oauth_token_expiry: later,
+    }));
+    const held = account();
+    await ensureFreshToken(held);
+    expect(held).toMatchObject({ oauth_access_token: 'new', oauth_refresh_token: 'rotated', oauth_token_expiry: later });
+    await ensureFreshToken(held);
+    expect(refreshMicrosoftToken).toHaveBeenCalledOnce();
+  });
+
+  it('forgets the failure once a refresh succeeds', async () => {
+    noteRefreshFailure('ms-9', { code: 'oauth_reauth', detail: 'old' });
+    refreshMicrosoftToken.mockImplementationOnce(async (a) => ({ ...a, oauth_access_token: 'new' }));
+    await ensureFreshToken(account());
+    expect(refreshFailureFor('ms-9')).toBeNull();
+  });
+});
+
+describe('forgetAccountError', () => {
+  beforeEach(() => { query.mockReset(); query.mockResolvedValue({ rows: [] }); });
+
+  it('clears the row and the cache, so the same failure after a retry is written again', async () => {
+    const acct = { id: 'f1', user_id: 'u1', email_address: 'x@example.com' };
+    const self = { _syncErrorState: new Map(), _accountErrorStreak: new Map(), _errorForgets: new Map(), broadcast: vi.fn(), forgetAccountError: ImapManager.prototype.forgetAccountError };
+    await ImapManager.prototype._recordAccountError.call(self, acct, 'Invalid credentials');
+    await self.forgetAccountError('f1');
+    expect(query).toHaveBeenLastCalledWith('UPDATE email_accounts SET sync_error = NULL, sync_error_code = NULL WHERE id = $1', ['f1']);
+    query.mockClear();
+    await ImapManager.prototype._recordAccountError.call(self, acct, 'Invalid credentials');
+    expect(query).toHaveBeenCalledTimes(1);
+  });
+
+  it('tells open account lists the error is gone', async () => {
+    const self = { _syncErrorState: new Map(), _errorForgets: new Map(), broadcast: vi.fn() };
+    await ImapManager.prototype.forgetAccountError.call(self, 'f2', 'u1');
+    expect(self.broadcast).toHaveBeenCalledWith({ type: 'account_connected', accountId: 'f2' }, 'u1');
+  });
+
+  it('a record in flight during the forget does not cache its text, so the next identical failure is written', async () => {
+    const acct = { id: 'f3', user_id: 'u1', email_address: 'x@example.com' };
+    const self = { _syncErrorState: new Map(), _accountErrorStreak: new Map(), _errorForgets: new Map(), broadcast: vi.fn() };
+    let release;
+    query.mockImplementationOnce(() => new Promise(r => { release = () => r({ rows: [] }); }));
+    const inFlight = ImapManager.prototype._recordAccountError.call(self, acct, 'Invalid credentials');
+    await new Promise(r => setTimeout(r, 0));
+    // The forget's UPDATE lands, then the in-flight record's write completes.
+    await ImapManager.prototype.forgetAccountError.call(self, 'f3', 'u1');
+    release();
+    await inFlight;
+    expect(self._syncErrorState.has('f3')).toBe(false);
+    query.mockClear();
+    await ImapManager.prototype._recordAccountError.call(self, acct, 'Invalid credentials');
+    expect(query).toHaveBeenCalledTimes(1);
+  });
+});
 
 describe('_recordAccountError / _clearAccountError', () => {
   const acct = { id: 'a1', user_id: 'u1', email_address: 'x@example.com' };
@@ -2386,11 +3743,11 @@ describe('_recordAccountError / _clearAccountError', () => {
     expect(m.broadcast).not.toHaveBeenCalled();
     await m._recordAccountError(acct, 'IMAP connect timeout (30000ms)');
     expect(query).toHaveBeenCalledWith(
-      'UPDATE email_accounts SET sync_error = $1 WHERE id = $2',
-      ['IMAP connect timeout (30000ms)', 'a1'],
+      'UPDATE email_accounts SET sync_error = $1, sync_error_code = $3 WHERE id = $2',
+      ['IMAP connect timeout (30000ms)', 'a1', 'connection'],
     );
     expect(m.broadcast).toHaveBeenCalledWith(
-      { type: 'account_error', accountId: 'a1', error: 'IMAP connect timeout (30000ms)' }, 'u1',
+      { type: 'account_error', accountId: 'a1', error: 'IMAP connect timeout (30000ms)', code: 'connection' }, 'u1',
     );
   });
 
@@ -2414,7 +3771,7 @@ describe('_recordAccountError / _clearAccountError', () => {
     m.broadcast.mockClear();
     await m._clearAccountError(acct);
     expect(query).toHaveBeenLastCalledWith(
-      'UPDATE email_accounts SET sync_error = NULL WHERE id = $1', ['a1'],
+      'UPDATE email_accounts SET sync_error = NULL, sync_error_code = NULL WHERE id = $1', ['a1'],
     );
     expect(m.broadcast).toHaveBeenCalledWith({ type: 'account_connected', accountId: 'a1' }, 'u1');
   });
@@ -2573,7 +3930,9 @@ describe('hung IMAP transport recovery', () => {
   beforeEach(() => {
     vi.useFakeTimers();
     query.mockReset();
-    query.mockResolvedValue({ rows: [] });
+    // The tick re-reads the account it holds: a live, enabled one here.
+    query.mockImplementation(async (sql) => (sql.startsWith('SELECT * FROM email_accounts')
+      ? { rows: [{ ...acct, enabled: true }] } : { rows: [] }));
     vi.spyOn(console, 'error').mockImplementation(() => {});
   });
   afterEach(() => {
@@ -2611,6 +3970,30 @@ describe('hung IMAP transport recovery', () => {
     expect(successor.close).not.toHaveBeenCalled();
     expect(mgr.connections.get(acct.id)).toBe(successor);
     expect(client.logout).not.toHaveBeenCalled();
+  });
+  it('applies a settings change made while connected on the next tick', async () => {
+    const { mgr } = setup();
+    const held = { ...acct, antispam_enabled: false };
+    query.mockImplementation(async (sql) => (sql.startsWith('SELECT * FROM email_accounts')
+      ? { rows: [{ ...acct, enabled: true, antispam_enabled: true }] } : { rows: [] }));
+    mgr.syncMessages = vi.fn(async (account) => { expect(account.antispam_enabled).toBe(true); return {}; });
+    await mgr._syncTick(held);
+    expect(mgr.syncMessages).toHaveBeenCalledOnce();
+    expect(held.antispam_enabled).toBe(true);
+  });
+  it('disconnects an account removed or disabled while connected, instead of syncing it', async () => {
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    for (const rows of [[], [{ ...acct, enabled: false }]]) {
+      const { mgr, client } = setup();
+      query.mockImplementation(async () => ({ rows }));
+      mgr.syncIntervals.set(acct.id, setInterval(() => {}, 60000));
+      mgr.syncMessages = vi.fn();
+      await mgr._syncTick(acct);
+      expect(mgr.syncMessages).not.toHaveBeenCalled();
+      expect(client.close).toHaveBeenCalledOnce();
+      expect(mgr.connections.has(acct.id)).toBe(false);
+      expect(mgr.syncIntervals.has(acct.id)).toBe(false);
+    }
   });
   it('disconnect completes even when graceful logout would never settle', async () => {
     const { mgr, client } = setup();
@@ -2725,6 +4108,7 @@ describe('Gmail label memberships (#418)', () => {
   });
   afterEach(() => { vi.clearAllTimers(); vi.useRealTimers(); vi.restoreAllMocks(); });
   const manager = () => ({ backfillRunning: new Set(), broadcast: vi.fn(), pluginFacade: {}, _secondaryConnectBlocked: () => null, _noteSecondaryRefusal: vi.fn(),
+    maybeClassifyNewMessage: vi.fn(),
     // A re-sync of cached rows now routes flags through the bulk path (#495) instead of
     // re-upserting each row, so the bare-object manager needs the real method.
     _applyFlagUpdates: ImapManager.prototype._applyFlagUpdates });
@@ -2749,6 +4133,167 @@ describe('Gmail label memberships (#418)', () => {
       });
     }
   }
+  for (const mode of ['sync', 'backfill']) {
+    for (const [host, expected] of [['imap.gmail.com', '9007199254740993'], ['imap.example.test', null]]) {
+      it(`${mode} scopes provider identity to Gmail on ${host}`, async () => {
+        acct.imap_host = host;
+        parseMessage.mockImplementation(async m => ({ ...parsed(m.uid), providerMsgid: '9007199254740993' }));
+        await (mode === 'sync' ? sync : backfill)(manager(), 'INBOX');
+        const [sql, values] = query.mock.calls.find(([sql]) => sql.includes('INSERT INTO messages'));
+        const columns = sql.match(/INSERT INTO messages\s*\(([^)]*)\)/)[1].split(',').map(c => c.trim());
+        expect(columns).toContain('provider_msgid');
+        expect(values[columns.indexOf('provider_msgid')]).toBe(expected);
+      });
+    }
+  }
+  // A FETCH that names one message the server cannot produce fails as a whole (Gmail's "Some
+  // messages could not be FETCHed"). Backfill used to retry it forever at a batch of 10.
+  it('isolates a message the server refuses to hand over, skips it, and backfills the rest', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    serverUids = Array.from({ length: 30 }, (_, k) => k + 1);
+    ImapFlow.mockImplementation(function () {
+      const client = clientFor('INBOX');
+      const fetchAll = client.fetch;
+      client.fetch = vi.fn(function (range, ...rest) {
+        if (!range.includes(':') && range.split(',').map(Number).includes(17)) {
+          return (async function* () {
+            if (range) throw new Error('Some messages could not be FETCHed (Failure)');
+            yield null;
+          })();
+        }
+        return fetchAll(range, ...rest);
+      });
+      return client;
+    });
+    const pending = ImapManager.prototype.backfillMessages.call(manager(), acct, 'INBOX');
+    await vi.runAllTimersAsync();
+    await pending;
+    expect(rows.filter(r => r.folder === 'INBOX').map(r => r.uid).sort((a, b) => a - b))
+      .toEqual(serverUids.filter(uid => uid !== 17));
+    const written = query.mock.calls.filter(([sql]) => sql.includes('INSERT INTO unfetchable_uids'));
+    expect(written.some(([, params]) => params[2].map(Number).includes(17))).toBe(true);
+  });
+  // #920 review: the run that writes a refused message off logged it twice, once from
+  // noteUnfetchable ("giving up on UID") and once as the skip. One message, one line.
+  for (const [attempts, writtenOff] of [[3, true], [1, false]]) {
+    it(`logs one line for a refused message${writtenOff ? ' that this run writes off' : ' still below the write-off'}`, async () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+      serverUids = Array.from({ length: 30 }, (_, k) => k + 1);
+      const base = query.getMockImplementation();
+      query.mockImplementation(async (sql, params) => (sql.includes('INSERT INTO unfetchable_uids')
+        ? { rows: params[2].map(uid => ({ uid, attempts })) } : base(sql, params)));
+      ImapFlow.mockImplementation(function () {
+        const client = clientFor('INBOX');
+        const fetchAll = client.fetch;
+        client.fetch = vi.fn(function (range, ...rest) {
+          if (!range.includes(':') && range.split(',').map(Number).includes(17)) {
+            return (async function* () {
+              if (range) throw new Error('Some messages could not be FETCHed (Failure)');
+              yield null;
+            })();
+          }
+          return fetchAll(range, ...rest);
+        });
+        return client;
+      });
+      const pending = ImapManager.prototype.backfillMessages.call(manager(), acct, 'INBOX');
+      await vi.runAllTimersAsync();
+      await pending;
+      const about17 = warn.mock.calls.map(c => String(c[0])).filter(m => /UID 17\b/.test(m));
+      expect(about17).toHaveLength(1);
+      expect(about17[0]).toMatch(/^Backfill skipping UID 17 in .*: the server refused it 3 times \(Some messages could not be FETCHed/);
+      if (writtenOff) expect(about17[0]).toMatch(/; giving up on it after 3 attempts, not counted as missing for the next 7 days$/);
+      else expect(about17[0]).not.toMatch(/giving up/);
+    });
+  }
+  // Throttling or a dropped connection says nothing about the message a FETCH named: it must not
+  // count toward writing that message off, and a run that cannot get through ends instead.
+  // Dovecot's default for a corrupt message (imap_fetch_failure disconnect-immediately) drops the
+  // connection instead of answering NO. Every retry logs in again first, so a FETCH of one UID that
+  // keeps dropping a working connection is that message: it counts toward the write-off.
+  it('writes off a message whose FETCH drops the connection every time, and backfills the rest', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    serverUids = Array.from({ length: 30 }, (_, k) => k + 1);
+    ImapFlow.mockImplementation(function () {
+      const client = clientFor('INBOX');
+      const fetchAll = client.fetch;
+      client.fetch = vi.fn(function (range, ...rest) {
+        if (!range.includes(':') && range.split(',').map(Number).includes(17)) {
+          return (async function* () {
+            if (range) throw new Error('Connection not available');
+            yield null;
+          })();
+        }
+        return fetchAll(range, ...rest);
+      });
+      return client;
+    });
+    const pending = ImapManager.prototype.backfillMessages.call(manager(), acct, 'INBOX');
+    await vi.runAllTimersAsync();
+    await pending;
+    const written = query.mock.calls.filter(([sql]) => sql.includes('INSERT INTO unfetchable_uids'));
+    expect(written.some(([, params]) => params[2].map(Number).includes(17))).toBe(true);
+    expect(rows.filter(r => r.folder === 'INBOX').map(r => r.uid).sort((a, b) => a - b))
+      .toEqual(serverUids.filter(uid => uid !== 17));
+  });
+
+  it('writes nothing off when the failures are throttling, and ends the run', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    serverUids = Array.from({ length: 30 }, (_, k) => k + 1);
+    ImapFlow.mockImplementation(function () {
+      const client = clientFor('INBOX');
+      const fetchAll = client.fetch;
+      client.fetch = vi.fn(function (range, ...rest) {
+        if (!range.includes(':') && range.split(',').map(Number).includes(17)) {
+          return (async function* () {
+            if (range) throw new Error('NO [THROTTLED] Account exceeded command or bandwidth limits');
+            yield null;
+          })();
+        }
+        return fetchAll(range, ...rest);
+      });
+      return client;
+    });
+    const pending = ImapManager.prototype.backfillMessages.call(manager(), acct, 'INBOX');
+    await vi.runAllTimersAsync();
+    await pending;
+    expect(query.mock.calls.some(([sql]) => sql.includes('INSERT INTO unfetchable_uids'))).toBe(false);
+    // Newest first: 30 down to 18 came in, and the run ended at 17 instead of writing it off.
+    expect(rows.filter(r => r.folder === 'INBOX').map(r => r.uid).sort((a, b) => a - b))
+      .toEqual(Array.from({ length: 13 }, (_, k) => k + 18));
+  });
+
+  it('grows the batch back after a failure streak passes', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    serverUids = Array.from({ length: 600 }, (_, k) => k + 1);
+    let failures = 3;
+    const sizes = [];
+    ImapFlow.mockImplementation(function () {
+      const client = clientFor('INBOX');
+      const fetchAll = client.fetch;
+      client.fetch = vi.fn(function (range, ...rest) {
+        if (!range.includes(':')) {
+          sizes.push(range.split(',').length);
+          if (failures-- > 0) {
+            return (async function* () { if (range) throw new Error('Connection not available'); yield null; })();
+          }
+        }
+        return fetchAll(range, ...rest);
+      });
+      return client;
+    });
+    const pending = ImapManager.prototype.backfillMessages.call(manager(), acct, 'INBOX');
+    await vi.runAllTimersAsync();
+    await pending;
+    // Three failures at 500, halved to 250, which passes; back to 500, which takes the other 350.
+    expect(sizes).toEqual([500, 500, 500, 250, 350]);
+  });
+
   it('repairs an older INBOX hole even when cached counts and maximum UID look complete', async () => {
     serverUids = [1, 2];
     rows = [{ folder: 'INBOX', uid: 2 }, { folder: 'INBOX', uid: 3 },
@@ -2869,17 +4414,34 @@ describe('folder integrity reconciliation safety', () => {
   });
   it('only removes old unguarded cached rows from a verified empty folder and checks the UID epoch in SQL', async () => {
     const { mgr } = setup([]);
+    const order = [];
     mgr._isMoveUidGuarded = (_a, _f, uid) => uid === 2;
-    query.mockResolvedValue({ rows: [{ uid: '1', synced_at: new Date(0) }, { uid: '2', synced_at: new Date(0) }, { uid: '3', synced_at: new Date(Date.now() + 60000) }], rowCount: 1 });
+    query.mockImplementation(async sql => {
+      if (sql.startsWith('SELECT uid,')) return { rows: [
+        { uid: '1', synced_at: new Date(0) }, { uid: '2', synced_at: new Date(0) },
+        { uid: '3', synced_at: new Date(Date.now() + 60000) },
+      ] };
+      if (sql.startsWith('DELETE')) return { rows: [{ thread_key: 'actual' }], rowCount: 1 };
+      if (sql.includes('UPDATE folders f')) order.push('recount');
+      return { rows: [], rowCount: 0 };
+    });
+    const hook = vi.spyOn(pluginRegistry, 'runHook').mockImplementation(async name => {
+      if (name === 'messageRowsDeleted') order.push('hook');
+      return [];
+    });
     await mgr._refreshObservedFolder(acct, 'Sent', observed);
     const deletion = query.mock.calls.find(([sql]) => sql.startsWith('DELETE'));
     expect(deletion[1][2]).toEqual([1]);
     expect(deletion[0]).toContain('uid_validity=$5');
+    expect(deletion[0]).toContain('RETURNING thread_key');
+    expect(hook).toHaveBeenCalledWith('messageRowsDeleted', { account: acct, folder: 'Sent', threadKeys: ['actual'] });
+    expect(order).toEqual(['recount', 'hook']);
   });
+
   it('backs off unresolved membership without blocking other folders or advancing a checkpoint', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     const { mgr } = setup([]);
-    Object.assign(mgr, { _statusSyncBackoff: new Map(), _statusSyncRunning: new Set(), backfillRunning: new Set(), onDemandSyncing: new Set(), _secondaryConnectBlocked: () => null, _noteSecondaryRefusal: vi.fn(),
+    Object.assign(mgr, { _statusSyncBackoff: new Map(), _statusSyncRunning: new Set(), backfillRunning: new Set(), onDemandSyncing: new Map(), _secondaryConnectBlocked: () => null, _noteSecondaryRefusal: vi.fn(),
       _refreshObservedFolder: vi.fn().mockResolvedValue(false) });
     expect(mgr._queueObservedFolder(acct, 'INBOX', observed)).toBe(true);
     await new Promise(resolve => setImmediate(resolve));
@@ -2908,7 +4470,6 @@ describe('folder integrity reconciliation safety', () => {
   });
 });
 
-
 describe('backfill optional metadata fallback', () => {
   const query = { uid: true, flags: true, envelope: true, bodyStructure: true, headers: true };
   const collect = async iterator => { const out=[]; for await (const item of iterator) out.push(item.uid); return out; };
@@ -2929,7 +4490,9 @@ describe('backfill optional metadata fallback', () => {
   it('never invents rows for unfetchable UIDs or accepts unrequested/duplicate responses', async () => {
     const client = { fetch: vi.fn(async function* () { yield {uid:1}; yield {uid:1}; yield {uid:99}; }) };
     expect(await collect(fetchBackfillBatch(client,[1,2],query))).toEqual([1]);
-    expect(client.fetch).toHaveBeenCalledTimes(2);
+    expect(client.fetch).toHaveBeenCalledTimes(3);
+    // The last request reads only the header block, with BODY.PEEK (imapflow's headers: true).
+    expect(client.fetch.mock.calls[2]).toEqual(['2',{uid:true,flags:true,internalDate:true,size:true,headers:true},{uid:true}]);
   });
   it('propagates transport failure rather than declaring a partial batch complete', async () => {
     const client = { fetch: vi.fn(async function* () { yield {uid:1}; throw new Error('Disconnected'); }) };
@@ -3046,6 +4609,28 @@ describe('maybeClassifyNewMessage — antispam ingest hook', () => {
   });
 });
 
+// #892: a thread id taken from an oversized References or In-Reply-To entry overflowed the
+// thread_key btree indexes, so the message never imported. Each candidate is cut like the
+// Message-ID column (500 characters), which also keeps it equal to its parent's stored Message-ID.
+describe('computeThreadId caps oversized reference ids (#892)', () => {
+  beforeEach(() => { query.mockReset(); });
+
+  it('a provisional thread id from a huge first reference is cut to 500 characters', async () => {
+    const huge = `<${'r'.repeat(9000)}@example.com>`;
+    query.mockResolvedValueOnce({ rows: [] });
+    const id = await computeThreadId('acct-1', '<m@example.com>', null, `${huge} <p@example.com>`, 'Hi');
+    expect(id).toBe(huge.slice(0, 500));
+    expect(query.mock.calls[0][1][1]).toEqual([huge.slice(0, 500), '<p@example.com>']);
+  });
+
+  it('a huge In-Reply-To is looked up as its capped form, so it finds the stored parent', async () => {
+    const huge = `<${'q'.repeat(9000)}@example.com>`;
+    query.mockResolvedValueOnce({ rows: [{ message_id: huge.slice(0, 500), thread_id: 'root-thread' }] });
+    const id = await computeThreadId('acct-1', '<m@example.com>', huge, null, 'Re: Hi');
+    expect(id).toBe('root-thread');
+  });
+});
+
 describe('computeThreadId subject fallback requires a shared correspondent (#468)', () => {
   const ACCOUNT = 'acct-1';
   const OWNER = 'me@example.com';
@@ -3131,7 +4716,7 @@ describe('computeThreadId subject fallback requires a shared correspondent (#468
       ],
     });
 
-    const id = await computeThreadId(ACCOUNT, '<y@partner.com>', ...noHeaders, 'Status', {
+    const id = await computeThreadId(ACCOUNT, '<y@partner.com>', ...noHeaders, 'Re: Status', {
       fromEmail: 'anna@partner.com',
       to: [{ email: OWNER }],
       cc: [],
@@ -3146,7 +4731,7 @@ describe('computeThreadId subject fallback requires a shared correspondent (#468
       rows: [{ thread_id: 't', from_email: 'Anna@Partner.com', to_addresses: [{ email: OWNER }], cc_addresses: [] }],
     });
 
-    const id = await computeThreadId(ACCOUNT, '<z@partner.com>', ...noHeaders, 'Status', {
+    const id = await computeThreadId(ACCOUNT, '<z@partner.com>', ...noHeaders, 'Re: Status', {
       fromEmail: 'anna@PARTNER.COM', to: [], cc: [], own: OWNER.toUpperCase(),
     });
 
@@ -3163,7 +4748,7 @@ describe('computeThreadId subject fallback requires a shared correspondent (#468
       }],
     });
 
-    const id = await computeThreadId(ACCOUNT, '<w@partner.com>', ...noHeaders, 'Status', {
+    const id = await computeThreadId(ACCOUNT, '<w@partner.com>', ...noHeaders, 'Re: Status', {
       fromEmail: 'anna@partner.com', to: [], cc: [], own: OWNER,
     });
 
@@ -3214,21 +4799,21 @@ describe('computeThreadId subject fallback requires a shared correspondent (#468
     // Two unrelated senders writing to it have it in common, which is not correspondence:
     // forwarded mail, catch-all domains, mailing lists and BCC all produce this.
     const FWD_ACCOUNT = 'acct-forwarded';
-    getAccountAddresses.mockResolvedValue(['simanoom@gmail.com']);
+    getAccountAddresses.mockResolvedValue(['forward@example.com']);
     query.mockResolvedValueOnce({
       rows: [{
         thread_id: 'storage-alert-thread',
         from_email: 'alert-3385@lxisa.zub',
-        to_addresses: [{ email: 'me@aol.com' }],
+        to_addresses: [{ email: 'me@example.com' }],
         cc_addresses: [],
       }],
     });
 
     const id = await computeThreadId(FWD_ACCOUNT, '<second@yxcoi.isj>', ...noHeaders, 'Action required: storage 100% full', {
       fromEmail: 'alert-6476@yxcoi.isj',
-      to: [{ email: 'me@aol.com' }],
+      to: [{ email: 'me@example.com' }],
       cc: [],
-      own: 'simanoom@gmail.com',
+      own: 'forward@example.com',
     });
 
     expect(id).toBe('<second@yxcoi.isj>'); // its own thread, not the first sender's
@@ -3265,6 +4850,280 @@ describe('computeThreadId subject fallback requires a shared correspondent (#468
     });
 
     expect(id).toBe('header-thread');
+  });
+});
+
+describe('computeThreadId subject fallback needs evidence of a reply (#649)', () => {
+  const ACCOUNT = 'acct-649';
+  const OWNER = 'me@example.com';
+  const noHeaders = [null, null];
+  const SUBJECT = 'Order Confirmation for Eldridge from King David';
+
+  beforeEach(() => {
+    query.mockReset();
+    getAccountAddresses.mockReset();
+    getAccountAddresses.mockResolvedValue([OWNER]);
+  });
+
+  it('starts a new thread for the same sender and subject without a reply prefix', async () => {
+    // The report: every receipt for the same restaurant joined the one before it. A sender
+    // that is not obviously no-reply, so this is the same-sender rule on its own.
+    query.mockResolvedValueOnce({
+      rows: [{ thread_id: 'first-receipt', from_email: 'orders@shop.example', to_addresses: [{ email: OWNER }], cc_addresses: [] }],
+    });
+
+    const id = await computeThreadId(ACCOUNT, '<receipt-2@shop.example>', ...noHeaders, SUBJECT, {
+      fromEmail: 'orders@shop.example', to: [{ email: OWNER }], cc: [], own: OWNER,
+    });
+
+    expect(id).toBe('<receipt-2@shop.example>');
+  });
+
+  it('still joins the same sender when the subject carries a reply prefix', async () => {
+    // Someone following up on their own earlier message from a client that drops headers.
+    query.mockResolvedValueOnce({
+      rows: [{ thread_id: 'anna-thread', from_email: 'anna@partner.com', to_addresses: [{ email: OWNER }], cc_addresses: [] }],
+    });
+
+    const id = await computeThreadId(ACCOUNT, '<again@partner.com>', ...noHeaders, 'AW: Lunch on Friday', {
+      fromEmail: 'anna@partner.com', to: [{ email: OWNER }], cc: [], own: OWNER,
+    });
+
+    expect(id).toBe('anna-thread');
+  });
+
+  it('joins an exchange between two parties even without a prefix', async () => {
+    // Bob answers a message he was copied on, keeping the subject as it was.
+    query.mockResolvedValueOnce({
+      rows: [{
+        thread_id: 'numbers-thread',
+        from_email: 'anna@partner.com',
+        to_addresses: [{ email: OWNER }],
+        cc_addresses: [{ email: 'bob@partner.com' }],
+      }],
+    });
+
+    const id = await computeThreadId(ACCOUNT, '<bob@partner.com>', ...noHeaders, 'Quarterly numbers', {
+      fromEmail: 'bob@partner.com', to: [{ email: 'anna@partner.com' }], cc: [], own: OWNER,
+    });
+
+    expect(id).toBe('numbers-thread');
+  });
+
+  it('does not count a sender addressing its own mail to itself as an exchange', async () => {
+    // Bulk senders often put their own address in To and BCC everyone. That made each such
+    // message look like an answer to the one before it.
+    query.mockResolvedValueOnce({
+      rows: [{ thread_id: 'digest-1', from_email: 'digest@news.example', to_addresses: [{ email: 'digest@news.example' }], cc_addresses: [] }],
+    });
+
+    const id = await computeThreadId(ACCOUNT, '<digest-2@news.example>', ...noHeaders, 'Your weekly digest', {
+      fromEmail: 'digest@news.example', to: [{ email: 'digest@news.example' }], cc: [], own: OWNER,
+    });
+
+    expect(id).toBe('<digest-2@news.example>');
+  });
+
+  it('never uses the fallback for bulk mail, even with a reply prefix', async () => {
+    const id = await computeThreadId(ACCOUNT, '<list-2@lists.example>', ...noHeaders, 'Re: Weekly update', {
+      fromEmail: 'anna@partner.com', to: [{ email: OWNER }], cc: [], own: OWNER, isBulk: true,
+    });
+
+    expect(id).toBe('<list-2@lists.example>');
+    expect(query).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    'no-reply@doordash.com',
+    'noreply@example.com',
+    'NoReply@Example.com',
+    'donotreply@bank.example',
+    'do-not-reply@bank.example',
+    'do_not_reply@bank.example',
+    'no-reply-orders@shop.example',
+    'noreply+alerts@shop.example',
+  ])('never uses the fallback for a no-reply sender (%s)', async (from) => {
+    const id = await computeThreadId(ACCOUNT, '<alert-2@example.com>', ...noHeaders, `Re: ${SUBJECT}`, {
+      fromEmail: from, to: [{ email: OWNER }], cc: [], own: OWNER,
+    });
+
+    expect(id).toBe('<alert-2@example.com>');
+    expect(query).not.toHaveBeenCalled();
+  });
+
+  it('does not mistake an address that merely contains "reply" for a no-reply one', async () => {
+    query.mockResolvedValueOnce({
+      rows: [{ thread_id: 'reply-thread', from_email: 'replyteam@partner.com', to_addresses: [{ email: OWNER }], cc_addresses: [] }],
+    });
+
+    const id = await computeThreadId(ACCOUNT, '<r2@partner.com>', ...noHeaders, 'RE: Contract', {
+      fromEmail: 'replyteam@partner.com', to: [{ email: OWNER }], cc: [], own: OWNER,
+    });
+
+    expect(id).toBe('reply-thread');
+  });
+
+  it('does not count bulk or no-reply mail sent to a sender as an exchange with that sender', async () => {
+    // Anna writes without a prefix. A newsletter and a no-reply notice were addressed to her,
+    // which would pass for an exchange, but they are not something she answers. The third
+    // candidate, Bob's message to her, is an ordinary exchange.
+    query.mockResolvedValueOnce({
+      rows: [
+        { thread_id: 'bulk', from_email: 'news@shop.example', to_addresses: [{ email: 'anna@partner.com' }], cc_addresses: [], is_bulk: true },
+        { thread_id: 'no-reply', from_email: 'no-reply@shop.example', to_addresses: [{ email: 'anna@partner.com' }], cc_addresses: [], is_bulk: false },
+        { thread_id: 'bob', from_email: 'bob@partner.com', to_addresses: [{ email: 'anna@partner.com' }], cc_addresses: [], is_bulk: null },
+      ],
+    });
+
+    const id = await computeThreadId(ACCOUNT, '<anna@partner.com>', ...noHeaders, 'Order question', {
+      fromEmail: 'anna@partner.com', to: [{ email: OWNER }], cc: [], own: OWNER,
+    });
+
+    expect(id).toBe('bob');
+    expect(query.mock.calls[0][0]).toContain('is_bulk');
+  });
+
+  it('starts a new thread when the only exchange is bulk mail sent to the sender', async () => {
+    query.mockResolvedValueOnce({
+      rows: [{ thread_id: 'bulk', from_email: 'news@shop.example', to_addresses: [{ email: 'anna@partner.com' }], cc_addresses: [], is_bulk: true }],
+    });
+
+    const id = await computeThreadId(ACCOUNT, '<anna2@partner.com>', ...noHeaders, 'Order question', {
+      fromEmail: 'anna@partner.com', to: [{ email: OWNER }], cc: [], own: OWNER,
+    });
+
+    expect(id).toBe('<anna2@partner.com>');
+  });
+
+  it.each([
+    ['bulk', 'team@vendor.example', true],
+    ['no-reply', 'no-reply@vendor.example', false],
+  ])('still threads a header-less reply sent to a %s sender', async (_kind, from, isBulk) => {
+    // Our "RE: Survey" from a client that drops headers, sent to the address the survey came
+    // from. Also the shape of a header-less reply to a mailing-list post.
+    query.mockResolvedValueOnce({
+      rows: [{ thread_id: 'survey', from_email: from, to_addresses: [{ email: OWNER }], cc_addresses: [], is_bulk: isBulk }],
+    });
+
+    const id = await computeThreadId(ACCOUNT, `<re-${_kind}@example.com>`, ...noHeaders, 'RE: Survey', {
+      fromEmail: OWNER, to: [{ email: from }], cc: [], own: OWNER,
+    });
+
+    expect(id).toBe('survey');
+  });
+
+  it('leaves header threading alone, even for bulk mail from a no-reply sender', async () => {
+    query.mockResolvedValueOnce({ rows: [{ message_id: '<order@doordash.com>', thread_id: 'order-thread' }] });
+
+    const id = await computeThreadId(ACCOUNT, '<update@doordash.com>', '<order@doordash.com>', '<order@doordash.com>', SUBJECT, {
+      fromEmail: 'no-reply@doordash.com', to: [{ email: OWNER }], cc: [], own: OWNER, isBulk: true,
+    });
+
+    expect(id).toBe('order-thread');
+  });
+});
+
+// The ingest paths have to hand computeThreadId the parsed bulk flag, or bulk mail without
+// threading headers would still reach the subject fallback (#649). Each path is driven with a
+// header-less message from an ordinary sender, so the only thing that keeps the fallback's
+// candidate query from running is the flag.
+describe('ingest paths pass isBulk to computeThreadId (#649)', () => {
+  const subjectFallbackRan = () => query.mock.calls.some(([sql]) => String(sql).includes('normalized_subject = $3'));
+  const parsedMessage = (isBulk) => ({
+    uid: 5, messageId: `<digest-${isBulk}@news.example>`, subject: 'Weekly digest',
+    fromName: 'News', fromEmail: 'news@news.example', to: [{ email: 'me@example.com' }], cc: [], replyTo: [],
+    inReplyTo: null, references: null, date: new Date('2026-10-01T10:00:00Z'), snippet: 'hi',
+    isRead: true, isStarred: false, hasAttachments: false, flags: ['\\Seen'], isBulk, parsedHeaders: {},
+  });
+  let seq = 0;
+  const freshAccount = () => ({
+    id: `acct-649-wiring-${++seq}`, user_id: 'user-1', email_address: 'me@example.com', enabled: true,
+    gtd_enabled: false, categorization_enabled: false, imap_host: 'imap.example.com', imap_port: 993,
+    imap_tls: true, auth_user: 'me', auth_pass: 'enc',
+  });
+
+  beforeEach(() => {
+    query.mockReset();
+    parseMessage.mockReset();
+    getAccountAddresses.mockReset();
+    getAccountAddresses.mockResolvedValue(['me@example.com']);
+  });
+  afterEach(() => { vi.restoreAllMocks(); });
+
+  it.each([true, false])('sync (isBulk %s)', async (isBulk) => {
+    const account = freshAccount();
+    invalidateGtdConfigCache(account.id);
+    const client = {
+      noop: vi.fn(async () => true),
+      getMailboxLock: vi.fn().mockResolvedValue({ release: vi.fn() }),
+      mailbox: { exists: 1, uidValidity: 100, highestModseq: 500n },
+      fetch: vi.fn(async function* () { yield { uid: 5 }; }),
+    };
+    query.mockImplementation(async (sql) => {
+      if (sql.includes('SELECT uid_validity, highest_modseq, notify_from_uid, notify_uid_validity FROM folders')) return { rows: [{ uid_validity: 100, highest_modseq: '500' }] };
+      if (sql.includes('COUNT(*) FILTER (WHERE is_read = false)')) return { rows: [{ n: 0 }] };
+      if (sql.includes('COALESCE(MAX(uid), 0)')) return { rows: [{ max_uid: 0 }] };
+      if (sql.includes('SELECT gtd_enabled, gtd_folders FROM email_accounts')) return { rows: [{ gtd_enabled: false, gtd_folders: {} }] };
+      if (sql.includes("preferences->>'categorizationEnabled'")) return { rows: [{ val: false }] };
+      if (sql.includes('INSERT INTO messages')) return { rows: [{ id: 'msg-1', is_new: true }] };
+      return { rows: [] };
+    });
+    parseMessage.mockResolvedValue(parsedMessage(isBulk));
+
+    await ImapManager.prototype.syncMessages.call({ maybeClassifyNewMessage: vi.fn() }, account, client, 'Watch', 50, false, true);
+
+    expect(query.mock.calls.some(([sql]) => sql.includes('INSERT INTO messages'))).toBe(true);
+    expect(subjectFallbackRan()).toBe(!isBulk);
+  });
+
+  it.each([true, false])('backfill (isBulk %s)', async (isBulk) => {
+    const account = freshAccount();
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    ImapFlow.mockImplementation(function () {
+      const client = new EventEmitter();
+      client.usable = true;
+      client.connect = vi.fn(() => Promise.resolve());
+      client.logout = vi.fn(() => Promise.resolve());
+      client.close = vi.fn();
+      client.noop = vi.fn(() => Promise.resolve());
+      client.mailbox = { exists: 1, uidValidity: 7 };
+      client.getMailboxLock = vi.fn(async () => ({ release: vi.fn() }));
+      client.search = vi.fn(async () => [5]);
+      client.fetch = vi.fn(async function* () { yield { uid: 5 }; });
+      return client;
+    });
+    getConnectionPolicy.mockResolvedValue({ allowPrivateHosts: true, allowInsecureTls: true });
+    resolveForConnection.mockResolvedValue({ host: '127.0.0.1', addresses: ['127.0.0.1'], servername: null });
+    query.mockImplementation(async (sql) => {
+      if (sql.includes('FROM email_accounts WHERE id = $1')) return { rows: [account] };
+      if (sql.includes('COUNT(*) as count')) return { rows: [{ count: '0', max_uid: 0 }] };
+      if (sql.includes("preferences->>'categorizationEnabled'")) return { rows: [{ val: false }] };
+      if (sql.includes('INSERT INTO messages')) return { rows: [{ id: 'msg-1', is_new: true }] };
+      return { rows: [] };
+    });
+    parseMessage.mockResolvedValue(parsedMessage(isBulk));
+
+    const mgr = new ImapManager({ clients: new Set() });
+    mgr.maybeClassifyNewMessage = vi.fn();
+    await mgr.backfillMessages(account, 'INBOX');
+
+    expect(error).not.toHaveBeenCalled();
+    expect(query.mock.calls.some(([sql]) => sql.includes('INSERT INTO messages'))).toBe(true);
+    expect(subjectFallbackRan()).toBe(!isBulk);
+  });
+
+  it.each([true, false])('reply draft ingest (isBulk %s)', async (isBulk) => {
+    const account = freshAccount();
+    parseMessage.mockResolvedValue(parsedMessage(isBulk));
+    query.mockImplementation(async () => ({ rows: [{ id: 'row-1' }] }));
+
+    await Object.create(ImapManager.prototype)._ingestDraftUidWithClient(account, 'Drafts', 5,
+      { mailbox: { uidValidity: 9n } }, { headers: Buffer.from('headers'), bodyStructure: { type: 'text/plain' } });
+
+    expect(query.mock.calls.some(([sql]) => sql.includes('INSERT INTO messages'))).toBe(true);
+    expect(subjectFallbackRan()).toBe(!isBulk);
   });
 });
 
@@ -3527,6 +5386,33 @@ describe('backfill — a reconnect that cannot succeed', () => {
   });
 });
 
+// A folder the server lists as \\Noselect (a parent that only holds folders) cannot be selected,
+// so backfilling it failed on every pass. The folder query leaves those out.
+describe('backfillAllFolders — skips folders that cannot be selected', () => {
+  it('backfills INBOX and the selectable folders only', async () => {
+    const FOLDERS = [
+      { path: 'Archive', no_select: false },
+      { path: 'Reading', no_select: true },
+      { path: 'Reading.Later', no_select: false },
+    ];
+    query.mockReset().mockImplementation(async (sql) => {
+      if (/FROM folders WHERE account_id = \$1 AND path != 'INBOX'/.test(sql)) {
+        // The folder table answering this query, by its own filter.
+        return { rows: FOLDERS.filter(f => !/NOT no_select/.test(sql) || !f.no_select).map(({ path }) => ({ path })) };
+      }
+      if (/FROM email_accounts WHERE id = \$1 AND enabled/.test(sql)) return { rows: [] };
+      return { rows: [] };
+    });
+    const mgr = new ImapManager(null);
+    clearInterval(mgr._healthCheckTimer);
+    clearInterval(mgr._snippetSchedulerTimer);
+    mgr.backfillMessages = vi.fn(() => Promise.resolve());
+    mgr.broadcast = vi.fn();
+    await mgr.backfillAllFolders({ id: 'acc-ns', user_id: 'u1', imap_host: 'imap.example.com' });
+    expect(mgr.backfillMessages.mock.calls.map(([, folder]) => folder)).toEqual(['INBOX', 'Archive', 'Reading.Later']);
+  });
+});
+
 // ── Body prefetch circuit breaker (#474 follow-up) ───────────────────────────
 //
 // prefetchFolderBodies caught each failure and continued to the next UID. Every iteration
@@ -3556,6 +5442,20 @@ describe('prefetchFolderBodies — stops instead of hammering a refusing provide
     return mgr;
   }
   afterEach(() => { vi.restoreAllMocks(); });
+
+  // A prefetch leaves the pool's last idle session to the user's click (acquirePooledClient).
+  it('fetches each body as background work', async () => {
+    const mgr = arrange(() => new Error('Command failed'));
+    await mgr.prefetchFolderBodies('acc-1', UIDS.map(u => `m-${u}`));
+    expect(mgr.fetchMessageBody).toHaveBeenNthCalledWith(1, YAHOO, 101, 'INBOX', { background: true });
+  });
+
+  it('prefetches newly arrived bodies as background work too', async () => {
+    const mgr = arrange(() => new Error('Command failed'));
+    mgr.fetchMessageBody = vi.fn(async () => ({}));
+    await mgr.prefetchNewMessageBodies(YAHOO, [{ id: 'm-101', uid: 101, folder: 'INBOX' }]);
+    expect(mgr.fetchMessageBody).toHaveBeenCalledWith(YAHOO, 101, 'INBOX', { background: true });
+  });
 
   it('stops after the FIRST refusal rather than trying every remaining message', async () => {
     const mgr = arrange(() => Object.assign(new Error('Command failed'), {
@@ -3707,10 +5607,10 @@ describe('secondary connection backoff (#474)', () => {
   // is under test. Calling _clearSecondaryCooldown directly passed even with the call site
   // deleted, which proved nothing.
   describe('_withCountClient wiring', () => {
-    // These pin the FRESH-LOGIN path, which every provider without secondaryOverPool still
-    // takes. Yahoo itself now rides the pool (round 5) — see 'secondary work over the
-    // pool' below — so this shadows the describe's Yahoo account with a neutral host.
-    const account = { id: 'acc-count', user_id: 'u1', imap_host: 'imap.example.com' };
+    // These pin the FRESH-LOGIN path, which only a freshStatusLogin provider still takes.
+    // Every other provider rides the pool (#474 round 5, #787) — see 'secondary work over
+    // the pool' below — so this shadows the describe's Yahoo account with PurelyMail.
+    const account = { id: 'acc-count', user_id: 'u1', imap_host: 'imap.purelymail.com' };
     function arrangeConnect(connectImpl) {
       ImapFlow.mockImplementation(function () {
         const client = new EventEmitter();
@@ -4336,8 +6236,8 @@ describe('CONDSTORE-less full sync (#495)', () => {
 // Each test uses its own account id because the pool is module-level.
 describe('secondary work over the pool (#474 round 5)', () => {
   let seq = 900;
-  function arrange({ connect } = {}) {
-    const account = { id: `acct-r5-${++seq}`, user_id: 'u1', imap_host: 'imap.mail.yahoo.com', email_address: 'y@example.test', auth_user: 'y', auth_pass: 'enc' };
+  function arrange({ connect, host = 'imap.mail.yahoo.com' } = {}) {
+    const account = { id: `acct-r5-${++seq}`, user_id: 'u1', imap_host: host, email_address: 'y@example.test', auth_user: 'y', auth_pass: 'enc' };
     ImapFlow.mockImplementation(function () {
       const client = new EventEmitter();
       client.usable = true;
@@ -4367,6 +6267,70 @@ describe('secondary work over the pool (#474 round 5)', () => {
     expect(ImapFlow).toHaveBeenCalledTimes(1);    // the second cycle reused the session
     expect(seen[1]).toBe(seen[0]);
     expect(seen[0].close).not.toHaveBeenCalled(); // still pooled, not torn down per cycle
+  });
+
+  it('zoho: folder status shares the one pooled session too, no login per cycle', async () => {
+    const { mgr, account } = arrange({ host: 'imappro.zoho.com' });
+    const seen = [];
+    await mgr._withCountClient(account, async c => { seen.push(c); });
+    await mgr._withCountClient(account, async c => { seen.push(c); });
+    expect(ImapFlow).toHaveBeenCalledTimes(1);
+    expect(seen[1]).toBe(seen[0]);
+    expect(seen[0].close).not.toHaveBeenCalled();
+  });
+
+  // The integrity pass holds the one pooled session; new INBOX mail it takes in runs the inbox
+  // rules, whose move asks the pool again. That waited for its own caller until it timed out
+  // as busy and the rule was not applied. Now it gets a one-off login.
+  it('zoho: work holding the pooled session that asks for another gets a one-off login, not a wait', async () => {
+    const { mgr, account } = arrange({ host: 'imappro.zoho.com' });
+    let outer;
+    let inner;
+    const started = Date.now();
+    await mgr._withCountClient(account, async c => {
+      outer = c;
+      await withFreshClient(account, async c2 => { inner = c2; });
+    });
+    expect(Date.now() - started).toBeLessThan(2000);
+    expect(ImapFlow).toHaveBeenCalledTimes(2);
+    expect(inner).not.toBe(outer);
+    expect(inner.close).toHaveBeenCalled();     // the one-off login is closed at once
+    expect(outer.close).not.toHaveBeenCalled(); // the pooled session stays pooled
+    // Afterwards the pool is used as before: the next request reuses the pooled session.
+    let after;
+    await withFreshClient(account, async c => { after = c; });
+    expect(after).toBe(outer);
+    expect(ImapFlow).toHaveBeenCalledTimes(2);
+  });
+
+  it('gmail: a nested request takes the second pooled session while one is free', async () => {
+    const { mgr, account } = arrange({ host: 'imap.gmail.com' });
+    let outer;
+    let inner;
+    await mgr._withCountClient(account, async c => {
+      outer = c;
+      await withFreshClient(account, async c2 => { inner = c2; });
+    });
+    expect(ImapFlow).toHaveBeenCalledTimes(2);
+    expect(inner).not.toBe(outer);
+    expect(inner.close).not.toHaveBeenCalled(); // pooled, not a one-off
+  });
+
+  it('two separate requests that do not hold the session still queue for the one pooled session', async () => {
+    const { account } = arrange({ host: 'imappro.zoho.com' });
+    let release;
+    const first = withFreshClient(account, () => new Promise(r => { release = r; }));
+    await new Promise(r => setTimeout(r, 30));
+    let second = null;
+    const queued = withFreshClient(account, async c => { second = c; });
+    await new Promise(r => setTimeout(r, 60));
+    expect(ImapFlow).toHaveBeenCalledTimes(1); // no extra login for unrelated work
+    expect(second).toBe(null);
+    release();
+    await first;
+    await queued;
+    expect(second).not.toBe(null);
+    expect(ImapFlow).toHaveBeenCalledTimes(1);
   });
 
   it('a reused pooled session does not clear the secondary ladder', async () => {
@@ -4658,6 +6622,36 @@ describe('reconcileDeletes — SEARCH result vs mailbox.exists (#472)', () => {
   }
   const deletes = () => query.mock.calls.filter(([sql]) => sql.includes('DELETE FROM messages'));
   afterEach(() => { vi.restoreAllMocks(); ImapFlow.mockReset(); });
+
+  it.each([false, true])('reports committed orphan rows after recount (recount fails: %s)', async fails => {
+    const { mgr, account } = arrange({ exists: 1, searchResult: [41], dbUids: [41, 42] });
+    clearInterval(mgr._folderStatusTimer);
+    const order = [];
+    const recountError = new Error('count update failed');
+    const originalQuery = query.getMockImplementation();
+    query.mockImplementation(async (sql, params) => {
+      if (sql.includes('DELETE FROM messages')) return { rowCount: 1, rows: [{ thread_key: 'thread-1' }] };
+      if (sql.includes('UPDATE folders f')) {
+        order.push('recount');
+        if (fails) throw recountError;
+      }
+      return originalQuery(sql, params);
+    });
+    const hook = vi.spyOn(pluginRegistry, 'runHook').mockImplementation(async name => {
+      if (name === 'messageRowsDeleted') order.push('hook');
+      return [];
+    });
+    const deletion = mgr.reconcileDeletes(account);
+    if (fails) await expect(deletion).rejects.toBe(recountError);
+    else await deletion;
+    const [sql, params] = deletes()[0];
+    expect(sql).toContain('RETURNING thread_key');
+    expect(sql).toContain('synced_at < $4');
+    expect(params[2]).toEqual([42]);
+    expect(params[3]).toBeInstanceOf(Date);
+    expect(order).toEqual(['recount', 'hook']);
+    expect(hook).toHaveBeenCalledWith('messageRowsDeleted', { account, folder: 'INBOX', threadKeys: ['thread-1'] });
+  });
 
   it('does NOT purge a folder when SEARCH returns nothing but the server says it is non-empty', async () => {
     // The reported case: 14 still on the server, SEARCH came back empty, 15 rows cached.
@@ -5057,8 +7051,9 @@ describe('prefetch on the gate error (#474 round 4)', () => {
 // the copy it means to delete, so a uid read from a stale row, or looked up in the wrong
 // account, deletes nothing. Driven through the real pool so the check is what guards the
 // EXPUNGE.
-describe('permanentDeleteMessage with expectMessageId', () => {
+describe('server copy identity checks', () => {
   let seq = 0;
+  // A server copy is its Message-ID, or { messageId, subject, internalDate, from }.
   function arrange(serverCopies) {
     const account = { id: `acct-pdm-${++seq}`, user_id: 'u1', imap_host: 'imap.example.com', email_address: 'me@example.test', auth_user: 'me', auth_pass: 'enc' };
     const client = Object.assign(new EventEmitter(), {
@@ -5068,11 +7063,21 @@ describe('permanentDeleteMessage with expectMessageId', () => {
       close: vi.fn(),
       noop: vi.fn(async () => true),
       getMailboxLock: vi.fn().mockResolvedValue({ release: vi.fn() }),
-      fetch: vi.fn(async function* (range) {
+      // As a server does, it answers with only the attributes asked for.
+      fetch: vi.fn(async function* (range, query) {
         for (const uid of String(range).split(',').map(Number)) {
-          if (serverCopies.has(uid)) yield { uid, envelope: { messageId: serverCopies.get(uid) } };
+          if (!serverCopies.has(uid)) continue;
+          const copy = serverCopies.get(uid);
+          const { messageId = null, subject, internalDate, from } = copy !== null && typeof copy === 'object' ? copy : { messageId: copy };
+          yield {
+            uid,
+            ...(query?.envelope && { envelope: { messageId, subject, from: from ? [{ address: from }] : [] } }),
+            ...(query?.internalDate && { internalDate }),
+          };
         }
       }),
+      // Every message, whatever the dates asked for: the search only narrows what is compared.
+      search: vi.fn(async () => [...serverCopies.keys()]),
       // A UIDPLUS server, so the delete is a UID EXPUNGE of exactly this uid (see expungeUids).
       capabilities: new Map([['UIDPLUS', true]]),
       messageFlagsAdd: vi.fn().mockResolvedValue(true),
@@ -5083,8 +7088,10 @@ describe('permanentDeleteMessage with expectMessageId', () => {
     resolveForConnection.mockResolvedValue({ host: '127.0.0.1', addresses: ['127.0.0.1'], servername: null });
     query.mockReset();
     query.mockResolvedValue({ rows: [account] });
+    decodeMimeWords.mockImplementation(s => s);
     return { mgr: new ImapManager({ clients: new Set() }), account, client };
   }
+  afterEach(() => decodeMimeWords.mockReset());
 
   it.each([
     ['<invoice@example.test>', true],
@@ -5108,6 +7115,103 @@ describe('permanentDeleteMessage with expectMessageId', () => {
     expect(await mgr.hasMessageCopy(account, 7, 'INBOX', '<invoice@example.test>')).toBe(false);
   });
 
+  it('does not delete a copied UID after the destination UID validity changes', async () => {
+    const { mgr, account, client } = arrange(new Map([[7, '<old@example.test>']]));
+    client.mailbox = { uidValidity: 43n };
+    expect(await mgr.permanentDeleteMessage(account, 7, 'Drafts', { expectUidValidity: 42n })).toBe(false);
+    expect(client.messageDelete).not.toHaveBeenCalled();
+  });
+
+  it('requests a fresh post-copy pass for a non-UIDPLUS copy', async () => {
+    const { mgr, account, client } = arrange(new Map());
+    client.messageCopy = vi.fn().mockResolvedValue({});
+    const sync = vi.spyOn(mgr, 'syncFolderOnDemand').mockResolvedValue();
+    const hook = vi.spyOn(pluginRegistry, 'runHook').mockResolvedValue([]);
+    try {
+      expect(await mgr.copyMessage(account.id, 7, 'INBOX', 'Todo')).toBeNull();
+      expect(sync).toHaveBeenCalledWith(account, 'Todo', { freshAfterActive: true });
+      expect(hook).toHaveBeenCalledWith('afterLabelCopy', expect.objectContaining({ destinationSync: sync.mock.results[0].value }));
+    } finally { hook.mockRestore(); }
+  });
+
+  it('passes the rejected post-copy sync to observers while logging it without blocking COPY', async () => {
+    const { mgr, account, client } = arrange(new Map());
+    clearInterval(mgr._folderStatusTimer);
+    client.messageCopy = vi.fn().mockResolvedValue({});
+    const error = new Error('destination FETCH failed');
+    const sync = vi.spyOn(mgr, 'syncFolderOnDemand').mockImplementation(() => Promise.reject(error));
+    const hook = vi.spyOn(pluginRegistry, 'runHook').mockResolvedValue([]);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      expect(await mgr.copyMessage(account.id, 7, 'INBOX', 'Todo')).toBeNull();
+      const destinationSync = hook.mock.calls.find(([name]) => name === 'afterLabelCopy')[1].destinationSync;
+      expect(destinationSync).toBe(sync.mock.results[0].value);
+      await expect(destinationSync).rejects.toBe(error);
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('destination FETCH failed'));
+    } finally { hook.mockRestore(); warn.mockRestore(); sync.mockRestore(); }
+  });
+
+  it('rejects and compensates COPY when concurrent source removal leaves no cached destination', async () => {
+    const { mgr, account, client } = arrange(new Map());
+    clearInterval(mgr._folderStatusTimer);
+    client.messageCopy = vi.fn().mockResolvedValue({ uidValidity: 42n, uidMap: new Map([[7, 99]]) });
+    query.mockImplementation(async sql => ({ rows: sql.includes('FROM email_accounts') ? [account] : [] }));
+    const rollback = vi.spyOn(mgr, 'permanentDeleteMessage').mockResolvedValue(true);
+    const hook = vi.spyOn(pluginRegistry, 'runHook').mockResolvedValue([]);
+    try {
+      const result = await mgr.copyMessage(account.id, 7, 'INBOX', 'Todo').catch(error => error);
+      expect(result).toBeInstanceOf(Error);
+      expect(rollback).toHaveBeenCalledWith(account, 99, 'Todo', { expectUidValidity: 42n });
+      expect(hook).not.toHaveBeenCalledWith('afterLabelCopy', expect.anything());
+    } finally { hook.mockRestore(); }
+  });
+
+  it.each([['42', 42n, true], ['41', 42n, false], ['42', undefined, false]])('accepts a cached COPY conflict only in its confirmed UID epoch (%s, %s)', async (cachedEpoch, copyEpoch, accepted) => {
+    const { mgr, account, client } = arrange(new Map());
+    clearInterval(mgr._folderStatusTimer);
+    client.messageCopy = vi.fn().mockResolvedValue({ uidValidity: copyEpoch, uidMap: new Map([[7, 99]]) });
+    query.mockImplementation(async (sql, params) => {
+      if (sql.includes('FROM email_accounts')) return { rows: [account] };
+      if (sql.includes('JOIN folders f')) return { rows: cachedEpoch === params[3] ? [{}] : [] };
+      return { rows: [] };
+    });
+    const rollback = vi.spyOn(mgr, 'permanentDeleteMessage').mockResolvedValue(true);
+    const hook = vi.spyOn(pluginRegistry, 'runHook').mockResolvedValue([]);
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const result = await mgr.copyMessage(account.id, 7, 'INBOX', 'Todo').catch(error => error);
+      const [sql, params] = query.mock.calls.find(([sql]) => sql.includes('JOIN folders f'));
+      expect(params).toEqual([account.id, 'Todo', 99, String(copyEpoch ?? '')]);
+      for (const predicate of ['f.account_id = m.account_id', 'f.path = m.folder', 'm.account_id = $1', 'm.folder = $2', 'm.uid = $3', 'f.uid_validity::text = $4']) expect(sql).toContain(predicate);
+      if (accepted) {
+        expect(result).toBe(99);
+        expect(rollback).not.toHaveBeenCalled();
+        expect(hook).toHaveBeenCalledWith('afterLabelCopy', expect.objectContaining({ newUid: 99 }));
+      } else {
+        expect(result).toBeInstanceOf(Error);
+        if (copyEpoch == null) {
+          expect(rollback).not.toHaveBeenCalled();
+          expect(log).toHaveBeenCalledWith(expect.stringContaining('Cannot safely roll back copy'));
+        } else expect(rollback).toHaveBeenCalledWith(account, 99, 'Todo', { expectUidValidity: copyEpoch });
+        expect(hook).not.toHaveBeenCalledWith('afterLabelCopy', expect.anything());
+      }
+    } finally { hook.mockRestore(); log.mockRestore(); }
+  });
+
+  it('rolls back a server copy if inserting its local row fails', async () => {
+    const { mgr, account, client } = arrange(new Map());
+    const insertError = new Error('insert failed');
+    client.messageCopy = vi.fn().mockResolvedValue({ uidValidity: 42n, uidMap: new Map([[7, 99]]) });
+    query.mockResolvedValueOnce({ rows: [account] }).mockRejectedValueOnce(insertError);
+    const rollback = vi.spyOn(mgr, 'permanentDeleteMessage').mockResolvedValue(true);
+    const hook = vi.spyOn(pluginRegistry, 'runHook').mockResolvedValue([]);
+    try {
+      await expect(mgr.copyMessage(account.id, 7, 'INBOX', 'Todo')).rejects.toBe(insertError);
+      expect(rollback).toHaveBeenCalledWith(account, 99, 'Todo', { expectUidValidity: 42n });
+      expect(hook).not.toHaveBeenCalledWith('afterLabelCopy', expect.anything());
+    } finally { hook.mockRestore(); }
+  });
+
   it('deletes the uid when the server copy carries the expected Message-ID', async () => {
     const { mgr, account, client } = arrange(new Map([[7, '<old@example.test>']]));
     expect(await mgr.permanentDeleteMessage(account, 7, 'Drafts', { expectMessageId: '<old@example.test>' })).toBe(true);
@@ -5127,9 +7231,11 @@ describe('permanentDeleteMessage with expectMessageId', () => {
     expect(client.messageDelete).not.toHaveBeenCalled();
   });
 
-  it('deletes nothing when the uid is no longer on the server', async () => {
+  // Nothing holds the uid any more, which is where a delete would have left it.
+  it('counts a uid no longer on the server as deleted, expunging nothing', async () => {
     const { mgr, account, client } = arrange(new Map());
-    expect(await mgr.permanentDeleteMessage(account, 7, 'Drafts', { expectMessageId: '<old@example.test>' })).toBe(false);
+    expect(await mgr.permanentDeleteMessage(account, 7, 'Drafts', { expectMessageId: '<old@example.test>' })).toBe(true);
+    expect(client.messageFlagsAdd).not.toHaveBeenCalled();
     expect(client.messageDelete).not.toHaveBeenCalled();
   });
 
@@ -5144,6 +7250,222 @@ describe('permanentDeleteMessage with expectMessageId', () => {
     expect(await mgr.permanentDeleteMessage(account, 7, 'Drafts')).toBe(true);
     expect(client.fetch).not.toHaveBeenCalled();
     expect(client.messageDelete).toHaveBeenCalledWith('7', { uid: true });
+  });
+
+  // messageParser stores a Message-ID cut at 500 characters, so the row of a message with a
+  // longer one holds a prefix of what the server copy carries.
+  const LONG_ID = `<${'x'.repeat(600)}@example.test>`;
+
+  it('deletes the uid when the row holds the Message-ID cut at the storage cap', async () => {
+    const { mgr, account, client } = arrange(new Map([[7, LONG_ID]]));
+    expect(await mgr.permanentDeleteMessage(account, 7, 'Trash', { expectMessageId: LONG_ID.slice(0, 500) })).toBe(true);
+    expect(client.messageDelete).toHaveBeenCalledWith('7', { uid: true });
+  });
+
+  it('deletes nothing when a cut Message-ID is not the start of the server copy\'s', async () => {
+    const { mgr, account, client } = arrange(new Map([[7, `<${'y'.repeat(600)}@example.test>`]]));
+    expect(await mgr.permanentDeleteMessage(account, 7, 'Trash', { expectMessageId: LONG_ID.slice(0, 500) })).toBe(false);
+    expect(client.messageDelete).not.toHaveBeenCalled();
+  });
+
+  it('does not take a short Message-ID for the start of a longer one', async () => {
+    const { mgr, account, client } = arrange(new Map([[7, '<old@example.test.other>']]));
+    expect(await mgr.permanentDeleteMessage(account, 7, 'Trash', { expectMessageId: '<old@example.test' })).toBe(false);
+    expect(client.messageDelete).not.toHaveBeenCalled();
+  });
+
+  // A row of the messages table, and the server copy sync filed it from: sync stores the copy's
+  // INTERNALDATE as the row's date and its first From address as from_email.
+  const AT = new Date('2026-10-21T09:00:00Z');
+  const LATER = new Date('2026-10-21T09:00:01Z');
+  const row = (fields) => ({ message_id: null, date: AT, from_email: 'scanner@example.test', subject: 'Scan', ...fields });
+  const scan = (fields) => ({ messageId: null, internalDate: AT, from: 'scanner@example.test', subject: 'Scan', ...fields });
+
+  it.each([
+    ['the row has none and the server copy has one', row(), scan({ messageId: '<second@example.test>' })],
+    ['the row has <> and the server copy has one', row({ message_id: '<>' }), scan({ messageId: '<second@example.test>' })],
+    ['the row has one and the server copy has none', row({ message_id: '<first@example.test>' }), scan()],
+  ])('deletes nothing when only one side has a Message-ID: %s', async (_case, expectRow, copy) => {
+    const { mgr, account, client } = arrange(new Map([[7, copy]]));
+    expect(await mgr.permanentDeleteMessage(account, 7, 'Trash', { expectRow })).toBe(false);
+    expect(client.messageDelete).not.toHaveBeenCalled();
+  });
+
+  it('deletes a server copy with no Message-ID whose INTERNALDATE, sender and subject are the row\'s', async () => {
+    const { mgr, account, client } = arrange(new Map([[7, scan()]]));
+    expect(await mgr.permanentDeleteMessage(account, 7, 'Trash', { expectRow: row() })).toBe(true);
+    expect(client.fetch).toHaveBeenCalledWith('7', { uid: true, envelope: true, internalDate: true }, { uid: true });
+    expect(client.messageDelete).toHaveBeenCalledWith('7', { uid: true });
+  });
+
+  it.each([
+    ['another INTERNALDATE', row(), scan({ internalDate: LATER })],
+    ['another subject', row(), scan({ subject: 'Invoice' })],
+    // The two cases from the #666 review: the same subject and time from another sender, and no
+    // subject on either.
+    ['another sender', row(), scan({ from: 'printer@example.test' })],
+    ['no subject and another sender', row({ subject: '(no subject)' }), scan({ subject: '', from: 'printer@example.test' })],
+    ['no date on either side', row({ date: null }), scan({ internalDate: null })],
+  ])('deletes nothing when neither has a Message-ID and they have %s', async (_case, expectRow, copy) => {
+    const { mgr, account, client } = arrange(new Map([[7, copy]]));
+    expect(await mgr.permanentDeleteMessage(account, 7, 'Trash', { expectRow })).toBe(false);
+    expect(client.messageDelete).not.toHaveBeenCalled();
+  });
+
+  it('compares the sender without regard to case', async () => {
+    const { mgr, account, client } = arrange(new Map([[7, scan({ from: 'Scanner@Example.test' })]]));
+    expect(await mgr.permanentDeleteMessage(account, 7, 'Trash', { expectRow: row() })).toBe(true);
+    expect(client.messageDelete).toHaveBeenCalledWith('7', { uid: true });
+  });
+
+  it('takes the sender from a mailbox and host, as parseMessage does', async () => {
+    const { mgr, account, client } = arrange(new Map());
+    client.fetch = vi.fn(async function* () {
+      yield { uid: 7, envelope: { messageId: null, subject: 'Scan', from: [{ mailbox: 'scanner', host: 'example.test' }] }, internalDate: AT };
+    });
+    expect(await mgr.permanentDeleteMessage(account, 7, 'Trash', { expectRow: row() })).toBe(true);
+    expect(client.messageDelete).toHaveBeenCalledWith('7', { uid: true });
+  });
+
+  it('compares the subject as sync stores it, decoded and trimmed', async () => {
+    const { mgr, account, client } = arrange(new Map([[7, scan({ subject: ' =?UTF-8?Q?Caf=C3=A9?= ' })]]));
+    decodeMimeWords.mockImplementation(s => s.replace('=?UTF-8?Q?Caf=C3=A9?=', 'Café'));
+    expect(await mgr.permanentDeleteMessage(account, 7, 'Trash', { expectRow: row({ subject: 'Café' }) })).toBe(true);
+    expect(client.messageDelete).toHaveBeenCalledWith('7', { uid: true });
+  });
+
+  // Without a subject in the envelope, sync takes the row's from the Subject header, or stores
+  // '(no subject)', and the header is not fetched here.
+  it('compares only INTERNALDATE and sender when the server copy\'s envelope has no subject', async () => {
+    const { mgr, account, client } = arrange(new Map([[7, scan({ subject: '' })]]));
+    expect(await mgr.permanentDeleteMessage(account, 7, 'Trash', { expectRow: row({ subject: 'From the Subject header' }) })).toBe(true);
+    expect(client.messageDelete).toHaveBeenCalledWith('7', { uid: true });
+  });
+
+  // Nothing a row with no Message-ID stores tells apart two messages with its INTERNALDATE, sender
+  // and subject, so with two in the folder it could be either.
+  it('deletes nothing when another message in the folder matches the row as well', async () => {
+    const { mgr, account, client } = arrange(new Map([[7, scan()], [8, scan()]]));
+    expect(await mgr.permanentDeleteMessage(account, 7, 'Trash', { expectRow: row() })).toBe(false);
+    // The days around the row's date, wide enough for any server's time zone.
+    expect(client.search).toHaveBeenCalledWith({ since: new Date('2026-10-19T00:00:00Z'), before: new Date('2026-10-24T00:00:00Z') }, { uid: true });
+    expect(client.messageDelete).not.toHaveBeenCalled();
+  });
+
+  it('deletes the copy when nothing else in the folder matches the row', async () => {
+    const { mgr, account, client } = arrange(new Map([
+      [7, scan()],
+      [8, scan({ internalDate: LATER })],
+      [9, scan({ from: 'printer@example.test' })],
+      [10, scan({ messageId: '<scan@example.test>' })],
+    ]));
+    expect(await mgr.permanentDeleteMessage(account, 7, 'Trash', { expectRow: row() })).toBe(true);
+    expect(client.messageDelete).toHaveBeenCalledWith('7', { uid: true });
+  });
+
+  it('deletes nothing when the folder cannot be searched for another match', async () => {
+    const { mgr, account, client } = arrange(new Map([[7, scan()]]));
+    client.search.mockResolvedValue(false);
+    expect(await mgr.permanentDeleteMessage(account, 7, 'Trash', { expectRow: row() })).toBe(false);
+    expect(client.messageDelete).not.toHaveBeenCalled();
+  });
+
+  // Copies that share a Message-ID can be taken for each other, an accepted limit.
+  it('does not search the folder for a row with a Message-ID', async () => {
+    const { mgr, account, client } = arrange(new Map([[7, '<a@example.test>'], [8, '<a@example.test>']]));
+    expect(await mgr.permanentDeleteMessage(account, 7, 'Trash', { expectRow: row({ message_id: '<a@example.test>' }) })).toBe(true);
+    expect(client.search).not.toHaveBeenCalled();
+  });
+
+  // The bulk delete of rows already in Trash. Rows hold PostgreSQL BIGINT uids as strings.
+  it('bulkPermanentDelete deletes only the uids whose server copy is the row\'s message', async () => {
+    const { mgr, account, client } = arrange(new Map([[7, '<a@example.test>'], [8, '<someone-elses@example.test>']]));
+    const expectRows = new Map([[7, row({ message_id: '<a@example.test>' })], [8, row({ message_id: '<b@example.test>' })]]);
+    expect(await mgr.bulkPermanentDelete(account, ['7', '8'], 'Trash', { expectRows }))
+      .toEqual({ succeeded: ['7'], failed: [], mismatched: ['8'] });
+    expect(client.fetch).toHaveBeenCalledTimes(1);
+    expect(client.search).not.toHaveBeenCalled();
+    expect(client.messageDelete).toHaveBeenCalledTimes(1);
+    expect(client.messageDelete).toHaveBeenCalledWith('7', { uid: true });
+  });
+
+  it('bulkPermanentDelete counts a uid no longer on the server as deleted, expunging nothing for it', async () => {
+    const { mgr, account, client } = arrange(new Map([[7, '<a@example.test>']]));
+    const expectRows = new Map([[7, row({ message_id: '<a@example.test>' })], [8, row({ message_id: '<b@example.test>' })]]);
+    expect(await mgr.bulkPermanentDelete(account, [7, 8], 'Trash', { expectRows }))
+      .toEqual({ succeeded: [7, 8], failed: [], mismatched: [] });
+    expect(client.messageDelete).toHaveBeenCalledWith('7', { uid: true });
+  });
+
+  it('bulkPermanentDelete expunges nothing when no server copy matches', async () => {
+    const { mgr, account, client } = arrange(new Map([[8, '<someone-elses@example.test>']]));
+    expect(await mgr.bulkPermanentDelete(account, [8], 'Trash', { expectRows: new Map([[8, row({ message_id: '<b@example.test>' })]]) }))
+      .toEqual({ succeeded: [], failed: [], mismatched: [8] });
+    expect(client.messageFlagsAdd).not.toHaveBeenCalled();
+    expect(client.messageDelete).not.toHaveBeenCalled();
+  });
+
+  it('bulkPermanentDelete checks a row with no Message-ID by INTERNALDATE, sender and subject', async () => {
+    const { mgr, account, client } = arrange(new Map([
+      [7, '<a@example.test>'],
+      [8, scan()],
+      [9, scan({ messageId: '<z@example.test>' })],
+      [10, scan({ internalDate: LATER })],
+      [11, scan({ from: 'printer@example.test' })],
+    ]));
+    const expectRows = new Map([[7, row({ message_id: '<a@example.test>' })], [8, row()], [9, row({ message_id: '<>' })], [10, row()], [11, row()]]);
+    expect(await mgr.bulkPermanentDelete(account, [7, 8, 9, 10, 11], 'Trash', { expectRows }))
+      .toEqual({ succeeded: [7, 8], failed: [], mismatched: [9, 10, 11] });
+    expect(client.fetch).toHaveBeenCalledWith('7,8,9,10,11', { uid: true, envelope: true, internalDate: true }, { uid: true });
+    expect(client.messageDelete).toHaveBeenCalledWith('7,8', { uid: true });
+  });
+
+  it('bulkPermanentDelete leaves a row with no Message-ID that another message in the folder also matches', async () => {
+    const { mgr, account, client } = arrange(new Map([[7, scan()], [8, scan()], [9, scan({ subject: 'Invoice' })]]));
+    const expectRows = new Map([[7, row()], [9, row({ subject: 'Invoice' })]]);
+    expect(await mgr.bulkPermanentDelete(account, [7, 9], 'Trash', { expectRows }))
+      .toEqual({ succeeded: [9], failed: [], mismatched: [7] });
+    // Both rows' dates fall on one day, so one search serves them both.
+    expect(client.search).toHaveBeenCalledTimes(1);
+    expect(client.messageDelete).toHaveBeenCalledWith('9', { uid: true });
+  });
+
+  it('bulkPermanentDelete reports the uids it tried, and those already gone, when the expunge fails and is verified', async () => {
+    const { mgr, account, client } = arrange(new Map([[7, '<a@example.test>'], [8, '<someone-elses@example.test>'], [9, '<c@example.test>']]));
+    client.messageDelete.mockRejectedValueOnce(new Error('connection lost'));
+    client.search = vi.fn(async () => [9]); // 7 went, 9 is still there
+    const expectRows = new Map([7, 8, 9, 10].map(uid => [uid, row({ message_id: `<${'abcd'[uid - 7]}@example.test>` })]));
+    expect(await mgr.bulkPermanentDelete(account, [7, 8, 9, 10], 'Trash', { expectRows }))
+      .toEqual({ succeeded: [7, 10], failed: [9], mismatched: [8] });
+    expect(client.search).toHaveBeenCalledWith({ uid: '7,9' }, { uid: true });
+  });
+
+  it('bulkPermanentDelete counts every uid it tried as failed when the expunge fails and cannot be verified', async () => {
+    const { mgr, account, client } = arrange(new Map([[7, '<a@example.test>'], [8, '<someone-elses@example.test>']]));
+    client.messageDelete.mockRejectedValueOnce(new Error('connection lost'));
+    client.search = vi.fn(async () => { throw new Error('connection lost'); });
+    const expectRows = new Map([7, 8, 9].map(uid => [uid, row({ message_id: `<${'abc'[uid - 7]}@example.test>` })]));
+    expect(await mgr.bulkPermanentDelete(account, [7, 8, 9], 'Trash', { expectRows }))
+      .toEqual({ succeeded: [9], failed: [7], mismatched: [8] });
+  });
+
+  it('a FETCH answered with an unsolicited flags-only response for the uid still finds its Message-ID', async () => {
+    const { mgr, account, client } = arrange(new Map());
+    client.fetch = vi.fn(async function* () {
+      yield { uid: 7, envelope: { messageId: '<a@example.test>' } };
+      yield { uid: 7, flags: new Set(['\\Seen']) };
+    });
+    expect(await mgr.permanentDeleteMessage(account, 7, 'Trash', { expectMessageId: '<a@example.test>' })).toBe(true);
+    expect(await mgr.bulkPermanentDelete(account, [7], 'Trash', { expectRows: new Map([[7, row({ message_id: '<a@example.test>' })]]) }))
+      .toEqual({ succeeded: [7], failed: [], mismatched: [] });
+    expect(client.messageDelete).toHaveBeenCalledTimes(2);
+  });
+
+  it('bulkPermanentDelete without expected rows deletes as before, with no FETCH', async () => {
+    const { mgr, account, client } = arrange(new Map([[7, '<a@example.test>'], [8, '<b@example.test>']]));
+    expect(await mgr.bulkPermanentDelete(account, [7, 8], 'Trash')).toEqual({ succeeded: [7, 8], failed: [], mismatched: [] });
+    expect(client.fetch).not.toHaveBeenCalled();
+    expect(client.messageDelete).toHaveBeenCalledWith('7,8', { uid: true });
   });
 });
 
@@ -5203,7 +7525,7 @@ describe('closeSockets', () => {
   it('waits a turn, so it also closes a socket that authenticates just after the call', async () => {
     const { sockets, ctx } = arrange();
     ImapManager.prototype.closeSockets.call(ctx, 'u1', { sessionId: 's1' });
-    // An upgrade whose session lookup was answered in the same read from Redis as the write
+    // An upgrade whose session lookup was answered in the same read from the store as the write
     // that ended the session authenticates a microtask after that write's callback.
     await Promise.resolve();
     Object.assign(sockets.authenticating, { userId: 'u1', sessionId: 's1' });
@@ -5255,7 +7577,7 @@ describe('syncMessages — tells the client when a Drafts folder gained rows', (
     };
     query.mockReset();
     query.mockImplementation((sql) => {
-      if (sql.includes('SELECT uid_validity, highest_modseq FROM folders')) return Promise.resolve({ rows: [{ uid_validity: 100, highest_modseq: '500' }] });
+      if (sql.includes('SELECT uid_validity, highest_modseq, notify_from_uid, notify_uid_validity FROM folders')) return Promise.resolve({ rows: [{ uid_validity: 100, highest_modseq: '500' }] });
       if (sql.includes('COUNT(*) FILTER (WHERE is_read = false)') && !sql.includes('UPDATE folders')) return Promise.resolve({ rows: [{ n: 0 }] });
       if (sql.includes('COALESCE(MAX(uid), 0)')) return Promise.resolve({ rows: [{ max_uid: 0 }] });
       if (sql.includes('INSERT INTO messages')) return Promise.resolve({ rows: [{ id: 'draft-row', is_new: isNew }] });
@@ -5323,5 +7645,362 @@ describe('syncMessages — tells the client when a Drafts folder gained rows', (
     } finally {
       warn.mockRestore();
     }
+  });
+});
+
+// #677: every command of a body fetch is a round trip to the mail server, and on Gmail they
+// are what opening a message waits for. Text parts are fetched one at a time (some servers
+// garble a batched one), so batching them as well was a command for nothing.
+describe('the commands a body fetch sends', () => {
+  let seq = 900;
+  const alternative = {
+    type: 'multipart/alternative',
+    childNodes: [
+      { part: '1', type: 'text/plain', encoding: '7bit', parameters: { charset: 'utf-8' } },
+      { part: '2', type: 'text/html', encoding: '7bit', parameters: { charset: 'utf-8' } },
+    ],
+  };
+  // A fake server holding one message. answersAlone: the parts a fetch of that part alone
+  // returns (others come back empty), so a server that only answers batched requests can be
+  // played too.
+  // fails(command, client): true makes that command throw on that client (0 is the first one
+  // made); drops: a throw drops that client's connection, so every command after it throws too.
+  function serve(host, structure, parts, { answersAlone = Object.keys(parts), batched = {}, fails = () => false, drops = false } = {}) {
+    const account = { id: `acct-cmds-${++seq}`, user_id: 'u1', imap_host: host, email_address: 'p@example.test', auth_user: 'p', auth_pass: 'enc' };
+    const commands = [];
+    let made = 0;
+    ImapFlow.mockImplementation(function () {
+      const client = new EventEmitter();
+      const index = made++;
+      let dropped = false;
+      client.usable = true;
+      client.connect = vi.fn(() => Promise.resolve());
+      client.logout = vi.fn(() => Promise.resolve());
+      client.close = vi.fn();
+      client.getMailboxLock = vi.fn(async () => ({ release() {} }));
+      client.fetch = vi.fn(async function* (range, fetchQuery) {
+        const wanted = fetchQuery.bodyParts || [];
+        const command = [fetchQuery.bodyStructure ? 'BODYSTRUCTURE' : null, ...wanted].filter(Boolean).join(' ');
+        commands.push(command);
+        if (dropped || fails(command, index)) {
+          if (drops) dropped = true;
+          throw new Error('ECONNRESET');
+        }
+        const alone = wanted.length === 1;
+        yield {
+          uid: 42,
+          bodyStructure: fetchQuery.bodyStructure ? structure : undefined,
+          bodyParts: fetchQuery.bodyParts
+            ? new Map(wanted.filter(p => p in parts).map(p => [p, Buffer.from(alone ? (answersAlone.includes(p) ? parts[p] : '') : (batched[p] ?? parts[p]))]))
+            : undefined,
+        };
+      });
+      return client;
+    });
+    getConnectionPolicy.mockResolvedValue({ allowPrivateHosts: true, allowInsecureTls: true });
+    resolveForConnection.mockResolvedValue({ host: '127.0.0.1', addresses: ['127.0.0.1'], servername: null });
+    return { mgr: new ImapManager({ clients: new Set() }), account, commands, clientsMade: () => made };
+  }
+
+  it('fetches a two-step provider\'s text parts once each, with no batch of them first', async () => {
+    const { mgr, account, commands } = serve('imap.gmail.com', alternative, { '1': 'hello', '2': '<p>hello</p>' });
+    const body = await mgr.fetchMessageBody(account, 42, 'INBOX');
+    expect(body).toMatchObject({ text: 'hello', html: '<p>hello</p>' });
+    expect(commands).toEqual(['BODYSTRUCTURE', '1', '2']);
+  });
+
+  it('fetches a single-part message in two commands', async () => {
+    const { mgr, account, commands } = serve('imap.gmail.com', { part: '1', type: 'text/plain', encoding: '7bit', parameters: { charset: 'utf-8' } }, { '1': 'just text' });
+    expect((await mgr.fetchMessageBody(account, 42, 'INBOX')).text).toBe('just text');
+    expect(commands).toEqual(['BODYSTRUCTURE', '1']);
+  });
+
+  it('still batches inline images, and fetches the text parts alone', async () => {
+    const { mgr, account, commands } = serve('imap.gmail.com', {
+      type: 'multipart/related',
+      childNodes: [
+        { part: '1', type: 'text/html', encoding: '7bit', parameters: { charset: 'utf-8' } },
+        { part: '2', type: 'image/png', encoding: 'base64', id: '<logo@x>', size: 12, disposition: 'inline', dispositionParameters: { filename: 'logo.png' } },
+      ],
+    }, { '1': '<img src="cid:logo@x">', '2': 'iVBORw0KGgo=' });
+    const body = await mgr.fetchMessageBody(account, 42, 'INBOX');
+    expect(body.html).toBe('<img src="data:image/png;base64,iVBORw0KGgo=">');
+    expect(commands).toEqual(['BODYSTRUCTURE', '2', '1']);
+  });
+
+  it('falls back to the batched value of a text part the server answers alone with nothing', async () => {
+    const { mgr, account, commands } = serve('imap.gmail.com', alternative, { '1': 'hello', '2': '<p>hello</p>' }, { answersAlone: ['1'] });
+    const body = await mgr.fetchMessageBody(account, 42, 'INBOX');
+    expect(body).toMatchObject({ text: 'hello', html: '<p>hello</p>' });
+    expect(commands).toEqual(['BODYSTRUCTURE', '1', '2', '1 2']);
+  });
+
+  it('keeps the value a text part\'s own fetch brought over the batched one', async () => {
+    // The batch answers part 1 garbled, as the servers the per-part fetch is there for do.
+    const { mgr, account } = serve('imap.gmail.com', alternative, { '1': 'hello', '2': '<p>hello</p>' }, { answersAlone: ['1'], batched: { '1': '--boundary=_x hello=3D' } });
+    const body = await mgr.fetchMessageBody(account, 42, 'INBOX');
+    expect(body).toMatchObject({ text: 'hello', html: '<p>hello</p>' });
+  });
+
+  it('leaves a speculative provider\'s single round trip as it was', async () => {
+    const { mgr, account, commands } = serve('imap.example.test', alternative, { '1': 'hello', '2': '<p>hello</p>' });
+    const body = await mgr.fetchMessageBody(account, 42, 'INBOX');
+    expect(body).toMatchObject({ text: 'hello', html: '<p>hello</p>' });
+    expect(commands[0].startsWith('BODYSTRUCTURE 1 1.1')).toBe(true);
+    expect(commands.slice(1)).toEqual(['1', '2']);
+  });
+
+  it('never returns a body with a text part missing: a drop after part 1 retries the whole body', async () => {
+    const { mgr, account, commands, clientsMade } = serve('imap.gmail.com', alternative, { '1': 'hello', '2': '<p>hello</p>' },
+      { fails: (command, client) => client === 0 && command === '2', drops: true });
+    const body = await mgr.fetchMessageBody(account, 42, 'INBOX');
+    // Not the plain text alone, which the route would store and show for good.
+    expect(body).toMatchObject({ text: 'hello', html: '<p>hello</p>' });
+    expect(commands).toEqual(['BODYSTRUCTURE', '1', '2', '1 2', 'BODYSTRUCTURE', '1', '2']);
+    expect(clientsMade()).toBe(2);
+  });
+
+  it('fails rather than return a partial body when the retry drops too', async () => {
+    const { mgr, account } = serve('imap.gmail.com', alternative, { '1': 'hello', '2': '<p>hello</p>' },
+      { fails: command => command === '2', drops: true });
+    await expect(mgr.fetchMessageBody(account, 42, 'INBOX')).rejects.toThrow(/ECONNRESET/);
+  });
+
+  it('fails over to a fresh login when no text part arrived and the fallback throws', async () => {
+    const { mgr, account, commands, clientsMade } = serve('imap.gmail.com', alternative, { '1': 'hello', '2': '<p>hello</p>' },
+      { fails: (command, client) => client === 0 && command === '1', drops: true });
+    const body = await mgr.fetchMessageBody(account, 42, 'INBOX');
+    expect(body).toMatchObject({ text: 'hello', html: '<p>hello</p>' });
+    expect(clientsMade()).toBe(2);
+    expect(commands).toEqual(['BODYSTRUCTURE', '1', '2', '1 2', 'BODYSTRUCTURE', '1', '2']);
+  });
+
+  it('takes the batched value of a text part whose own fetch threw', async () => {
+    const { mgr, account, commands } = serve('imap.gmail.com', alternative, { '1': 'hello', '2': '<p>hello</p>' },
+      { fails: command => command === '2' });
+    const body = await mgr.fetchMessageBody(account, 42, 'INBOX');
+    expect(body).toMatchObject({ text: 'hello', html: '<p>hello</p>' });
+    expect(commands).toEqual(['BODYSTRUCTURE', '1', '2', '1 2']);
+  });
+
+  it('falls back to two steps when a speculative fetch is refused, with no batch of text parts', async () => {
+    const { mgr, account, commands } = serve('imap.example.test', alternative, { '1': 'hello', '2': '<p>hello</p>' },
+      { fails: command => command.startsWith('BODYSTRUCTURE ') });
+    const body = await mgr.fetchMessageBody(account, 42, 'INBOX');
+    expect(body).toMatchObject({ text: 'hello', html: '<p>hello</p>' });
+    expect(commands.slice(1)).toEqual(['BODYSTRUCTURE', '1', '2']);
+  });
+
+  it('fetches nested text parts on their own', async () => {
+    const { mgr, account, commands } = serve('imap.gmail.com', {
+      type: 'multipart/mixed',
+      childNodes: [
+        { type: 'multipart/alternative', part: '1', childNodes: [
+          { part: '1.1', type: 'text/plain', encoding: '7bit', parameters: { charset: 'utf-8' } },
+          { part: '1.2', type: 'text/html', encoding: '7bit', parameters: { charset: 'utf-8' } },
+        ] },
+        { part: '2', type: 'application/pdf', encoding: 'base64', size: 900, disposition: 'attachment', dispositionParameters: { filename: 'a.pdf' } },
+      ],
+    }, { '1.1': 'hello', '1.2': '<p>hello</p>' });
+    const body = await mgr.fetchMessageBody(account, 42, 'INBOX');
+    expect(body).toMatchObject({ text: 'hello', html: '<p>hello</p>' });
+    expect(body.attachments.map(a => a.filename)).toEqual(['a.pdf']);
+    expect(commands).toEqual(['BODYSTRUCTURE', '1.1', '1.2']);
+  });
+
+  it('does not fetch again a text part the structure says is empty', async () => {
+    const empty = { ...alternative, childNodes: [{ ...alternative.childNodes[0], size: 0 }, { ...alternative.childNodes[1], size: 12 }] };
+    const { mgr, account, commands } = serve('imap.gmail.com', empty, { '1': '', '2': '<p>hello</p>' });
+    const body = await mgr.fetchMessageBody(account, 42, 'INBOX');
+    expect(body.html).toBe('<p>hello</p>');
+    expect(commands).toEqual(['BODYSTRUCTURE', '1', '2']);
+  });
+});
+
+// #677: a body prefetch fetches from the mail server only when that cannot add to a provider's
+// trouble or stand in a click's way.
+describe('prefetchBodyVerdict', () => {
+  let seq = 0;
+  const manager = () => Object.assign(Object.create(ImapManager.prototype), { _connectCooldown: new Map(), _secondaryCooldown: new Map() });
+  const acct = host => ({ ...baseAccount, id: `prefetch-gate-${++seq}`, user_id: 'u1', email_address: 'p@example.test', imap_host: host });
+
+  it('allows Gmail and an ordinary server', () => {
+    const m = manager();
+    expect(m.prefetchBodyVerdict(acct('imap.gmail.com'))).toBe('yes');
+    expect(m.prefetchBodyVerdict(acct('mail.example.test'))).toBe('yes');
+  });
+
+  it('says later while the secondary backoff or the connect cooldown is armed', () => {
+    const m = manager();
+    const a = acct('imap.gmail.com');
+    m._secondaryCooldown.set(a.id, { until: Date.now() + 60_000, failures: 1 });
+    expect(m.prefetchBodyVerdict(a)).toBe('later');
+    const b = acct('imap.gmail.com');
+    m._connectCooldown.set(b.id, { until: Date.now() + 60_000 });
+    expect(m.prefetchBodyVerdict(b)).toBe('later');
+    m._secondaryCooldown.set(a.id, { until: Date.now() - 1, failures: 1 });
+    expect(m.prefetchBodyVerdict(a)).toBe('yes');
+  });
+
+  it('says never for a provider whose body fetches open a login of their own (PurelyMail)', () => {
+    expect(manager().prefetchBodyVerdict(acct('imap.purelymail.com'))).toBe('never');
+  });
+
+  it('says never for a one-connection pool (Yahoo), even with that connection free', () => {
+    const m = manager();
+    expect(m.prefetchBodyVerdict(acct('imap.mail.yahoo.com'))).toBe('never');
+  });
+});
+
+// What ends a backfill run without counting toward writing the message off: the server limiting
+// us or in trouble. A dropped connection or a NO for that message counts.
+describe('isServerLimitFailure', () => {
+  it('knows the providers\' limit and trouble replies', () => {
+    for (const reply of [
+      'NO [LIMIT] UID FETCH Rate limit hit', 'NO [THROTTLED] Account exceeded command or bandwidth limits',
+      'NO [OVERQUOTA] Account exceeded bandwidth limits', 'Too many simultaneous connections',
+      'NO Request is throttled', 'NO [UNAVAILABLE] Temporary System Error', 'NO Temporary failure, try again',
+      'NO [AUTHENTICATIONFAILED] Invalid credentials',
+    ]) expect(isServerLimitFailure(reply), reply).toBe(true);
+  });
+  it('leaves message failures and dropped connections to count', () => {
+    for (const reply of [
+      'Some messages could not be FETCHed (Failure)', 'NO [SERVERBUG] Internal error occurred. Refer to server log for more information.',
+      'Connection not available', 'Connection closed',
+    ]) expect(isServerLimitFailure(reply), reply).toBe(false);
+  });
+});
+
+describe('snippet indexer batches (#768)', () => {
+  const plain = { type: 'text/plain' };
+  const alternative = { type: 'multipart/alternative', childNodes: [{ part: '1', type: 'text/plain' }, { part: '2', type: 'text/html' }] };
+  const mixed = { type: 'multipart/mixed', childNodes: [
+    { part: '1', type: 'multipart/alternative', childNodes: [{ part: '1.1', type: 'text/plain' }, { part: '1.2', type: 'text/html' }] },
+    { part: '2', type: 'application/pdf' },
+  ] };
+
+  // A server holding these messages. Strict, like Proton Mail Bridge's Gluon, fails the whole
+  // FETCH when any requested part is missing from any message in it; otherwise it answers
+  // with nothing for that part, as most servers do.
+  const server = (structures, { strict = false, refuse = () => false, drop = false } = {}) => {
+    const calls = [];
+    const client = {
+      fetch(range, items) {
+        calls.push({ uids: range.split(',').map(Number), parts: items.bodyParts ?? null });
+        const uids = range.split(',').map(Number);
+        return (async function* () {
+          if (drop) throw new Error('Connection not available');
+          if (items.bodyParts && (refuse(items.bodyParts) || (strict && uids.some((uid) =>
+            items.bodyParts.some((part) => !structureParts(structures[uid]).has(part)))))) {
+            throw Object.assign(new Error('Command failed'), { responseStatus: 'NO', responseText: 'no such parts exists' });
+          }
+          for (const uid of uids) {
+            const have = structureParts(structures[uid]);
+            yield { uid, bodyStructure: structures[uid],
+              ...(items.bodyParts ? { bodyParts: new Map(items.bodyParts.map((part) => [part, have.has(part) ? Buffer.from(`${uid}:${part}`) : null])) } : {}) };
+          }
+        })();
+      },
+    };
+    return { client, calls };
+  };
+  const collect = () => { const seen = []; return { seen, onMessage: async (msg) => { seen.push(msg); } }; };
+
+  it('numbers a single-part body 1 and lists every part of a multipart', () => {
+    expect([...structureParts(plain)]).toEqual(['1']);
+    expect([...structureParts(alternative)]).toEqual(['1', '2']);
+    expect([...structureParts(mixed)].sort()).toEqual(['1', '1.1', '1.2', '2']);
+    expect([...structureParts(undefined)]).toEqual(['1']);
+  });
+
+  it('asks once with the guessed parts where the server tolerates missing ones', async () => {
+    const { client, calls } = server({ 1: plain, 2: mixed });
+    const { seen, onMessage } = collect();
+    expect(await fetchSnippetBatch(client, [1, 2], onMessage)).toBe(false);
+    expect(calls).toHaveLength(1);
+    expect(seen.map((m) => m.uid)).toEqual([1, 2]);
+  });
+
+  it('on a Bridge-style refusal reads the structure and asks each message only for parts it has', async () => {
+    const { client, calls } = server({ 1: plain, 2: alternative, 3: plain, 4: mixed }, { strict: true });
+    const { seen, onMessage } = collect();
+    expect(await fetchSnippetBatch(client, [1, 2, 3, 4], onMessage)).toBe(true);
+    expect(seen.map((m) => m.uid).sort()).toEqual([1, 2, 3, 4]);
+    for (const msg of seen) {
+      const have = structureParts(msg.bodyStructure);
+      expect([...msg.bodyParts.keys()].every((part) => have.has(part)), `uid ${msg.uid}`).toBe(true);
+      expect(msg.bodyParts.get('1')?.length, `uid ${msg.uid}`).toBeGreaterThan(0);
+    }
+    // The refused guess, one structure read, then one FETCH per distinct set of parts.
+    expect(calls.map((c) => c.parts?.join(' ') ?? null)).toEqual([
+      '1 1.1 1.2 2 2.1 2.2 1.1.1 1.2.1', null, '1', '1 2', '1 1.1 1.2 2',
+    ]);
+    expect(calls[2].uids).toEqual([1, 3]);
+  });
+
+  it('skips the guess once the account is known to refuse it', async () => {
+    const { client, calls } = server({ 1: plain, 2: alternative }, { strict: true });
+    const { seen, onMessage } = collect();
+    expect(await fetchSnippetBatch(client, [1, 2], onMessage, { structureFirst: true })).toBe(false);
+    expect(calls[0].parts).toBe(null);
+    expect(seen.map((m) => m.uid).sort()).toEqual([1, 2]);
+  });
+
+  it('skips a set of parts the server still refuses instead of failing the batch', async () => {
+    const { client } = server({ 1: plain, 2: alternative }, { strict: true, refuse: (parts) => parts.includes('2') });
+    const { seen, onMessage } = collect();
+    expect(await fetchSnippetBatch(client, [1, 2], onMessage)).toBe(true);
+    expect(seen.map((m) => m.uid)).toEqual([1]);
+  });
+
+  it('still throws when the connection breaks, so the indexer reconnects', async () => {
+    const { client } = server({ 1: plain }, { drop: true });
+    await expect(fetchSnippetBatch(client, [1], async () => {})).rejects.toThrow('Connection not available');
+    await expect(fetchSnippetBatch(client, [1], async () => {}, { structureFirst: true })).rejects.toThrow('Connection not available');
+  });
+});
+
+describe('UIDVALIDITY purge notifications', () => {
+  afterEach(() => vi.restoreAllMocks());
+  it.each(['sync', 'backfill'])('%s reports returned thread keys after recounting the purged folder', async mode => {
+    const acct = { ...baseAccount, id: `purge-${mode}`, user_id: 'fixture-user', enabled: true };
+    const client = Object.assign(new EventEmitter(), {
+      usable: true, connect: vi.fn().mockResolvedValue(), close: vi.fn(),
+      noop: vi.fn().mockResolvedValue(), logout: vi.fn().mockResolvedValue(),
+      mailbox: { exists: 1, uidValidity: 8n },
+      getMailboxLock: vi.fn().mockResolvedValue({ release: vi.fn() }),
+      search: vi.fn().mockResolvedValue([]), fetch: async function* () {},
+    });
+    ImapFlow.mockImplementation(function () { return client; });
+    getConnectionPolicy.mockResolvedValue({ allowPrivateHosts: true, allowInsecureTls: true });
+    resolveForConnection.mockResolvedValue({ host: '127.0.0.1', addresses: ['127.0.0.1'], servername: null });
+    const order = [];
+    query.mockReset().mockImplementation(async sql => {
+      if (sql.includes('UPDATE folders f')) order.push('recount');
+      if (sql.includes('FROM email_accounts')) return { rows: [acct] };
+      if (sql.includes('COUNT(') || sql.includes('MAX(uid)')) return { rows: [{ n: '0', count: '0', max_uid: 0 }] };
+      if (sql.includes('SELECT uid_validity')) return { rows: [{ uid_validity: '7' }] };
+      if (sql.startsWith('DELETE FROM messages')) return { rowCount: 1, rows: [{ thread_key: 'removed' }] };
+      return { rows: [], rowCount: 0 };
+    });
+    const hook = vi.spyOn(pluginRegistry, 'runHook').mockImplementation(async name => {
+      if (name === 'messageRowsDeleted') order.push('hook');
+      return [];
+    });
+    const mgr = new ImapManager({ clients: new Set() });
+    clearInterval(mgr._folderStatusTimer);
+    vi.spyOn(mgr, 'broadcast').mockImplementation(() => {});
+    if (mode === 'sync') {
+      vi.spyOn(mgr, 'backfillMessages').mockResolvedValue();
+      try {
+        await mgr.syncMessages(acct, client, 'Todo', 20, false);
+      } finally {
+        await new Promise(resolve => setImmediate(resolve));
+      }
+      expect(mgr.backfillMessages).toHaveBeenCalledOnce();
+    } else await mgr.backfillMessages(acct, 'Todo');
+    if (mode === 'sync') expect(order.slice(0, 2)).toEqual(['recount', 'hook']);
+    expect(hook).toHaveBeenCalledWith('messageRowsDeleted', { account: acct, folder: 'Todo', threadKeys: ['removed'] });
+    expect(query.mock.calls.find(([sql]) => sql.startsWith('DELETE FROM messages'))[0]).toContain('RETURNING thread_key');
   });
 });

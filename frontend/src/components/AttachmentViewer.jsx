@@ -4,6 +4,7 @@ import { useTranslation } from 'react-i18next';
 import {
   sniffPreview, nextZoom, fitScale, canvasPixelRatio, printDocumentHtml, passwordReason,
 } from '../utils/attachmentPreview.js';
+import { saveBlob, printsNatively, printBlobNatively, notifyPrintLocked } from '../utils/saveFile.js';
 
 // Full-screen preview of a message's PDF and image attachments, with Download and Print, so a
 // boleto or a photo can be read without saving a copy to the computer first.
@@ -131,6 +132,15 @@ export default function AttachmentViewer({ messageId, attachments, startIndex = 
     };
     let urls = [];
     try {
+      // The Android app's WebView ignores window.print(): the file goes to the system print
+      // dialog instead, a PDF as it is (#890).
+      if (printsNatively() && file.bytes) {
+        // Android's print service cannot open a password-protected PDF (before Android 15), so it
+        // would fail inside the system dialog with nothing said here.
+        if (file.preview.kind === 'pdf' && unlock.password) { notifyPrintLocked(); return; }
+        await printBlobNatively(new Blob([file.bytes], { type: file.preview.type }), att.filename);
+        return;
+      }
       if (file.preview.kind === 'image') {
         await toPaper([file.url]);
         return;
@@ -147,7 +157,7 @@ export default function AttachmentViewer({ messageId, attachments, startIndex = 
       printBusy.current = false;
       setPrinting(null);
     }
-  }, [att, file, pdf]);
+  }, [att, file, pdf, unlock.password]);
 
   // Refs keep the capture-phase listener installed once for the viewer's lifetime.
   const actions = useRef({});
@@ -188,7 +198,14 @@ export default function AttachmentViewer({ messageId, attachments, startIndex = 
       }}
     >
       <div style={{
-        display: 'flex', alignItems: 'center', gap: 8, padding: narrow ? '8px 8px 8px 12px' : '10px 12px 10px 18px',
+        display: 'flex', alignItems: 'center', gap: 8,
+        // The viewer covers the whole screen, so its bar pads itself by --sat like the app's
+        // other top bars (index.css): in a standalone PWA the status bar is drawn over the
+        // page, and the bar's own color fills that strip (--sat-trim off the bottom, per
+        // convention). Desktop keeps its old padding, where both variables are 0.
+        paddingTop: `calc(var(--sat) + ${narrow ? 8 : 10}px)`,
+        paddingBottom: `calc(${narrow ? 8 : 10}px - var(--sat-trim))`,
+        paddingLeft: narrow ? 12 : 18, paddingRight: narrow ? 8 : 12,
         background: CHROME.bar, borderBottom: '1px solid rgba(255,255,255,0.08)', flexShrink: 0,
       }}>
         <div style={{ flex: 1, minWidth: 0 }}>
@@ -584,14 +601,7 @@ function releasePage(canvasHost, textLayer) {
 }
 
 function saveBytes(bytes, filename, type) {
-  const url = URL.createObjectURL(new Blob([bytes], { type: type || 'application/octet-stream' }));
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename || '';
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  setTimeout(() => URL.revokeObjectURL(url), 10_000);
+  saveBlob(new Blob([bytes], { type: type || 'application/octet-stream' }), filename || '');
 }
 
 // Prints the given images, one per sheet, from a hidden same-origin frame: no pop-up to be

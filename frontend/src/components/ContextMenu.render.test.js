@@ -118,3 +118,172 @@ describe('ContextMenu — Forward as attachment (#466)', () => {
     assert.deepEqual(calls, [['forwardAsAttachment']]);
   });
 });
+
+describe('ContextMenu — find all mails by (#673)', () => {
+  test('searches all folders in the message account and escapes quotes in the subject', async () => {
+    await React.act(async () => {
+      useStore.setState({ selectedAccountId: null, selectedFolder: 'INBOX', searchQuery: '' });
+    });
+    await openMenu({
+      id: 'm673', account_id: 'acct-1', folder: 'INBOX',
+      from_email: 'sender@example.com', subject: 'A "quoted" subject', is_read: true,
+    });
+    await click('contextMenu.findAllBy');
+    assert.ok(byText('messageList.sortSender'));
+    assert.ok(byText('messageList.sortSubject'));
+    await click('messageList.sortSubject');
+    assert.equal(useStore.getState().selectedAccountId, 'acct-1');
+    assert.equal(useStore.getState().searchQuery, 'in:all subject:"A \\"quoted\\" subject"');
+  });
+
+  test('searches by sender and escapes quotes and backslashes', async () => {
+    await React.act(async () => {
+      useStore.setState({ selectedAccountId: null, selectedFolder: 'INBOX', searchQuery: '' });
+    });
+    await openMenu({
+      id: 'm673', account_id: 'acct-1', folder: 'INBOX',
+      from_email: 'odd"sender\\box@example.com', subject: 'Subject', is_read: true,
+    });
+    await click('contextMenu.findAllBy');
+    await click('messageList.sortSender');
+    assert.equal(useStore.getState().selectedAccountId, 'acct-1');
+    assert.equal(useStore.getState().searchQuery, 'in:all from:"odd\\"sender\\\\box@example.com"');
+  });
+});
+
+describe('ContextMenu — a snoozed message (#269)', () => {
+  // Picker rows are an icon and their text: matched by their own text, not their whole content.
+  const ownText = text => [...dom.window.document.querySelectorAll('div, span')].find(el =>
+    [...el.childNodes].some(n => n.nodeType === 3 && n.textContent.trim() === text));
+  const clickOwn = async (text) => {
+    const el = ownText(text);
+    assert.ok(el, `expected "${text}" in the menu`);
+    await React.act(async () => { el.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true })); });
+  };
+  const SNOOZED = { id: 'm9', account_id: 'acct-1', folder: 'Snoozed', from_email: 'a@b.example', is_read: true, snooze_until: '2030-01-01T09:00:00Z' };
+
+  test('offers to change when it comes back, or to bring it back now, not to snooze it again', async () => {
+    const calls = await openMenu(SNOOZED);
+    assert.equal(byText('contextMenu.snooze.label'), undefined);
+    await click('contextMenu.snooze.unsnooze');
+    assert.deepEqual(calls, [['unsnooze']]);
+  });
+
+  test('the same picker then changes the time', async () => {
+    const calls = await openMenu(SNOOZED);
+    await click('contextMenu.snooze.change');
+    assert.ok(ownText('contextMenu.snooze.change'), 'the picker says what it does');
+    await clickOwn('contextMenu.snooze.threeHours');
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0][0], 'changeSnooze');
+    assert.ok(new Date(calls[0][1]) > new Date(), 'a time in the future');
+  });
+
+  // A server with an INBOX. namespace prefix keeps it in INBOX.Snoozed, which the Snoozed view gives
+  // as the folder the row's snooze was filed into. The menu item is checked as a boolean: a failure
+  // that prints a jsdom node stalls the test run.
+  test('mail in the folder its snooze was filed into is offered the same', async () => {
+    const prefixed = { ...SNOOZED, folder: 'INBOX.Snoozed', snoozed_folder: 'INBOX.Snoozed' };
+    let calls = await openMenu(prefixed);
+    assert.equal(Boolean(byText('contextMenu.snooze.label')), false, 'not offered Snooze again');
+    await click('contextMenu.snooze.unsnooze');
+    assert.deepEqual(calls, [['unsnooze']]);
+    calls = await openMenu(prefixed);
+    await click('contextMenu.snooze.change');
+    await clickOwn('contextMenu.snooze.threeHours');
+    assert.equal(calls[0][0], 'changeSnooze');
+  });
+
+  test('a message in any other folder is snoozed as before', async () => {
+    const calls = await openMenu({ ...SNOOZED, folder: 'INBOX', snooze_until: undefined });
+    assert.equal(byText('contextMenu.snooze.unsnooze'), undefined);
+    await click('contextMenu.snooze.label');
+    await clickOwn('contextMenu.snooze.threeHours');
+    assert.equal(calls[0][0], 'snooze');
+  });
+});
+
+describe('ContextMenu — fits the window at a larger font size (#777)', () => {
+  // jsdom has no layout: give every element the menu's layout size, and a 1000×800 window.
+  const proto = dom.window.HTMLElement.prototype;
+  const saved = {
+    offsetWidth: Object.getOwnPropertyDescriptor(proto, 'offsetWidth'),
+    offsetHeight: Object.getOwnPropertyDescriptor(proto, 'offsetHeight'),
+  };
+  const message = { id: 'm-777', account_id: 'acct-1', folder: 'INBOX', subject: 'Long menu', from_email: 'a@b.example', is_read: true };
+
+  async function openAt(x, y, { insideScaledApp }) {
+    if (root) await React.act(async () => root.unmount());
+    Object.defineProperty(proto, 'offsetWidth', { configurable: true, get: () => 320 });
+    Object.defineProperty(proto, 'offsetHeight', { configurable: true, get: () => 400 });
+    dom.window.innerWidth = 1000;
+    dom.window.innerHeight = 800;
+    useStore.setState({ accounts: [ACCOUNT], categorizationEnabled: true, folders: {}, fontSize: 130 });
+    const host = dom.window.document.getElementById('root');
+    host.replaceChildren();
+    const container = dom.window.document.createElement('div');
+    if (insideScaledApp) container.setAttribute('data-ui-scale-root', '');
+    host.append(container);
+    await React.act(async () => {
+      root = createRoot(container);
+      root.render(React.createElement(ContextMenu, { x, y, message, onClose: () => {}, onAction: () => {} }));
+    });
+    return container.querySelector('div[style*="z-index: 4000"]');
+  }
+
+  test('inside the scaled app it opens toward the room there is, in layout pixels, with a descaled height cap', async (t) => {
+    t.after(async () => {
+      if (root) await React.act(async () => root.unmount());
+      root = null;
+      for (const [k, d] of Object.entries(saved)) {
+        if (d) Object.defineProperty(proto, k, d); else delete proto[k];
+      }
+      useStore.setState({ fontSize: 100 });
+    });
+    // Visual size at 130%: 416 × 520. From (650, 300) neither fits right or down, so it
+    // opens left (650 − 416 = 234) and up, pinned at the top edge rather than past it.
+    const menu = await openAt(650, 300, { insideScaledApp: true });
+    assert.equal(menu.style.left, `${234 / 1.3}px`);
+    assert.equal(menu.style.top, '0px');
+    assert.match(menu.style.maxHeight, /\/ var\(--ui-scale, 1\)/);
+  });
+
+  test('portaled outside the scaled app (the GTD lists) it lands on the pointer itself', async (t) => {
+    t.after(async () => {
+      if (root) await React.act(async () => root.unmount());
+      root = null;
+      for (const [k, d] of Object.entries(saved)) {
+        if (d) Object.defineProperty(proto, k, d); else delete proto[k];
+      }
+      useStore.setState({ fontSize: 100 });
+    });
+    // Unscaled there: 320 × 400 fits right of and below (650, 300).
+    const menu = await openAt(650, 300, { insideScaledApp: false });
+    assert.equal(menu.style.left, '650px');
+    assert.equal(menu.style.top, '300px');
+  });
+});
+
+// In All Inboxes the sidebar has loaded no folder list for a collapsed account, which hid
+// "Mark as spam" for its messages: the menu loads the list itself.
+test('Mark as spam shows for an account whose folder list the sidebar has not loaded', async () => {
+  const realFetch = globalThis.fetch;
+  const asked = [];
+  globalThis.fetch = async (url) => {
+    asked.push(String(url));
+    const body = String(url).includes('/accounts/acct-1/folders')
+      ? [{ path: 'INBOX', name: 'INBOX' }, { path: 'Junk', name: 'Junk', special_use: '\\Junk' }]
+      : {};
+    return { ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => body, text: async () => JSON.stringify(body) };
+  };
+  try {
+    await openMenu({ id: 'm-spam', account_id: 'acct-1', folder: 'INBOX', is_read: true, subject: 'Offer' });
+    await React.act(async () => { await new Promise(resolve => globalThis.setTimeout(resolve, 0)); });
+    assert.ok(asked.some(u => u.includes('/accounts/acct-1/folders')), 'the folder list was requested');
+    assert.ok(byText('contextMenu.markAsSpam'), 'Mark as spam is offered');
+  } finally {
+    globalThis.fetch = realFetch;
+    if (root) await React.act(async () => root.unmount());
+    root = null;
+  }
+});

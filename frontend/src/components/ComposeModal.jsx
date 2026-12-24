@@ -1,14 +1,19 @@
 import { useState, useRef, useEffect, useLayoutEffect, useCallback, forwardRef } from 'react';
+import { flushSync } from 'react-dom';
 import { createComposeSwitch } from '../utils/composeSwitch.js';
 import { shouldAutosave, isAutosaveDue } from '../utils/draftAutosave.js';
 import { useTranslation } from 'react-i18next';
 import DOMPurify from 'dompurify';
+import { sanitizeEmailForApp } from '../utils/appEmailHtml.js';
 import { useStore } from '../store/index.js';
 import { api } from '../utils/api.js';
 import { useMobile } from '../hooks/useMobile.js';
 import { useUiScale, descale } from '../hooks/useUiScale.js';
+import { descaleCss } from '../utils/uiScaleCss.js';
 import { useEditor, EditorContent, useEditorState, NodeViewWrapper, ReactNodeViewRenderer } from '@tiptap/react';
 import { Extension } from '@tiptap/core';
+import { DOMSerializer } from '@tiptap/pm/model';
+import { closeHistory } from '@tiptap/pm/history';
 import StarterKit from '@tiptap/starter-kit';
 import Placeholder from '@tiptap/extension-placeholder';
 import { TextStyle, Color as TiptapColor, FontFamily, BackgroundColor } from '@tiptap/extension-text-style';
@@ -19,17 +24,71 @@ import { TableRow } from '@tiptap/extension-table-row';
 import { TableHeader } from '@tiptap/extension-table-header';
 import { TableCell } from '@tiptap/extension-table-cell';
 import { ComposerLink } from '../utils/editorLink.js';
+import { PasteWithoutPageColors } from '../utils/editorPaste.js';
+import { BlockDirection } from '../utils/editorDirection.js';
+import { pasteWithoutPageColors } from '../utils/contentEditablePaste.js';
 import { copyToClipboard } from '../utils/clipboard.js';
 import { resolveInitialFrom } from '../utils/defaultSender.js';
-import { initialComposeFocus, isComposeSendShortcut } from '../utils/composeFromMessage.js';
+import { aiSenderNote, signatureText } from '../utils/aiSenderNote.js';
+import { initialComposeFocus, isComposeSendShortcut, isSendLaterShortcut } from '../utils/composeFromMessage.js';
+import { unproxyImages } from '../utils/imageProxy.js';
 import { autoListsOf, openAutoRecipients, replyTypeFields, swapAccountFields } from '../utils/autoRecipients.js';
+import {
+  applyRecipientPaste,
+  isUnfinishedMailto,
+  parseRecipientList,
+  readPastedRecipientText,
+} from '../utils/recipientInput.js';
 import { resolveSignatureEnabled } from '../utils/composeSignature.js';
-import { UNDO_SEND_SECONDS, undoWindowMs, trackHeldSend, reopenCompose } from '../utils/heldSend.js';
+import { undoWindowMs, trackHeldSend, reopenCompose, sendErrorText } from '../utils/heldSend.js';
 import { openSentMessage } from '../utils/openSentMessage.js';
+import { aiReplyAvailable, loadReplyConversation, buildReplyPrompt, MAX_INSTRUCTION_CHARS } from '../utils/aiReply.js';
+import { frameGeometry } from '../utils/frameGeometry.js';
+import { AI_MESSAGE_MAX_CHARS } from '../aiActions.js';
+import { stripTags } from '../utils/stripTags.js';
+import { mentionsAttachment, writtenEditorText, writtenHtmlText, writtenText } from '../utils/attachmentReminder.js';
+import { aiTextToHtml } from '../utils/aiText.js';
+import { browserTimeZone, checkSendAt, formatSendAt } from '../utils/scheduleTimes.js';
+import {
+  DUE_MARGIN_MS, SCHEDULE_UNDO_MS, UNDO_FOR, createEditHold, isScheduledEdit, needsConfirmation, newClientKey, once,
+  openScheduledView, scheduleErrorText, sendNowUndoMs, undoSchedule, undoSendNow, withScheduledAttachments,
+} from '../utils/scheduledCompose.js';
+import { ComposeQuestion, ScheduledStrip, SendLaterIcon, SendLaterMenu, SendLaterSheet } from './SendLater.jsx';
+import { PluginSlot } from '../plugins/PluginSlot.jsx';
+
+// An image file as the composer inserts it: { src, width }. Most images are redrawn at most maxW
+// pixels wide (resizeImageToDataUrl). A GIF keeps its own bytes, since redrawing keeps only its
+// first frame (#885); one wider than maxW gets a width instead, which the sent mail keeps too.
+// A GIF is kept as it is up to maxGifBytes: its data URL goes out with every autosave and send, and
+// the template editor's body is capped at 1 MB. A larger one is redrawn like any other image,
+// which keeps its first frame only.
+export const MAX_EDITOR_GIF_BYTES = 3 * 1024 * 1024;
+
+export async function prepareEditorImage(file, maxW = 800, { maxGifBytes = MAX_EDITOR_GIF_BYTES } = {}) {
+  if (file?.type !== 'image/gif' || !(file.size <= maxGifBytes)) return { src: await resizeImageToDataUrl(file, maxW), width: null };
+  const src = await new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result);
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(file);
+  });
+  const naturalWidth = await new Promise((resolve, reject) => {
+    const img = new window.Image();
+    img.onload = () => resolve(img.naturalWidth || img.width);
+    img.onerror = reject;
+    img.src = src;
+  });
+  return { src, width: naturalWidth > maxW ? maxW : null };
+}
+
+// The image node to insert for { src, width } from prepareEditorImage.
+export function editorImageAttrs({ src, width }) {
+  return width ? { src, width } : { src };
+}
 
 // Resize an image blob/file to max maxW pixels wide, preserving aspect ratio.
 // Returns a Promise<string> of a base64 data URL.
-function resizeImageToDataUrl(file, maxW = 800) {
+export function resizeImageToDataUrl(file, maxW = 800) {
   return new Promise((resolve, reject) => {
     const url = URL.createObjectURL(file);
     const img = new window.Image();
@@ -120,6 +179,63 @@ const ResizableImage = Image.extend({
   },
 });
 
+export function createComposeExtensions(placeholder) {
+  return [
+    // Link comes from ComposerLink instead of StarterKit's bundled copy so the mark can
+    // be made non-inclusive. See editorLink.js for why (#415).
+    StarterKit.configure({
+      link: false,
+    }),
+    ComposerLink,
+    TextStyle,
+    TiptapColor,
+    FontFamily,
+    BackgroundColor,
+    FontSize,
+    PasteWithoutPageColors,
+    TextAlign.configure({ types: ['heading', 'paragraph'] }),
+    BlockDirection,
+    ResizableImage.configure({ inline: true, allowBase64: true }),
+    Table.configure({ resizable: false }),
+    TableRow,
+    TableHeader,
+    TableCell,
+    Placeholder.configure({ placeholder }),
+  ];
+}
+
+export function createComposeEditorProps() {
+  return {
+    attributes: { spellcheck: 'true' },
+    // A file dropped on the body is attached by the composer's drop handler, not inserted here.
+    // Asked of the files, not the types: Chrome lists Files for another site's image without
+    // handing the file over, and that image still goes in as before.
+    handleDrop(view, event) {
+      return (event.dataTransfer?.files?.length ?? 0) > 0;
+    },
+    handlePaste(view, event) {
+      // If clipboard has HTML containing a table (e.g. from Excel), let
+      // TipTap parse it natively — Excel provides both image/png and text/html;
+      // without this check the image path wins and the table is lost.
+      const html = event.clipboardData?.getData('text/html') ?? '';
+      if (html && /<table[\s>]/i.test(html)) return false;
+      const items = Array.from(event.clipboardData?.items || []);
+      const imageItem = items.find(it => it.type.startsWith('image/'));
+      if (!imageItem) return false;
+      event.preventDefault();
+      const file = imageItem.getAsFile();
+      if (file) {
+        prepareEditorImage(file).then(image => {
+          view.dispatch(view.state.tr.replaceSelectionWith(
+            view.state.schema.nodes.image.create(editorImageAttrs(image))
+          ));
+        }).catch(() => {});
+      }
+      return true;
+    },
+  };
+}
+
 function stripHtml(html) {
   const div = document.createElement('div');
   div.innerHTML = html;
@@ -151,37 +267,51 @@ function normalizeTo(arr) {
 }
 
 // Parse a normalizeTo string (or raw value) into an array of chips.
-// Splits on commas that are not inside quoted strings ("...") or angle brackets (<...>),
-// so display names like "Smith, John <j@example.com>" are kept intact.
-function parseChips(val) {
-  const str = typeof val === 'string' ? val : normalizeTo(val);
-  if (!str) return [];
-  const parts = [];
-  let current = '';
-  let inQuote = false;
-  let inAngle = false;
-  for (let i = 0; i < str.length; i++) {
-    const ch = str[i];
-    if (ch === '"' && !inAngle) {
-      inQuote = !inQuote;
-      current += ch;
-    } else if (ch === '<' && !inQuote) {
-      inAngle = true;
-      current += ch;
-    } else if (ch === '>' && !inQuote) {
-      inAngle = false;
-      current += ch;
-    } else if (ch === ',' && !inQuote && !inAngle) {
-      const trimmed = current.trim();
-      if (trimmed) parts.push(trimmed);
-      current = '';
-    } else {
-      current += ch;
-    }
+// Splits on commas and line breaks outside quoted strings ("...") or angle brackets (<...>),
+// keeping display names like "Smith, John <j@example.com>" intact, and strips `mailto:` prefixes.
+export function parseChips(val) {
+  return parseRecipientList(typeof val === 'string' ? val : normalizeTo(val)).parts;
+}
+
+// What `mailto:` links still typed in the recipient fields name for Cc and Bcc (`?cc=`, `?bcc=`).
+// A link committed to chips hands these to the composer at once (addCopies); this is for text
+// sent or saved while still in a field.
+export function pendingCopies(...inputs) {
+  const cc = [];
+  const bcc = [];
+  for (const text of inputs) {
+    const parsed = parseRecipientList(text || '');
+    cc.push(...parsed.cc);
+    bcc.push(...parsed.bcc);
   }
-  const trimmed = current.trim();
-  if (trimmed) parts.push(trimmed);
-  return parts;
+  return { cc, bcc };
+}
+
+// The bare address of a recipient chip, without case, to tell whether a field already has it.
+const chipAddressKey = (chip) => {
+  const text = String(chip || '');
+  const open = text.lastIndexOf('<');
+  const close = text.lastIndexOf('>');
+  return (open >= 0 && close > open ? text.slice(open + 1, close) : text).trim().toLowerCase();
+};
+
+// `extra` added to `chips`, leaving out addresses the field already has.
+export function withNewChips(chips, extra) {
+  const have = new Set(chips.map(chipAddressKey));
+  const added = [];
+  for (const chip of extra) {
+    const key = chipAddressKey(chip);
+    if (!key || have.has(key)) continue;
+    have.add(key);
+    added.push(chip);
+  }
+  return added.length ? [...chips, ...added] : chips;
+}
+
+// True while the text ends inside a quoted name or <...>, where a typed comma belongs to the
+// address being written ("Smith, John" <john@example.com>) rather than ending it.
+export function endsInsideRecipient(str) {
+  return parseRecipientList(str || '').open;
 }
 
 function resolveFrom(val) {
@@ -194,8 +324,8 @@ function resolveFrom(val) {
 }
 
 export default function ComposeModal() {
-  const { t } = useTranslation();
-  const { closeCompose, composeData, accounts, addNotification, plaintextEmail, setThreadMessages, setPrepareComposeSwitch, updateComposePersistedKey } = useStore();
+  const { t, i18n } = useTranslation();
+  const { closeCompose, composeData, accounts, addNotification, plaintextEmail, setThreadMessages, setPrepareComposeSwitch, updateComposePersistedKey, undoSendSeconds } = useStore();
   const composeSession = useRef(useStore.getState().composeSession).current;
   const composeOwner = useRef(useStore.getState().user?.id).current;
   const isMobile = useMobile();
@@ -203,6 +333,9 @@ export default function ComposeModal() {
 
   const isReply = !!(composeData?.isReply || composeData?.isReplyAll);
   const isForward = !!composeData?.isForward;
+  // A scheduled message opened to change it (#543, utils/scheduledCompose.js): held while it is
+  // open, saved with Update, and never autosaved to Drafts.
+  const scheduledEdit = isScheduledEdit(composeData) ? composeData.scheduled : null;
 
   // Precedence lives in resolveInitialFrom, which is unit tested. The rung that matters
   // here is the configured default sender: in the unified inbox there is no selected
@@ -233,7 +366,7 @@ export default function ComposeModal() {
     const account = accounts.find(a => a.id === resolveFrom(fromValue).accountId);
     const opened = openAutoRecipients(
       { to: parseChips(composeData?.to), cc: parseChips(composeData?.cc), bcc: parseChips(composeData?.bcc) },
-      autoListsOf(composeData?.draftUid != null || composeData?.restored ? null : account),
+      autoListsOf(composeData?.draftUid != null || composeData?.restored || scheduledEdit ? null : account),
     );
     return { ...opened, auto: { ...opened.auto, accountId: account?.id ?? null } };
   });
@@ -266,6 +399,29 @@ export default function ComposeModal() {
   // Given back with a message reopened after undo send; drafts do not carry attachments.
   const [attachments, setAttachments] = useState(() => composeData?.attachments || []);
   const [fwdAttachments, setFwdAttachments] = useState(() => composeData?.forwardedAttachments || []);
+  // Send later (#543). A scheduled message keeps the stored attachments still listed here
+  // (metadata only: the bytes stay on the server) and goes at scheduledAt unless changed.
+  const [scheduledAttachments, setScheduledAttachments] = useState(() => scheduledEdit?.attachments || []);
+  const [scheduledAt] = useState(() => scheduledEdit?.sendAt || null);
+  const [sendLaterOpen, setSendLaterOpen] = useState(false);
+  // Where the edit-mode menu opens: its first level, or straight at the times (Change).
+  const [sendLaterView, setSendLaterView] = useState('root');
+  // What scheduling asks: { kind: 'confirm', code, sendNow, retry }, 'unscheduleAttachments' or 'closeEdit'.
+  const [scheduleQuestion, setScheduleQuestion] = useState(null);
+  // Whether this composer holds the scheduled message it edits; Update and Unschedule need it.
+  const [holdReady, setHoldReady] = useState(false);
+  // What the message was before the hold (the server's statusBefore).
+  const statusBeforeRef = useRef(null);
+  const sendLaterBtnRef = useRef(null);
+  const holdRef = useRef(null);
+  // One create key per composer (the server dedupes on it), so a double click or a retry after
+  // a lost response never schedules the message twice.
+  const clientKeyRef = useRef(null);
+  // Send, Send later and Update all pass the empty-subject and forgotten-attachment warnings; the
+  // warning's "Send anyway" carries on with whichever raised it.
+  const warnContinueRef = useRef(null);
+  // Whether the warning showing was raised by scheduling: its button then says Schedule anyway.
+  const [warnSchedules, setWarnSchedules] = useState(false);
 
   // Baseline values captured at open time — updated after each successful keep-open save
   // so isDirty() reflects changes since the last save, not since the modal opened.
@@ -285,6 +441,19 @@ export default function ComposeModal() {
   const unsavedRestoreRef = useRef(!!composeData?.restored);
   const [showCc, setShowCc] = useState(autoInit.cc.length > 0);
   const [showBcc, setShowBcc] = useState(autoInit.bcc.length > 0);
+  const ccInputRef = useRef(null);
+  const bccInputRef = useRef(null);
+  // A row opened from its button takes the cursor; one that opens by itself (an automatic Cc or
+  // Bcc, Reply All) leaves it where it is. flushSync mounts the row within the click, because iOS
+  // raises the keyboard only for focus given while it is handling the tap.
+  const openCc = () => { flushSync(() => setShowCc(true)); ccInputRef.current?.focus(); };
+  const openBcc = () => { flushSync(() => setShowBcc(true)); bccInputRef.current?.focus(); };
+  // Recipients a pasted or typed `mailto:` names for Cc or Bcc, in whichever field it went: into
+  // those fields, shown if they were hidden.
+  const addCopies = ({ cc = [], bcc = [] }) => {
+    if (cc.length) { setCcChips(prev => withNewChips(prev, cc)); setShowCc(true); }
+    if (bcc.length) { setBccChips(prev => withNewChips(prev, bcc)); setShowBcc(true); }
+  };
 
   // Re-apply on mount — guards against Zustand state not being ready during first render
   useEffect(() => {
@@ -335,14 +504,25 @@ export default function ComposeModal() {
   const [htmlMode, setHtmlMode] = useState(false);
   const [htmlSource, setHtmlSource] = useState('');
   const [aiStatus, setAiStatus] = useState(null);
-  const [aiPanel, setAiPanel] = useState(null);
+  // A reply's AI menu offers Reply with AI in place of Write draft only where the reading pane
+  // offers it: with both the writing assistant and summaries on.
+  const aiReplyEnabled = isReply && aiReplyAvailable(aiStatus, plaintextEmail);
+  // A reply opened by the message view's "Reply with AI" starts with the panel waiting for the
+  // instruction.
+  const [aiPanel, setAiPanel] = useState(() => (composeData?.aiReply && isReply
+    ? { action: 'reply', status: 'input', instruction: '', text: '' }
+    : null));
   const aiAbortRef = useRef(null);
+  // The conversation "Reply with AI" writes from, loaded once and reused when the user rewords
+  // the instruction.
+  const aiReplyConversationRef = useRef(null);
   // Stable idempotency key for the current logical send. Generated on the first send
   // attempt, reused across retries (so a retry after a lost response dedupes rather than
   // double-sending), and cleared on success. Fixes audit finding [1].
   const idempotencyKeyRef = useRef(null);
   const replyTypeRef = useRef(null);
   const textareaRef = useRef(null);
+  const sourceTextareaRef = useRef(null);
   const fileInputRef = useRef(null);
   const imageInputRef = useRef(null);
   const signatureRef = useRef(null);
@@ -377,6 +557,17 @@ export default function ComposeModal() {
   // Prevents the signature from being reset by a store refresh (same fromValue, accounts updated).
   const signatureInitializedRef = useRef(false);
   const prevFromValueRef = useRef(fromValue);
+  // The accounts can arrive after the composer: one reopened on unlock mounts before the accounts
+  // are loaded again (locking clears them), and with none to check against no From is chosen.
+  // Choose it once they are here, as on opening: the signature below takes it as the initial From,
+  // not a change, so a reopened message keeps the signature it had.
+  useEffect(() => {
+    if (fromValue || unsupportedSenderRef.current || !accounts.length) return;
+    const value = initialFromValue();
+    if (!value) return;
+    prevFromValueRef.current = value;
+    setFromValue(value);
+  }, [accounts]); // eslint-disable-line react-hooks/exhaustive-deps -- only the accounts arriving re-runs it; fromValue set here or by the user ends it
 
   // Edit/save timestamps driving the autosave rule. Refs, not state: they are written from the
   // editor's onUpdate on every keystroke and must never cause a render. Both are seeded at mount
@@ -390,27 +581,11 @@ export default function ComposeModal() {
   const [discarding, setDiscarding] = useState(false);
 
   const editor = useEditor({
-    extensions: [
-      // Link comes from ComposerLink instead of StarterKit's bundled copy so the mark can
-      // be made non-inclusive. See editorLink.js for why (#415).
-      StarterKit.configure({
-        link: false,
-      }),
-      ComposerLink,
-      TextStyle,
-      TiptapColor,
-      FontFamily,
-      BackgroundColor,
-      FontSize,
-      TextAlign.configure({ types: ['heading', 'paragraph'] }),
-      ResizableImage.configure({ inline: true, allowBase64: true }),
-      Table.configure({ resizable: false }),
-      TableRow,
-      TableHeader,
-      TableCell,
-      Placeholder.configure({ placeholder: t('compose.bodyPh') }),
-    ],
-    content: composeData?.body || '',
+    extensions: createComposeExtensions(t('compose.bodyPh')),
+    // A plain-text draft has to become HTML first, or the editor collapses its line breaks.
+    content: composeData?.bodyIsHtml === false
+      ? aiTextToHtml(composeData.body)
+      : composeData?.body || '',
     // TipTap rewrites the HTML it loads, so a draft saved by another client never equals its
     // own source. Baseline on what the editor holds, or merely opening a draft counts as an
     // edit and autosave replaces it, expunging the original along with its attachments.
@@ -420,31 +595,10 @@ export default function ComposeModal() {
     // Records edit time in a ref only. Deliberately does not touch state: this fires on every
     // transaction, and re-rendering the composer per keystroke would be a real regression.
     onUpdate: () => { bodyEditedRef.current = true; lastEditAtRef.current = Date.now(); },
-    autofocus: initialFocus === 'editor' && !plaintextEmail ? 'start' : false,
+    // Not when the AI panel opens with the composer: its instruction field takes the focus.
+    autofocus: initialFocus === 'editor' && !plaintextEmail && !composeData?.aiReply ? 'start' : false,
     immediatelyRender: false,
-    editorProps: {
-      attributes: { spellcheck: 'true' },
-      handlePaste(view, event) {
-        // If clipboard has HTML containing a table (e.g. from Excel), let
-        // TipTap parse it natively — Excel provides both image/png and text/html;
-        // without this check the image path wins and the table is lost.
-        const html = event.clipboardData?.getData('text/html') ?? '';
-        if (html && /<table[\s>]/i.test(html)) return false;
-        const items = Array.from(event.clipboardData?.items || []);
-        const imageItem = items.find(it => it.type.startsWith('image/'));
-        if (!imageItem) return false;
-        event.preventDefault();
-        const file = imageItem.getAsFile();
-        if (file) {
-          resizeImageToDataUrl(file).then(dataUrl => {
-            view.dispatch(view.state.tr.replaceSelectionWith(
-              view.state.schema.nodes.image.create({ src: dataUrl })
-            ));
-          }).catch(() => {});
-        }
-        return true;
-      },
-    },
+    editorProps: createComposeEditorProps(),
   });
 
   useEffect(() => {
@@ -458,8 +612,8 @@ export default function ComposeModal() {
   const insertImageIntoEditor = useCallback(async (file) => {
     if (!file || !file.type.startsWith('image/')) return;
     try {
-      const dataUrl = await resizeImageToDataUrl(file);
-      editor?.chain().focus().setImage({ src: dataUrl }).run();
+      const image = await prepareEditorImage(file);
+      editor?.chain().focus().setImage(editorImageAttrs(image)).run();
     } catch { /* intentional */ }
   }, [editor]);
 
@@ -557,15 +711,15 @@ export default function ComposeModal() {
     const captureEl = e.currentTarget;
     const pointerId = e.pointerId;
     captureEl.setPointerCapture(pointerId);
-    // Finish any entry animation so getBoundingClientRect reflects the final position.
+    // Finish any entry animation so the measured position is the final one.
     el.getAnimations().forEach(a => a.finish());
-    const rect = el.getBoundingClientRect();
+    // In layout pixels, not screen pixels: see utils/frameGeometry.js (#591).
+    const start = frameGeometry(el);
     const startMouseX = e.clientX;
     const startMouseY = e.clientY;
-    const startX = rect.left;
-    const startY = rect.top;
-    const w = rect.width;
-    const h = rect.height;
+    const startX = start.x;
+    const startY = start.y;
+    const { w, h } = start;
     // Immediately switch from bottom/right to top/left in the DOM — no re-render
     // needed, so there is no frame where the window jumps to a stale position.
     el.style.bottom = '';
@@ -581,8 +735,8 @@ export default function ComposeModal() {
     // Mutate the DOM directly during drag — avoids a React re-render on every
     // pointermove event, which was the source of lag and jerkiness.
     const onMove = (ev) => {
-      curX = Math.max(0, Math.min(window.innerWidth - w, startX + ev.clientX - startMouseX));
-      curY = Math.max(0, Math.min(Math.max(0, window.innerHeight - h), startY + ev.clientY - startMouseY));
+      curX = Math.max(0, Math.min(start.viewW - w, startX + (ev.clientX - startMouseX) / start.scale));
+      curY = Math.max(0, Math.min(Math.max(0, start.viewH - h), startY + (ev.clientY - startMouseY) / start.scale));
       el.style.left = curX + 'px';
       el.style.top = curY + 'px';
     };
@@ -619,24 +773,24 @@ export default function ComposeModal() {
     const pointerId = e.pointerId;
     captureEl.setPointerCapture(pointerId);
     el.getAnimations().forEach(a => a.finish());
-    const rect = el.getBoundingClientRect();
+    const start = frameGeometry(el);
     const startMouseX = e.clientX;
     const startMouseY = e.clientY;
-    const startWidth = rect.width;
-    const startHeight = rect.height;
+    const startWidth = start.w;
+    const startHeight = start.h;
     // Switch to top/left positioning if not already positioned.
     el.style.bottom = '';
     el.style.right = '';
-    if (!el.style.top) el.style.top = rect.top + 'px';
-    if (!el.style.left) el.style.left = rect.left + 'px';
-    setPos(prev => prev ?? { x: rect.left, y: rect.top });
+    if (!el.style.top) el.style.top = start.y + 'px';
+    if (!el.style.left) el.style.left = start.x + 'px';
+    setPos(prev => prev ?? { x: start.x, y: start.y });
     document.body.style.cursor = 'nwse-resize';
     document.body.style.userSelect = 'none';
     let curW = startWidth;
     let curH = startHeight;
     const onMove = (ev) => {
-      curW = Math.min(window.innerWidth - 16, Math.max(360, startWidth + ev.clientX - startMouseX));
-      curH = Math.min(window.innerHeight - 40, Math.max(200, startHeight + ev.clientY - startMouseY));
+      curW = Math.min(start.viewW - 16, Math.max(360, startWidth + (ev.clientX - startMouseX) / start.scale));
+      curH = Math.min(start.viewH - 40, Math.max(200, startHeight + (ev.clientY - startMouseY) / start.scale));
       el.style.width = curW + 'px';
       el.style.height = curH + 'px';
     };
@@ -746,7 +900,9 @@ export default function ComposeModal() {
     if (quotedHtmlRef.current && quotedBodyHtml) {
       // Strip <style> blocks — marketing emails use global rules like "div { margin: 0 !important }"
       // that leak out of contentEditable into the app UI. Inline style attributes are preserved.
-      quotedHtmlRef.current.innerHTML = DOMPurify.sanitize(quotedBodyHtml, { FORBID_TAGS: ['style'] });
+      // Images load only through MailFlow (utils/appEmailHtml.js): this is the app's page, not the
+      // email frame, and its CSP would let a sender's image through.
+      quotedHtmlRef.current.innerHTML = sanitizeEmailForApp(quotedBodyHtml, { FORBID_TAGS: ['style'] });
     }
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -760,9 +916,9 @@ export default function ComposeModal() {
     }
   }, [editor]);
 
-  const handleFileSelect = (e) => {
-    const files = Array.from(e.target.files || []);
-    if (!files.length) return;
+  // Files the user picked or dropped, added as attachments. A name already attached is not added
+  // twice.
+  const addAttachmentFiles = (files) => {
     files.forEach(file => {
       const reader = new FileReader();
       reader.onload = (ev) => {
@@ -774,26 +930,92 @@ export default function ComposeModal() {
       };
       reader.readAsDataURL(file);
     });
+  };
+
+  const handleFileSelect = (e) => {
+    const files = Array.from(e.target.files || []);
+    if (!files.length) return;
+    addAttachmentFiles(files);
     e.target.value = '';
   };
+
+  // Files dragged in from the desktop are attached wherever in the composer they are dropped, and
+  // never opened by the browser in place of the app. Only a drag that carries files counts, so text
+  // dragged within the editor still moves as before. dragenter and dragleave fire for every child
+  // crossed, so the overlay follows a count rather than the last event.
+  const [dropActive, setDropActive] = useState(false);
+  const dragDepthRef = useRef(0);
+  const carriesFiles = (e) => Array.from(e.dataTransfer?.types || []).includes('Files');
+  const dropHandlers = {
+    onDragEnter: (e) => {
+      if (!carriesFiles(e)) return;
+      e.preventDefault();
+      dragDepthRef.current += 1;
+      setDropActive(true);
+    },
+    onDragOver: (e) => {
+      if (!carriesFiles(e)) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = 'copy';
+    },
+    onDragLeave: (e) => {
+      if (!carriesFiles(e)) return;
+      dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+      if (dragDepthRef.current === 0) setDropActive(false);
+    },
+    onDrop: (e) => {
+      if (!carriesFiles(e)) return;
+      e.preventDefault();
+      dragDepthRef.current = 0;
+      setDropActive(false);
+      const files = Array.from(e.dataTransfer.files || []);
+      if (files.length) addAttachmentFiles(files);
+    },
+  };
+  const dropOverlay = dropActive && (
+    <div aria-hidden="true" style={{
+      position: 'absolute', inset: 0, zIndex: 50, pointerEvents: 'none',
+      display: 'flex', alignItems: 'center', justifyContent: 'center',
+      background: 'color-mix(in srgb, var(--accent) 14%, transparent)', backdropFilter: 'blur(1px)',
+      border: '2px dashed var(--accent)', borderRadius: 'inherit',
+      color: 'var(--accent)', fontSize: 15, fontWeight: 600,
+    }}>
+      {t('compose.dropToAttach')}
+    </div>
+  );
 
   const handleKeyDown = (e) => {
     if (isComposeSendShortcut(e)) {
       e.preventDefault();
       e.stopPropagation();
       handleSend();
+    } else if (isSendLaterShortcut(e)) {
+      e.preventDefault();
+      e.stopPropagation();
+      // With nothing to schedule yet (no recipient, or the hold not taken), it does what Send
+      // would, so the same checks speak, rather than open a menu that can do nothing.
+      if (noRecipients || (scheduledEdit && !holdReady)) handleSend();
+      else if (!sending) { setSendLaterView('root'); setSendLaterOpen(true); }
     }
   };
 
   const handleAiAction = async (action) => {
     aiAbortRef.current?.abort();
+    // "Reply with AI" waits for the user's instruction before it asks for anything.
+    if (action === 'reply') {
+      setAiPanel({ action, status: 'input', instruction: '', text: '' });
+      return;
+    }
     const controller = new AbortController();
     aiAbortRef.current = controller;
 
+    // One newline per paragraph, as the composer draws them: getText's default separator is a
+    // blank line, so a single Enter reached the model as one and came back from Apply as a new
+    // empty paragraph. This way a blank line from the model is one the user typed.
     const currentText = plaintextEmail ? body
-      : (htmlMode ? htmlSource.replace(/<[^>]+>/g, ' ') : (editor?.getText() ?? ''));
+      : (htmlMode ? stripTags(htmlSource) : (editor?.getText({ blockSeparator: '\n' }) ?? ''));
 
-    const toStr = [...toChips, ...(toInput.trim() ? [toInput.trim()] : [])].join(', ');
+    const toStr = [...toChips, ...parseChips(toInput)].join(', ');
     const PROMPTS = {
       draft: {
         system: 'You are a professional email writing assistant. Write a complete, well-structured email based on the provided subject and recipient context. Return only the email body text. Use plain text with no markdown or HTML. Use double newlines between paragraphs.',
@@ -813,83 +1035,170 @@ export default function ComposeModal() {
       },
     };
     const { system, user } = PROMPTS[action] || PROMPTS.draft;
+    // Improve, Shorten and Grammar replace the whole draft with their result (applyAiText), so
+    // a draft cut to fit the request lost everything past the cut on Apply. One too long is
+    // refused instead (#633).
+    if (user.length > AI_MESSAGE_MAX_CHARS) {
+      const fmt = new Intl.NumberFormat(i18n.language);
+      setAiPanel({ action, status: 'error', text: t('compose.toolbar.aiTooLong', { count: fmt.format(user.length), max: fmt.format(AI_MESSAGE_MAX_CHARS) }) });
+      return;
+    }
+    // The signature handleSend will add (none while the toggle is off, #555), and the sender's
+    // name, so the model neither adds a sign-off above the real signature nor invents a
+    // [Your Name]. See utils/aiSenderNote.js. The name skips the account's display name, which
+    // is a label such as "Work Gmail".
+    const senderNote = aiSenderNote({
+      name: fromAlias ? fromAlias.name : fromAccount?.sender_name,
+      signature: !signatureEnabled ? '' : plaintextEmail ? plainSig : signatureText(signatureContentRef.current),
+      rewriting: action !== 'draft',
+    });
     const messages = [
-      { role: 'system', content: system },
-      { role: 'user', content: user.slice(0, 16000) },
+      { role: 'system', content: `${system}\n\n${senderNote}` },
+      { role: 'user', content: user },
     ];
 
     setAiPanel({ action, status: 'generating', text: '' });
 
     try {
       const fullText = await api.ai.chat(messages, {
+        purpose: 'compose',
         signal: controller.signal,
         onDelta: (text) => setAiPanel(p => p ? { ...p, text } : p),
       });
       setAiPanel(p => p ? { ...p, status: 'done', text: fullText } : p);
     } catch (err) {
       if (err.name !== 'AbortError') {
-        setAiPanel(p => p ? { ...p, status: 'error', text: err.message } : p);
+        // Refused: AI is off for this user, or the writing assistant is off for everyone (#644).
+        const text = err.code === 'ai_user_disabled' ? t('compose.toolbar.aiNotAllowed')
+          : err.code === 'ai_feature_disabled' ? t('compose.toolbar.aiFeatureOff')
+            : err.message;
+        setAiPanel(p => p ? { ...p, status: 'error', text } : p);
       }
     }
   };
 
-  const applyAiText = () => {
-    if (!aiPanel?.text || !editor) return;
-    const html = '<p>' + aiPanel.text.trim().replace(/\n\n+/g, '</p><p>').replace(/\n/g, '<br>') + '</p>';
-    editor.commands.setContent(html);
+  // Writes the reply from the conversation and the user's instruction. The conversation is read
+  // first (the panel says so meanwhile); then the text streams in like the other actions.
+  const generateReply = async (instruction) => {
+    aiAbortRef.current?.abort();
+    const controller = new AbortController();
+    aiAbortRef.current = controller;
+    setAiPanel({ action: 'reply', status: 'reading', instruction, text: '' });
+
+    try {
+      if (!aiReplyConversationRef.current) {
+        const conversation = await loadReplyConversation({
+          threadId: composeData?.threadId,
+          inReplyTo: composeData?.inReplyTo,
+          accountId: composeData?.accountId,
+          quotedBody,
+          originalFrom: composeData?.originalFrom,
+          subject,
+          accounts,
+        }, { getThread: api.getThread, getMessageBody: api.getMessageBody, resolveMessage: api.resolveMessage });
+        // Kept only when something was found, so a failed load is tried again next time.
+        if (conversation.messages.length) aiReplyConversationRef.current = conversation;
+      }
+      if (controller.signal.aborted) return;
+      const loaded = aiReplyConversationRef.current || { messages: [], leftOut: 0 };
+      const { messages, partial } = buildReplyPrompt({
+        conversation: loaded.messages,
+        leftOut: loaded.leftOut,
+        instruction,
+        subject,
+        senderName: fromAlias?.name || fromAccount?.sender_name || fromAccount?.name,
+        hasSignature: signatureEnabled && !!stripHtml(signatureContentRef.current || '').trim(),
+      });
+      // What was left out is said under the suggestion, as a cut summary is (#633).
+      setAiPanel(p => p ? { ...p, status: 'generating', partial } : p);
+      const fullText = await api.ai.chat(messages, {
+        // A draft written from received mail: the server holds it to both the writing assistant
+        // and summaries switches (#644).
+        purpose: 'reply',
+        signal: controller.signal,
+        onDelta: (text) => setAiPanel(p => p ? { ...p, text } : p),
+      });
+      setAiPanel(p => p ? { ...p, status: 'done', text: fullText } : p);
+    } catch (err) {
+      if (err.name !== 'AbortError') {
+        // Refused: AI is off for this user, or one of the two switches is off for everyone, which
+        // the message names.
+        const text = err.code === 'ai_user_disabled' ? t('compose.toolbar.aiNotAllowed')
+          : err.code === 'ai_feature_disabled'
+            ? t(err.feature === 'summarize' ? 'message.aiFeatureOff' : 'compose.toolbar.aiFeatureOff')
+            : err.message;
+        setAiPanel(p => p ? { ...p, status: 'error', text } : p);
+      }
+    }
+  };
+
+  const closeAiPanel = () => {
+    aiAbortRef.current?.abort();
     setAiPanel(null);
   };
 
-  const handleSend = async ({ skipSubjectWarn = false, skipAttachWarn = false } = {}) => {
-    if (useStore.getState().user?.id !== composeOwner) return;
-    if (sending || sendingRef.current || sendWaitingRef.current) return;
+  const applyAiText = () => {
+    if (!aiPanel?.text || !editor) return;
+    editor.commands.setContent(aiTextToHtml(aiPanel.text));
+    setAiPanel(null);
+  };
+
+  // The checks Send, Send later and Update share, in this order. Resolves the sender, or null when
+  // the message cannot go yet. `resume(opts)` carries on later: once a draft save in progress is
+  // done, or from a warning's "Send anyway".
+  const readyToSubmit = async ({ skipSubjectWarn = false, skipAttachWarn = false } = {}, resume, { scheduling = false } = {}) => {
+    if (useStore.getState().user?.id !== composeOwner) return null;
+    if (sending || sendingRef.current || sendWaitingRef.current) return null;
     if (composeSwitchRef.current?.isSaving()) {
       sendWaitingRef.current = true;
       try { await composeSwitchRef.current.waitForIdle(); }
       finally { sendWaitingRef.current = false; }
       const active = useStore.getState();
-      if (!active.composing || active.composeSession !== composeSession) return;
-      return sendRef.current({ skipSubjectWarn, skipAttachWarn });
+      if (active.composing && active.composeSession === composeSession) resume({ skipSubjectWarn, skipAttachWarn });
+      return null;
     }
-    if (unsupportedSenderRef.current) { setError(t('compose.unsupportedDraftFrom', { defaultValue: 'Choose a configured sender before saving or sending this draft.' })); return false; }
+    if (unsupportedSenderRef.current) { setError(t('compose.unsupportedDraftFrom', { defaultValue: 'Choose a configured sender before saving or sending this draft.' })); return null; }
     if (composeData?.unresolvedExternalAttachments) {
       setError(t('compose.draftHasAttachments'));
-      return;
+      return null;
     }
     const { accountId, aliasId } = resolveFrom(fromValue);
-    const toFinal = [...toChips, ...(toInput.trim() ? [toInput.trim()] : [])];
-    if (!toFinal.length || !accountId) return;
+    const toFinal = [...toChips, ...parseChips(toInput)];
+    if (!toFinal.length || !accountId) return null;
 
     if (!skipSubjectWarn && subject.trim() === '') {
+      warnContinueRef.current = resume;
+      setWarnSchedules(scheduling);
       setShowEmptySubjectWarn(true);
-      return;
+      return null;
     }
 
     if (!skipAttachWarn) {
+      // What the sender wrote, without quoted mail (#870).
       const composedText = plaintextEmail
-        ? body
-        : (htmlMode ? htmlSource.replace(/<[^>]+>/g, ' ') : (editor?.getText() ?? ''));
-      const keywords = t('compose.attachmentKeywords').split('|');
-      const lower = composedText.toLowerCase();
-      const hasAttachmentWord = keywords.some(kw => lower.includes(kw.toLowerCase()));
-      const hasNoAttachment = attachments.length === 0 && fwdAttachments.length === 0;
+        ? writtenText(body)
+        : (htmlMode ? writtenHtmlText(htmlSource) : writtenEditorText(editor?.state?.doc));
+      const hasAttachmentWord = mentionsAttachment(composedText, t('compose.attachmentKeywords').split('|'));
+      const hasNoAttachment = attachments.length === 0 && fwdAttachments.length === 0 && scheduledAttachments.length === 0;
       if (hasAttachmentWord && hasNoAttachment) {
+        warnContinueRef.current = resume;
+        setWarnSchedules(scheduling);
         setShowForgottenAttachWarn(true);
-        return;
+        return null;
       }
     }
+    return { accountId, aliasId };
+  };
+  const continueAfterWarning = (opts) => (warnContinueRef.current || sendRef.current)(opts);
 
-    localStorage.setItem('mailflow_last_from_account', accountId);
-    sendingRef.current = true;
-    setSending(true);
-    setError('');
+  // The message as Send, Send later and Update send it (design 5.1): the request body without
+  // the undo window and the draft pointer, and what the composer needs to put it back.
+  const buildSendPayload = (accountId, aliasId) => {
+    const toFinal = [...toChips, ...parseChips(toInput)];
     const bodyToSend = plaintextEmail ? body : (htmlMode ? htmlSource : (editor?.getHTML() ?? ''));
-    // crypto.randomUUID needs a secure context; fall back for plain-HTTP LAN deployments.
-    if (!idempotencyKeyRef.current) {
-      idempotencyKeyRef.current = crypto.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`;
-    }
-    const ccFinal = [...ccChips, ...(ccInput.trim() ? [ccInput.trim()] : [])];
-    const bccFinal = [...bccChips, ...(bccInput.trim() ? [bccInput.trim()] : [])];
+    const typedCopies = pendingCopies(toInput, ccInput, bccInput);
+    const ccFinal = withNewChips([...ccChips, ...parseChips(ccInput)], typedCopies.cc);
+    const bccFinal = withNewChips([...bccChips, ...parseChips(bccInput)], typedCopies.bcc);
     // Taken with the recipients it describes: From stays usable while the request is out.
     const autoAtSend = autoRef.current;
     const sentQuotedHtml = !plaintextEmail && (quotedBodyHtml != null || quotedHtmlRef.current)
@@ -897,44 +1206,120 @@ export default function ComposeModal() {
       : null;
     const savedDraft = draftPointerRef.current;
     const hasDraft = savedDraft.uid != null && savedDraft.folder != null && savedDraft.accountId;
+    const payload = {
+      accountId,
+      ...(aliasId ? { aliasId } : {}),
+      to: toFinal,
+      cc: ccFinal,
+      bcc: bccFinal,
+      subject,
+      // Images shown through MailFlow's proxy go out as the email's own references.
+      body: plaintextEmail ? bodyToSend : unproxyImages(bodyToSend),
+      bodyIsHtml: !plaintextEmail,
+      ...(quotedBody ? { quotedBody } : {}),
+      ...(sentQuotedHtml != null ? { quotedBodyHtml: unproxyImages(sentQuotedHtml) } : {}),
+      // Off sends an empty override, or the server would add the account's signature.
+      ...(!signatureEnabled || signatureContentRef.current || fromSignature != null || composeData?.signature !== undefined
+        ? { editedSignature: !signatureEnabled ? '' : plaintextEmail ? plainSig : unproxyImages(signatureContentRef.current) }
+        : {}),
+      inReplyTo: composeData?.inReplyTo,
+      references: composeData?.references || undefined,
+      ...(priority !== 'normal' ? { priority } : {}),
+      ...(attachments.length ? {
+        attachments: attachments.map(a => ({
+          filename: a.name,
+          content: a.data,
+          encoding: 'base64',
+          contentType: a.type || 'application/octet-stream',
+        })),
+      } : {}),
+      // Attachments of forwarded messages go by part; whole messages forwarded as attachments
+      // (#466) go by id, and the server attaches each one's raw source as an .eml.
+      ...(fwdAttachments.some(a => !a.asMessage) ? {
+        forwardedAttachments: fwdAttachments.filter(a => !a.asMessage).map(a => ({ messageId: a.messageId, part: a.part })),
+      } : {}),
+      ...(fwdAttachments.some(a => a.asMessage) ? {
+        forwardedMessages: fwdAttachments.filter(a => a.asMessage).map(a => a.messageId),
+      } : {}),
+    };
+    return { accountId, aliasId, toFinal, ccFinal, bccFinal, bodyToSend, sentQuotedHtml, autoAtSend, savedDraft, hasDraft, payload };
+  };
+
+  // Everything needed to put a message back in front of the user exactly as it went, attachments
+  // included: after an undone send or schedule, or a send that failed once this composer is gone.
+  // `built` is buildSendPayload's result.
+  const buildRestoreData = ({ accountId, aliasId, toFinal, ccFinal, bccFinal, bodyToSend, sentQuotedHtml, autoAtSend, savedDraft, hasDraft }) => ({
+    ...composeData,
+    // A sender chosen since opening a draft from an address MailFlow cannot send as replaces it.
+    unsupportedFrom: unsupportedSenderRef.current ? composeData?.unsupportedFrom : undefined,
+    accountId,
+    aliasId: aliasId || undefined,
+    draftUid: hasDraft ? savedDraft.uid : null,
+    draftFolder: hasDraft ? savedDraft.folder : null,
+    draftAccountId: hasDraft ? savedDraft.accountId : null,
+    to: toFinal,
+    cc: ccFinal,
+    bcc: bccFinal,
+    subject,
+    body: bodyToSend,
+    quotedBody,
+    quotedBodyHtml: sentQuotedHtml,
+    // '' means no signature. The composer reads this as HTML, so plain text is escaped.
+    signature: !signatureEnabled ? ''
+      : plaintextEmail
+        ? plainSig.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+        : signatureContentRef.current,
+    attachments,
+    forwardedAttachments: fwdAttachments,
+    priority,
+    restored: true,
+    autoRecipients: autoAtSend,
+    draftWasPreExisting: draftWasPreExisting.current,
+    sendError: undefined,
+    // A message put back this way is the user's own text, not a request for another reply.
+    aiReply: undefined,
+  });
+
+  // Locking replaces the mail view, and this composer with it, so hand what it holds to the store
+  // first: the composer that opens after unlock then has the text since the last autosave, the
+  // attachments, and the draft it saves into, rather than what it was opened with. A scheduled
+  // message being edited keeps its own state, and a send in flight closes the composer anyway.
+  const keepForLockRef = useRef(null);
+  keepForLockRef.current = () => {
+    if (scheduledEdit || sendingRef.current) return;
+    const { accountId, aliasId } = resolveFrom(fromValue);
+    useStore.getState().keepComposeForLock(composeSession, buildRestoreData(buildSendPayload(accountId, aliasId)));
+  };
+  useEffect(() => {
+    const keep = () => keepForLockRef.current?.();
+    window.addEventListener('mailflow:will-lock', keep);
+    return () => window.removeEventListener('mailflow:will-lock', keep);
+  }, []);
+
+  const handleSend = async (opts = {}) => {
+    // A scheduled message being edited is saved, not sent (Ctrl+Enter is Update there).
+    if (scheduledEdit) return updateRef.current(opts);
+    const from = await readyToSubmit(opts, o => sendRef.current(o));
+    if (!from) return;
+    const { accountId, aliasId } = from;
+
+    localStorage.setItem('mailflow_last_from_account', accountId);
+    sendingRef.current = true;
+    setSending(true);
+    setError('');
+    // crypto.randomUUID needs a secure context; fall back for plain-HTTP LAN deployments.
+    if (!idempotencyKeyRef.current) {
+      idempotencyKeyRef.current = crypto.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    }
+    const built = buildSendPayload(accountId, aliasId);
+    const { savedDraft, hasDraft, payload } = built;
     try {
       const sendResult = await api.post('/mail/send', {
-        accountId,
-        ...(aliasId ? { aliasId } : {}),
-        to: toFinal,
-        cc: ccFinal,
-        bcc: bccFinal,
-        subject,
-        body: bodyToSend,
-        bodyIsHtml: !plaintextEmail,
-        ...(quotedBody ? { quotedBody } : {}),
-        ...(sentQuotedHtml != null ? { quotedBodyHtml: sentQuotedHtml } : {}),
-        // Off sends an empty override, or the server would add the account's signature.
-        ...(!signatureEnabled || signatureContentRef.current || fromSignature != null || composeData?.signature !== undefined
-          ? { editedSignature: !signatureEnabled ? '' : plaintextEmail ? plainSig : signatureContentRef.current }
-          : {}),
-        inReplyTo: composeData?.inReplyTo,
-        references: composeData?.references || undefined,
-        ...(priority !== 'normal' ? { priority } : {}),
-        ...(attachments.length ? {
-          attachments: attachments.map(a => ({
-            filename: a.name,
-            content: a.data,
-            encoding: 'base64',
-            contentType: a.type || 'application/octet-stream',
-          })),
-        } : {}),
-        // Attachments of forwarded messages go by part; whole messages forwarded as attachments
-        // (#466) go by id, and the server attaches each one's raw source as an .eml.
-        ...(fwdAttachments.some(a => !a.asMessage) ? {
-          forwardedAttachments: fwdAttachments.filter(a => !a.asMessage).map(a => ({ messageId: a.messageId, part: a.part })),
-        } : {}),
-        ...(fwdAttachments.some(a => a.asMessage) ? {
-          forwardedMessages: fwdAttachments.filter(a => a.asMessage).map(a => a.messageId),
-        } : {}),
+        ...payload,
         // The server holds the message this long so it can still be undone, and deletes the
-        // draft only once the message is delivered.
-        undoSeconds: UNDO_SEND_SECONDS,
+        // draft only once the message is delivered. 0 (Undo Send Off) sends straight away:
+        // the server answers delivered, not pending, so no Undo toast appears.
+        undoSeconds: undoSendSeconds,
         ...(hasDraft ? { draft: { uid: savedDraft.uid, folder: savedDraft.folder, accountId: savedDraft.accountId } } : {}),
       }, { 'X-Idempotency-Key': idempotencyKeyRef.current });
       // Send confirmed — clear the key so a subsequent send from a reused modal gets a fresh one.
@@ -992,35 +1377,9 @@ export default function ComposeModal() {
       if (sendResult?.pending) {
         // Everything needed to put this message back in front of the user exactly as it was sent,
         // attachments included, if they undo it or it fails once this composer is gone.
-        const restoreData = {
-          ...composeData,
-          accountId,
-          aliasId: aliasId || undefined,
-          draftUid: hasDraft ? savedDraft.uid : null,
-          draftFolder: hasDraft ? savedDraft.folder : null,
-          draftAccountId: hasDraft ? savedDraft.accountId : null,
-          to: toFinal,
-          cc: ccFinal,
-          bcc: bccFinal,
-          subject,
-          body: bodyToSend,
-          quotedBody,
-          quotedBodyHtml: sentQuotedHtml,
-          // '' means no signature. The composer reads this as HTML, so plain text is escaped.
-          signature: !signatureEnabled ? ''
-            : plaintextEmail
-              ? plainSig.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-              : signatureContentRef.current,
-          attachments,
-          forwardedAttachments: fwdAttachments,
-          priority,
-          restored: true,
-          autoRecipients: autoAtSend,
-          draftWasPreExisting: draftWasPreExisting.current,
-          sendError: undefined,
-        };
+        const restoreData = buildRestoreData(built);
         const pendingId = sendResult.pendingId;
-        const undoMs = undoWindowMs(sendResult.remainingMs);
+        const undoMs = undoWindowMs(sendResult.remainingMs, undoSendSeconds);
         const shownSubject = subject || t('common.noSubject');
         const { addNotification: notify, removeNotification } = useStore.getState();
         const undo = trackHeldSend(
@@ -1056,7 +1415,7 @@ export default function ComposeModal() {
       }
       reportSent(sendResult);
     } catch (err) {
-      setError(err.message);
+      setError(sendErrorText(err, t));
       sendingRef.current = false;
       setSending(false);
     }
@@ -1064,6 +1423,323 @@ export default function ComposeModal() {
 
   const sendRef = useRef(null);
   sendRef.current = handleSend;
+
+  // What the composer was, kept with a scheduled message (the spec's `compose`), so the Scheduled
+  // view can open it the same way again.
+  const composeContext = () => ({
+    ...(isReply ? { isReply: true, isReplyAll: replyAll } : {}),
+    ...(isForward ? { isForward: true } : {}),
+    ...(composeData?.threadId ? { threadId: composeData.threadId } : {}),
+    ...(composeData?.originalFrom ? { originalFrom: composeData.originalFrom } : {}),
+    ...(composeData?.allRecipients ? { allRecipients: composeData.allRecipients } : {}),
+  });
+
+  // After Send later or Update the composer closes as after Send, and a toast says when it goes,
+  // with View, and for a new schedule Undo: the message is cancelled and comes back in the
+  // composer as it was, as after undo send. It runs once this composer is gone, so it uses only
+  // the store and what was captured here.
+  const reportScheduled = (sendAt, undo = null) => {
+    const owner = composeOwner;
+    addNotification({
+      title: t('compose.scheduleSend.scheduledFor', { when: formatSendAt(sendAt) }),
+      body: subject || t('common.noSubject'),
+      onAction: () => openScheduledView(useStore),
+      ...(undo ? {
+        undoMs: SCHEDULE_UNDO_MS,
+        // Another action on this message in the Scheduled view dismisses this Undo (UNDO_FOR).
+        [UNDO_FOR]: undo.id,
+        // Once only: a second click while the toast fades out must not reopen it twice.
+        onUndo: once(() => {
+          if (useStore.getState().user?.id !== owner) return;
+          return undoSchedule(undo, {
+            cancel: api.scheduled.cancel,
+            reopen: data => reopenCompose(useStore, data),
+            notify: n => useStore.getState().addNotification(n),
+            // Open goes to the message there, highlighted: a deleted one can be restored for minutes.
+            openView: () => openScheduledView(useStore, undo.id),
+            t,
+            loadAttachments: data => withScheduledAttachments(data, undo.id, api.scheduled),
+          });
+        }),
+      } : {}),
+    });
+  };
+  const closeIfStillOpen = () => {
+    const active = useStore.getState();
+    if (active.user?.id !== composeOwner) return false;
+    if (active.composing && active.composeSession === composeSession) closeCompose();
+    return true;
+  };
+
+  // Send later (design 2.2): the server stores the message and, once that committed, deletes the
+  // draft it was written in. The create key makes a retry find the message the first try made.
+  const handleSchedule = async (sendAt, opts = {}) => {
+    if (scheduledEdit) return updateRef.current({ ...opts, sendAt });
+    const from = await readyToSubmit(opts, o => scheduleRef.current(sendAt, o), { scheduling: true });
+    if (!from) return;
+    const { accountId, aliasId } = from;
+
+    localStorage.setItem('mailflow_last_from_account', accountId);
+    sendingRef.current = true;
+    setSending(true);
+    setError('');
+    if (!clientKeyRef.current) clientKeyRef.current = newClientKey();
+    const built = buildSendPayload(accountId, aliasId);
+    const { savedDraft, hasDraft, payload } = built;
+    const timeZone = browserTimeZone();
+    try {
+      const result = await api.scheduled.create({
+        ...payload,
+        sendAt: sendAt.toISOString(),
+        ...(timeZone ? { timeZone } : {}),
+        clientKey: clientKeyRef.current,
+        compose: composeContext(),
+        ...(hasDraft ? { draft: { uid: savedDraft.uid, folder: savedDraft.folder, accountId: savedDraft.accountId } } : {}),
+      });
+      if (!closeIfStillOpen()) return;
+      if (hasDraft) useStore.getState().invalidateReplyDrafts();
+      // The server deleted the draft, so the message comes back without one, and autosave makes
+      // a new one.
+      const restoreData = { ...buildRestoreData({ ...built, hasDraft: false }), draftWasPreExisting: false };
+      reportScheduled(result?.sendAt || sendAt, { id: result.id, restoreData });
+    } catch (err) {
+      setError(scheduleErrorText(err, t));
+      sendingRef.current = false;
+      setSending(false);
+    }
+  };
+  const scheduleRef = useRef(null);
+  scheduleRef.current = handleSchedule;
+
+  // Saves the edit (PUT) under the version this composer opened, to go at `at`, or with `sendNow`
+  // to go now (the server saves and sends it in one go, with an Undo). Resolves the server's
+  // answer, or null when it did not save: a warning to answer first, a question (`retry` is how
+  // its yes carries on), or a refusal, which is shown.
+  const saveScheduled = async ({ at, sendNow = false, confirm, skipSubjectWarn, skipAttachWarn, resume, retry, scheduling = true }) => {
+    const hold = holdRef.current;
+    const from = await readyToSubmit({ skipSubjectWarn, skipAttachWarn }, resume, { scheduling });
+    if (!from) return null;
+    const { accountId, aliasId } = from;
+
+    sendingRef.current = true;
+    setSending(true);
+    setError('');
+    const { payload } = buildSendPayload(accountId, aliasId);
+    const timeZone = browserTimeZone();
+    try {
+      const result = await api.scheduled.update(scheduledEdit.id, {
+        ...payload,
+        ...(sendNow ? { sendNow: true } : { sendAt: at.toISOString() }),
+        ...(timeZone ? { timeZone } : {}),
+        editToken: hold.token(),
+        version: scheduledEdit.version,
+        keepAttachments: scheduledAttachments.map(a => a.index),
+        compose: composeContext(),
+        ...(confirm ? { confirm: true } : {}),
+      });
+      hold.settle();
+      setHoldReady(false);
+      return result;
+    } catch (err) {
+      sendingRef.current = false;
+      setSending(false);
+      if (needsConfirmation(err)) {
+        setScheduleQuestion({ kind: 'confirm', code: err.code, sendNow, retry });
+        return null;
+      }
+      if (err.code === 'hold_lost') { hold.markLost(); setHoldReady(false); }
+      setError(scheduleErrorText(err, t));
+      return null;
+    }
+  };
+
+  // Update (design 2.3): saves the edit to go at `sendAt` (a new time from the menu) or at the
+  // time it had. `confirm` is the user's yes to the server's question about a message that may
+  // already have gone out, or one a restored backup paused.
+  const handleUpdate = async ({ sendAt: chosen, confirm = false, skipSubjectWarn = false, skipAttachWarn = false } = {}) => {
+    if (!holdRef.current?.isHeld()) { setError(t('compose.scheduleSend.errors.notHeld')); return; }
+    const at = chosen instanceof Date ? chosen : new Date(scheduledAt);
+    if (checkSendAt(at)) {
+      setError(t('compose.scheduleSend.errors.pickNewTime'));
+      setSendLaterView('times');
+      setSendLaterOpen(true);
+      return;
+    }
+    const result = await saveScheduled({
+      at, confirm, skipSubjectWarn, skipAttachWarn,
+      resume: o => updateRef.current({ ...o, sendAt: chosen, confirm }),
+      retry: () => updateRef.current({ sendAt: at, confirm: true, skipSubjectWarn: true, skipAttachWarn: true }),
+    });
+    if (!result || !closeIfStillOpen()) return;
+    reportScheduled(result.sendAt || at);
+  };
+  const updateRef = useRef(null);
+  updateRef.current = handleUpdate;
+
+  // Send now (design 2.4, 5.1). Unchanged (or `stored`, after Discard changes), the message is
+  // sent with this composer's hold token in one request: the server ends the hold and moves the
+  // message to 10 s from now in the same UPDATE, so it is never released and due in between, and
+  // the Undo puts back what it was before the hold. With changes, the save sends it now (PUT with
+  // sendNow), also under the hold and in one request, and its Undo puts back the same: a paused or
+  // failed message stays so, with the edit kept, and one whose time passed comes back paused. A
+  // request that fails on the way changed nothing, and the composer still holds it.
+  const handleSendNow = async ({ stored = false, confirm = false, skipSubjectWarn = false, skipAttachWarn = false } = {}) => {
+    const hold = holdRef.current;
+    if (!hold?.isHeld()) { setError(t('compose.scheduleSend.errors.notHeld')); return; }
+    if (sending || sendingRef.current) return;
+    if (stored || !isDirty()) return sendNowRef.current({ confirm });
+    const saved = await saveScheduled({
+      sendNow: true, confirm, skipSubjectWarn, skipAttachWarn, scheduling: false,
+      resume: o => sendNowStartRef.current({ ...o, confirm }),
+      retry: () => sendNowStartRef.current({ confirm: true, skipSubjectWarn: true, skipAttachWarn: true }),
+    });
+    if (!saved || !closeIfStillOpen()) return;
+    // The window is counted from the answer: the request carried the whole message, and its
+    // upload may have taken much of the 10 s that start when the server saved it.
+    reportSentNow(scheduledEdit.id, saved, Date.now());
+  };
+  const sendNowStartRef = useRef(null);
+  sendNowStartRef.current = handleSendNow;
+
+  // The toast of a Send now that went through, with its Undo for what is left of the 10 s from
+  // `started`. It runs once this composer is gone, so it uses only the store and what was captured.
+  const reportSentNow = (id, result, started) => {
+    const shownSubject = subject || t('common.noSubject');
+    const owner = composeOwner;
+    addNotification({
+      title: t('compose.undoSend.sending', { subject: shownSubject }),
+      undoMs: sendNowUndoMs(started),
+      [UNDO_FOR]: id,
+      onUndo: once(() => {
+        if (useStore.getState().user?.id !== owner) return;
+        return undoSendNow({ id, undoToken: result.undoToken, subject: shownSubject }, {
+          undo: api.scheduled.undoSendNow,
+          notify: n => useStore.getState().addNotification(n),
+          t,
+        });
+      }),
+    });
+  };
+
+  // Send now itself, with this composer's hold. A question the server asks keeps the message held
+  // (No leaves the composer as it was).
+  const sendNowFinish = async ({ confirm }) => {
+    const hold = holdRef.current;
+    sendingRef.current = true;
+    setSending(true);
+    setError('');
+    const started = Date.now();
+    const id = scheduledEdit.id;
+    try {
+      const result = await api.scheduled.sendNow(id, confirm, hold.token());
+      hold.settle();
+      setHoldReady(false);
+      if (!closeIfStillOpen()) return;
+      reportSentNow(id, result, started);
+    } catch (err) {
+      sendingRef.current = false;
+      setSending(false);
+      if (needsConfirmation(err)) {
+        setScheduleQuestion({ kind: 'confirm', code: err.code, sendNow: true, retry: () => sendNowRef.current({ confirm: true }) });
+        return;
+      }
+      if (err.code === 'hold_lost') { hold.markLost(); setHoldReady(false); }
+      setError(scheduleErrorText(err, t));
+    }
+  };
+  const sendNowRef = useRef(null);
+  sendNowRef.current = sendNowFinish;
+
+  // Unschedule (design 2.4): back to Drafts as an ordinary draft. The server deletes the scheduled
+  // copy only once the draft is stored, so there is always one. Drafts carry no attachments, so a
+  // message with any asks first.
+  const handleUnschedule = async ({ skipAttachWarn = false } = {}) => {
+    const hold = holdRef.current;
+    if (!hold?.isHeld()) { setError(t('compose.scheduleSend.errors.notHeld')); return; }
+    if (sending || sendingRef.current) return;
+    if (!skipAttachWarn && (attachments.length || fwdAttachments.length || scheduledAttachments.length)) {
+      setScheduleQuestion({ kind: 'unscheduleAttachments' });
+      return;
+    }
+    const { accountId, aliasId } = resolveFrom(fromValue);
+    if (!accountId) { setError(t('compose.selectAccount')); return; }
+    sendingRef.current = true;
+    setSending(true);
+    setError('');
+    try {
+      const result = await api.saveDraft({
+        accountId,
+        ...(aliasId ? { aliasId } : {}),
+        ...draftFields(snapshotRef.current()),
+        fromScheduled: { id: scheduledEdit.id, editToken: hold.token() },
+      });
+      hold.settle();
+      if (!closeIfStillOpen()) return;
+      useStore.getState().invalidateReplyDrafts();
+      if (result?.scheduledRemoved === false) {
+        addNotification({ type: 'error', title: subject || t('common.noSubject'), body: t('compose.scheduleSend.edit.unscheduleKept'), allowWrap: true, persistent: true });
+      } else {
+        addNotification({ title: t('compose.scheduleSend.edit.unscheduled'), body: subject || t('common.noSubject') });
+      }
+    } catch (err) {
+      setError(err.message);
+      sendingRef.current = false;
+      setSending(false);
+    }
+  };
+
+  // Whether releasing the message now would send it at once: it was scheduled when the hold was
+  // taken, and its time has passed since.
+  const dueWhileHeldRef = useRef(null);
+  dueWhileHeldRef.current = () => Boolean(holdRef.current?.isHeld() && statusBeforeRef.current === 'scheduled'
+    && scheduledAt && new Date(scheduledAt).getTime() <= Date.now());
+
+  // Edit mode: take the hold, keep it while the composer is open, and hand the message back when
+  // it closes without saving (unmount) or the page goes away. Started after the commit, so a mount
+  // React throws away at once (StrictMode) never sends a request.
+  useEffect(() => {
+    if (!scheduledEdit) return undefined;
+    let live = true;
+    const hold = createEditHold(scheduledEdit, {
+      api: api.scheduled,
+      onLost: (err) => { if (!live) return; setHoldReady(false); setError(scheduleErrorText(err, t)); },
+      isDue: () => Boolean(scheduledEdit.sendAt) && new Date(scheduledEdit.sendAt).getTime() <= Date.now() + DUE_MARGIN_MS,
+    });
+    holdRef.current = hold;
+    const starting = setTimeout(async () => {
+      const r = await hold.start();
+      if (!live) return;
+      if (r.ok) {
+        statusBeforeRef.current = r.statusBefore;
+        setHoldReady(true);
+      } else if (!r.closed) {
+        setError(scheduleErrorText(r.error, t));
+        // Open in another window (a stale tab, another device): the user may edit it here instead.
+        if (r.error?.code === 'held_elsewhere') setScheduleQuestion({ kind: 'heldElsewhere' });
+      }
+    }, 0);
+    // A scheduled message that fell due while open would go out the moment it is released, so a
+    // tab that goes away (or a composer replaced) does not release it: the server pauses it when
+    // the lease lapses (edit_abandoned), and it is never sent without the user confirming it
+    // (design 2.3). Closing asks first, and Keep paused releases it paused.
+    const leave = (options) => { if (dueWhileHeldRef.current()) hold.settle(); else hold.release(options); };
+    const onPageHide = () => leave({ unloading: true });
+    window.addEventListener('pagehide', onPageHide);
+    // A change to this message elsewhere (another window took it over, deleted or sent it), or the
+    // page seen again after a while away, is checked at once rather than at the next renewal.
+    const onChanged = (e) => { if (e.detail?.id === scheduledEdit.id) hold.check(); };
+    const onVisible = () => { if (document.visibilityState === 'visible') hold.check(); };
+    window.addEventListener('mailflow:scheduled_changed', onChanged);
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      live = false;
+      clearTimeout(starting);
+      window.removeEventListener('pagehide', onPageHide);
+      window.removeEventListener('mailflow:scheduled_changed', onChanged);
+      document.removeEventListener('visibilitychange', onVisible);
+      leave();
+    };
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps -- one hold per mounted composer
 
   const snapshotRef = useRef(null);
   const saveRef = useRef(null);
@@ -1086,9 +1762,9 @@ export default function ComposeModal() {
   const isDirty = () => composeSwitchRef.current.isDirty();
   snapshotRef.current = () => ({
     fromValue,
-    to: [...toChips, ...(toInput.trim() ? [toInput.trim()] : [])],
-    cc: [...ccChips, ...(ccInput.trim() ? [ccInput.trim()] : [])],
-    bcc: [...bccChips, ...(bccInput.trim() ? [bccInput.trim()] : [])],
+    to: [...toChips, ...parseChips(toInput)],
+    cc: withNewChips([...ccChips, ...parseChips(ccInput)], pendingCopies(toInput, ccInput, bccInput).cc),
+    bcc: withNewChips([...bccChips, ...parseChips(bccInput)], pendingCopies(toInput, ccInput, bccInput).bcc),
     subject,
     body: plaintextEmail ? body : htmlMode ? htmlSource : editor?.isEmpty ? '' : editor?.getHTML() ?? '',
     bodyIsHtml: !plaintextEmail,
@@ -1098,13 +1774,32 @@ export default function ComposeModal() {
     editedSignature: !signatureEnabled ? '' : plaintextEmail ? plainSig : signatureContentRef.current,
     attachments: attachments.map(a => a.name),
     forwardedAttachments: fwdAttachments.map(a => `${a.messageId}:${a.part}`),
+    scheduledAttachments: scheduledAttachments.map(a => a.index),
+    // A scheduled message keeps its priority, so changing only that is an edit to save. Drafts do
+    // not store one, so for them it would only cost a save.
+    ...(scheduledEdit ? { priority } : {}),
   });
   unsupportedRef.current = () => sendingRef.current || attachments.length > 0 || fwdAttachments.length > 0
     || Boolean(composeData?.unresolvedExternalAttachments);
   switchBlockRef.current = () => attachments.length > 0
     || (fwdAttachments.length > 0 && !composeData?.externalAttachments?.length);
+  // A snapshot's fields as /draft takes them.
+  const draftFields = value => ({
+    to: value.to, cc: value.cc, bcc: value.bcc, subject: value.subject,
+    // Images shown through MailFlow's proxy are saved as the email's own references.
+    body: value.bodyIsHtml ? unproxyImages(value.body) : value.body, bodyIsHtml: value.bodyIsHtml,
+    ...(composeData?.inReplyTo ? { inReplyTo: composeData.inReplyTo } : {}),
+    ...(composeData?.references ? { references: composeData.references } : {}),
+    ...(value.quotedBody ? { quotedBody: value.quotedBody } : {}),
+    ...(value.bodyIsHtml && value.quotedBodyHtml ? { quotedBodyHtml: unproxyImages(value.quotedBodyHtml) } : {}),
+    ...(value.editedSignature || fromSignature != null || composeData?.signature !== undefined
+      ? { editedSignature: value.bodyIsHtml ? unproxyImages(value.editedSignature) : value.editedSignature } : {}),
+  });
   saveRef.current = async value => {
     if (useStore.getState().user?.id !== composeOwner) return false;
+    // A scheduled message being edited is never copied to Drafts (design 2.3); Unschedule is the
+    // one way there.
+    if (scheduledEdit) return false;
     if (discardedRef.current) return false;
     const { accountId, aliasId } = resolveFrom(value.fromValue || fromValue);
     if (unsupportedSenderRef.current) { setError(t("compose.unsupportedDraftFrom", { defaultValue: "Choose a configured sender before saving or sending this draft.", email: composeData?.unsupportedFrom })); return false; }
@@ -1117,20 +1812,19 @@ export default function ComposeModal() {
         accountId,
         includeIdentity: true,
         ...(aliasId ? { aliasId } : {}),
-        to: value.to, cc: value.cc, bcc: value.bcc, subject: value.subject,
-        body: value.body, bodyIsHtml: value.bodyIsHtml,
-        ...(composeData?.inReplyTo ? { inReplyTo: composeData.inReplyTo } : {}),
-        ...(composeData?.references ? { references: composeData.references } : {}),
-        ...(value.quotedBody ? { quotedBody: value.quotedBody } : {}),
-        ...(value.bodyIsHtml && value.quotedBodyHtml ? { quotedBodyHtml: value.quotedBodyHtml } : {}),
-        ...(value.editedSignature || fromSignature != null || composeData?.signature !== undefined ? { editedSignature: value.editedSignature } : {}),
+        ...draftFields(value),
         ...(pointer.uid != null && pointer.folder != null ? { existingUid: pointer.uid, existingFolder: pointer.folder, existingAccountId: pointer.accountId } : {}),
       });
       if (useStore.getState().user?.id !== composeOwner) return false;
       if (result.uid != null) {
         draftPointerRef.current = { uid: result.uid, folder: result.folder, accountId };
         setDraftUid(result.uid);
-        updateComposePersistedKey(composeSession, `${accountId}:${result.folder}:${result.uid}:${result.messageId || ""}:${composeData?.draftUidValidity || ""}`);
+        // Put away for the lock screen, the composer's state is restore data (buildRestoreData),
+        // held by lockCompose rather than composeData.
+        const latest = useStore.getState();
+        const restored = latest.composeData?.restored || latest.lockCompose?.session === composeSession;
+        updateComposePersistedKey(composeSession, `${accountId}:${result.folder}:${result.uid}:${result.messageId || ""}:${composeData?.draftUidValidity || ""}`,
+          restored ? { draftUid: result.uid, draftFolder: result.folder, draftAccountId: accountId } : {});
       }
       unsavedRestoreRef.current = false;
       const before = useStore.getState().replyDraftRevision;
@@ -1154,6 +1848,10 @@ export default function ComposeModal() {
     composeSwitchRef.current.markSaved(initialSavedSnapshotRef.current);
     const prepare = async ({ onDraftSaved } = {}) => {
       if (sendingRef.current || sendWaitingRef.current) return false;
+      if (scheduledEdit && composeSwitchRef.current.isDirty()) {
+        setError(t('compose.scheduleSend.edit.switchBlocked'));
+        return false;
+      }
       // Uploaded files and ordinary forwarded files live only in this composer, even
       // after a text-only draft save. An external saved draft can be left untouched.
       if (switchBlockRef.current()) {
@@ -1203,14 +1901,15 @@ export default function ComposeModal() {
     }
   }, [editor, plaintextEmail]);
 
-  const doSaveDraft = async ({ closeAfter = false, silent = false } = {}) => {
+  const doSaveDraft = async ({ closeAfter = false, silent = false, once = false } = {}) => {
+    if (scheduledEdit) return false;
     if (unsupportedSenderRef.current) { if (!silent) setError(t('compose.unsupportedDraftFrom', { defaultValue: 'Choose a configured sender before saving or sending this draft.' })); return false; }
     if (composeData?.unresolvedExternalAttachments
       || (composeData?.externalAttachments?.length && fwdAttachments.length)) {
       if (!silent) setError(t('compose.draftHasAttachments'));
       return false;
     }
-    const ok = await composeSwitchRef.current.save({ force: !silent, allowUnsupported: true });
+    const ok = await composeSwitchRef.current.save({ force: !silent, allowUnsupported: true, once });
     if (!ok) {
       if (!silent && unsupportedRef.current()) setError(t('compose.draftHasAttachments'));
       return false;
@@ -1258,6 +1957,9 @@ export default function ComposeModal() {
   // drift apart between the two triggers.
   const runAutosave = useCallback(async () => {
     try {
+      // Turned off in Settings (#810): read at each trigger, so the change reaches a message
+      // already open. Save draft, saving on close and a switch to another message still save.
+      if (!useStore.getState().autosaveDrafts) return;
       const s = autosaveRef.current;
       if (!s) return;
       const ok = shouldAutosave({
@@ -1274,7 +1976,9 @@ export default function ComposeModal() {
         // Deliberately doSaveDraft rather than handleSaveDraft: the latter raises the
         // attachment dialog, which must never appear unprompted. Attachments are not carried
         // by drafts either way, and preserving the text still beats losing everything.
-        if (await s.doSaveDraft({ silent: true })) lastSaveAtRef.current = Date.now();
+        // One write: what is typed meanwhile waits for the next tick that isAutosaveDue allows,
+        // rather than being saved the moment this save finishes (#810).
+        if (await s.doSaveDraft({ silent: true, once: true })) lastSaveAtRef.current = Date.now();
       } finally {
         autosaveInFlightRef.current = false;
       }
@@ -1334,12 +2038,67 @@ export default function ComposeModal() {
     doSaveDraft({ closeAfter });
   };
 
+  // Keep paused: the message is released paused (pause_reason 'user'), so it does not go out the
+  // moment it is handed back, and goes on with Resume in the Scheduled view.
+  const keepPaused = async () => {
+    const hold = holdRef.current;
+    // A second click while the release is out is not a lost hold.
+    if (sending || sendingRef.current) return;
+    if (!hold?.isHeld()) { closeCompose(); return; }
+    sendingRef.current = true;
+    setSending(true);
+    try {
+      await hold.handBack({ keepPaused: true });
+    } catch (err) {
+      sendingRef.current = false;
+      setSending(false);
+      // Still held (a failed request) it can be tried again; a hold the server says is gone has
+      // nothing left to release.
+      if (!hold.isHeld()) setHoldReady(false);
+      setError(scheduleErrorText(err, t));
+      return;
+    }
+    setHoldReady(false);
+    if (!closeIfStillOpen()) return;
+    addNotification({ title: t('compose.scheduleSend.edit.keptPaused'), body: subject || t('common.noSubject'), onAction: () => openScheduledView(useStore) });
+  };
+
+  // "Edit here instead": takes the hold from the window that has it. That one finds out at its
+  // next renewal or save (hold_lost), keeping its text to copy.
+  const takeOver = async () => {
+    const hold = holdRef.current;
+    if (!hold) return;
+    setError('');
+    const r = await hold.start({ takeover: true });
+    if (r.ok) {
+      statusBeforeRef.current = r.statusBefore;
+      setHoldReady(true);
+    } else if (!r.closed) {
+      setError(scheduleErrorText(r.error, t));
+    }
+  };
+
+  // Closing a scheduled message without saving. One that fell due while open asks first (design
+  // 2.3): Send now, Pick a new time, or Keep paused. `discarded` drops Pick a new time, which would
+  // save the edits just discarded.
+  const closeScheduled = ({ discarded = false } = {}) => {
+    if (dueWhileHeldRef.current()) setScheduleQuestion({ kind: 'due', discarded });
+    else closeCompose();
+  };
+
   const handleClose = () => {
+    // A scheduled message: closing releases it (the hold effect), after asking about changes.
+    if (scheduledEdit) {
+      if (isDirty()) setScheduleQuestion({ kind: 'closeEdit' });
+      else closeScheduled();
+      return;
+    }
     setCloseDialogMode('close');
+    // Something unsaved: ask. Nothing to save closes, a draft reopened from Drafts and left as it
+    // was included: it stays in Drafts unchanged. It used to ask here too, with only Discard and
+    // Keep editing on offer, so the only ways out were deleting it or not closing (#868). Deleting
+    // stays on the Discard button.
     if (isDirty() || switchBlockRef.current()) {
-      setShowCloseDialog(true);
-    } else if (draftUid != null && draftWasPreExisting.current) {
-      // Opened from the drafts list with no modifications — ask to discard or keep.
       setShowCloseDialog(true);
     } else {
       closeCompose();
@@ -1366,6 +2125,13 @@ export default function ComposeModal() {
         return;
       }
       useStore.getState().invalidateReplyDrafts();
+      // Drafts kept the row until reloaded by hand (#880): take it out now, then reload the list,
+      // which the server already answers without it.
+      const { messages, removeMessage } = useStore.getState();
+      // uid is a bigint, so list rows carry it as a string; the pointer may hold a number.
+      messages.filter(m => m.account_id === accountId && m.folder === folder && String(m.uid) === String(uid))
+        .forEach(m => removeMessage(m.id));
+      window.dispatchEvent(new CustomEvent('mailflow:refresh'));
     }
     const active = useStore.getState();
     if (active.composing && active.composeSession === composeSession) closeCompose();
@@ -1399,6 +2165,7 @@ export default function ComposeModal() {
         signatureContentRef.current = signatureRef.current?.innerHTML || '';
         setHasRichSignature(Boolean(signatureContentRef.current));
       }}
+      onPaste={pasteWithoutPageColors}
       style={{ fontSize: 13, color: 'var(--text-secondary)', lineHeight: 1.6, outline: 'none' }}
     />
   );
@@ -1428,6 +2195,89 @@ export default function ComposeModal() {
     </button>
   ) : null);
 
+  const composerPluginContext = {
+    editor, sessionId: composeSession, disabled: sending || (!!scheduledEdit && !holdReady), htmlMode, plaintextEmail, isMobile,
+    captureSelection: () => {
+      const target = plaintextEmail ? textareaRef.current : htmlMode ? sourceTextareaRef.current : null;
+      return target ? { mode: plaintextEmail ? 'plain' : 'source', value: target.value, from: target.selectionStart, to: target.selectionEnd }
+        : { mode: 'rich', bookmark: editor?.state.selection.getBookmark() };
+    },
+    getRecipients: ({ committedOnly = false } = {}) => committedOnly ? toChips : [...toChips, ...parseChips(toInput)],
+    getSubject: () => subject,
+    getBody: () => plaintextEmail ? body : htmlMode ? htmlSource : editor?.getHTML() || '',
+    transformContent: ({ text, html, subject: transformSubject }) => {
+      if (sending || (scheduledEdit && !holdReady) || useStore.getState().composeSession !== composeSession || useStore.getState().user?.id !== composeOwner) return;
+      let changed = false;
+      if (plaintextEmail) {
+        const next = text(body);
+        if (next !== body) { setBody(next); changed = true; }
+      } else if (htmlMode) {
+        const next = html(htmlSource);
+        if (next !== htmlSource) { setHtmlSource(next); changed = true; }
+      } else if (editor && !editor.isDestroyed) {
+        const replacements = [];
+        editor.state.doc.descendants((node, pos) => {
+          if (!node.isText) return;
+          const next = text(node.text);
+          if (next !== node.text) replacements.push({ pos, size: node.nodeSize, next });
+        });
+        if (replacements.length) {
+          const tr = closeHistory(editor.state.tr);
+          // Replace from the end so positions and the user's selection keep mapping correctly.
+          replacements.reverse().forEach(({ pos, size, next }) => tr.insertText(next, pos, pos + size));
+          editor.view.dispatch(tr);
+          changed = true;
+        }
+      }
+      const nextSubject = transformSubject(subject);
+      if (nextSubject !== subject) { setSubject(nextSubject); changed = true; }
+      if (changed) { bodyEditedRef.current = true; lastEditAtRef.current = Date.now(); }
+    },
+    getContent: (selection) => {
+      const container = document.createElement('div');
+      if (plaintextEmail || htmlMode) {
+        const value = plaintextEmail ? body : htmlSource;
+        const text = selection?.from !== selection?.to ? value.slice(selection.from, selection.to) : value;
+        if (htmlMode) return DOMPurify.sanitize(text);
+        container.textContent = text;
+        return container.innerHTML.replace(/\n/g, '<br>');
+      }
+      if (!editor || editor.isDestroyed) return '';
+      const { from, to } = editor.state.selection;
+      if (from === to) return editor.getHTML();
+      container.appendChild(DOMSerializer.fromSchema(editor.schema).serializeFragment(editor.state.doc.slice(from, to).content));
+      return container.innerHTML;
+    },
+    insertContent: (htmlContent, selection, { subject: insertedSubject = '' } = {}) => {
+      if (sending || (scheduledEdit && !holdReady) || useStore.getState().composeSession !== composeSession || useStore.getState().user?.id !== composeOwner) return;
+      const html = DOMPurify.sanitize(htmlContent || '');
+      const insertText = (value, text, mode) => {
+        const from = selection?.mode === mode && selection.value === value ? selection.from : value.length;
+        const to = selection?.mode === mode && selection.value === value ? selection.to : value.length;
+        return value.slice(0, from) + text + value.slice(to);
+      };
+      if (plaintextEmail) {
+        const element = document.createElement('div');
+        element.innerHTML = html.replace(/<br\s*\/?>/gi, '\n').replace(/<\/(p|div|li|tr|h[1-6])>/gi, '\n');
+        setBody(value => insertText(value, element.textContent.replace(/\n$/, ''), 'plain'));
+      } else if (htmlMode) setHtmlSource(value => insertText(value, html, 'source'));
+      else {
+        if (!editor || editor.isDestroyed) return;
+        const chain = editor.chain().focus();
+        if (selection?.mode === 'rich' && selection.bookmark) {
+          chain.command(({ tr }) => {
+            try { tr.setSelection(selection.bookmark.resolve(tr.doc)); }
+            catch { /* The current caret remains the fallback if the document changed. */ }
+            return true;
+          });
+        }
+        chain.insertContent(html).run();
+      }
+      if (insertedSubject) setSubject(current => current.trim() ? current : insertedSubject);
+      bodyEditedRef.current = true; lastEditAtRef.current = Date.now();
+    },
+  };
+
   const modeLabel = isReply
     ? (replyAll ? t('compose.replyAll') : t('compose.reply'))
     : isForward ? t('compose.forward') : t('compose.newMessage');
@@ -1455,6 +2305,9 @@ export default function ComposeModal() {
       <polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 01-2 2H7a2 2 0 01-2-2V6m3 0V4a1 1 0 011-1h4a1 1 0 011 1v2"/>
     </svg>
   );
+  // The phone header's discard and priority buttons: 27 px wide, their icon and padding, and as
+  // tall as the header's touch targets.
+  const headerIconSize = { minHeight: 44, flexShrink: 0 };
   const sendSpinner = (
     <div style={{
       width: 14, height: 14, borderRadius: '50%',
@@ -1468,6 +2321,119 @@ export default function ComposeModal() {
       <polygon points="22 2 15 22 11 13 2 9 22 2"/>
     </svg>
   );
+
+  // Send later and Update: what can go now, and what scheduling shows over the composer.
+  const noRecipients = toChips.length === 0 && parseChips(toInput).length === 0;
+  const sendDisabled = sending || noRecipients || Boolean(scheduledEdit && !holdReady);
+  const sendLabel = scheduledEdit ? t('compose.scheduleSend.edit.update') : t('compose.send');
+  const closeQuestion = () => setScheduleQuestion(null);
+  // The server's question about a message that may already have gone out (confirm_uncertain) or
+  // one a restored backup paused (confirm_restored), in the words of what the user was doing:
+  // sending it now, or scheduling it again (Update).
+  const confirmQuestion = (() => {
+    if (scheduleQuestion?.kind !== 'confirm') return null;
+    const uncertain = scheduleQuestion.code === 'confirm_uncertain';
+    return {
+      title: scheduleQuestion.sendNow
+        ? t(uncertain ? 'scheduled.confirm.uncertainTitle' : 'scheduled.confirm.restoredTitle')
+        : t('compose.scheduleSend.confirm.title'),
+      body: t(uncertain ? 'scheduled.confirm.uncertainBody' : 'scheduled.confirm.restoredBody'),
+      go: scheduleQuestion.sendNow
+        ? t(uncertain ? 'scheduled.actions.sendAnyway' : 'scheduled.confirm.restoredGo')
+        : t('compose.scheduleSend.confirm.go'),
+    };
+  })();
+  const sendLaterDue = scheduleQuestion?.kind === 'due' ? (
+    <ComposeQuestion
+      mobile={isMobile}
+      title={t('compose.scheduleSend.edit.dueTitle', { when: formatSendAt(scheduledAt) })}
+      body={t('compose.scheduleSend.edit.dueBody')}
+      onCancel={closeQuestion}
+      actions={[
+        { label: t('compose.scheduleSend.edit.sendNow'), kind: 'primary', onClick: () => { const { discarded } = scheduleQuestion; closeQuestion(); handleSendNow({ stored: discarded }); } },
+        ...(scheduleQuestion.discarded ? [] : [{
+          label: t('compose.scheduleSend.edit.pickNewTime'), kind: 'plain',
+          onClick: () => { closeQuestion(); setSendLaterView('times'); setSendLaterOpen(true); },
+        }]),
+        { label: t('compose.scheduleSend.edit.keepPaused'), kind: 'plain', focus: true, onClick: () => { closeQuestion(); keepPaused(); } },
+      ]}
+    />
+  ) : null;
+  const scheduleOverlays = (
+    <>
+      {isMobile && sendLaterOpen && (
+        <SendLaterSheet
+          onClose={() => setSendLaterOpen(false)}
+          onPick={at => handleSchedule(at)}
+          editing={Boolean(scheduledEdit)}
+          onUnschedule={() => handleUnschedule()}
+          onSendNow={() => handleSendNow()}
+          initialView={sendLaterView}
+          returnFocusRef={sendLaterBtnRef}
+          busy={sending}
+        />
+      )}
+      {scheduleQuestion?.kind === 'confirm' && (
+        <ComposeQuestion
+          mobile={isMobile}
+          title={confirmQuestion.title}
+          body={confirmQuestion.body}
+          onCancel={closeQuestion}
+          actions={[
+            { label: confirmQuestion.go, kind: 'primary', onClick: () => { const { retry } = scheduleQuestion; closeQuestion(); retry(); } },
+            { label: t('common.cancel'), kind: 'plain', focus: true, onClick: closeQuestion },
+          ]}
+        />
+      )}
+      {scheduleQuestion?.kind === 'unscheduleAttachments' && (
+        <ComposeQuestion
+          mobile={isMobile}
+          title={t('compose.scheduleSend.edit.unscheduleTitle')}
+          body={t('compose.draftHasAttachments')}
+          onCancel={closeQuestion}
+          actions={[
+            { label: t('compose.scheduleSend.edit.unscheduleGo'), kind: 'primary', onClick: () => { closeQuestion(); handleUnschedule({ skipAttachWarn: true }); } },
+            { label: t('compose.closeDraft.keepEditing'), kind: 'plain', focus: true, onClick: closeQuestion },
+          ]}
+        />
+      )}
+      {sendLaterDue}
+      {scheduleQuestion?.kind === 'heldElsewhere' && (
+        <ComposeQuestion
+          mobile={isMobile}
+          title={t('compose.scheduleSend.errors.heldElsewhere')}
+          body={t('compose.scheduleSend.edit.heldElsewhereBody')}
+          onCancel={closeQuestion}
+          actions={[
+            { label: t('compose.scheduleSend.edit.takeOver'), kind: 'primary', onClick: () => { closeQuestion(); takeOver(); } },
+            { label: t('compose.scheduleSend.edit.close'), kind: 'plain', onClick: () => { closeQuestion(); closeCompose(); } },
+          ]}
+        />
+      )}
+      {scheduleQuestion?.kind === 'closeEdit' && (
+        <ComposeQuestion
+          mobile={isMobile}
+          title={t('compose.scheduleSend.edit.closeTitle')}
+          onCancel={closeQuestion}
+          actions={[
+            { label: t('compose.scheduleSend.edit.saveChanges'), kind: 'primary', onClick: () => { closeQuestion(); handleUpdate(); } },
+            { label: t('compose.scheduleSend.edit.discardChanges'), kind: 'danger', onClick: () => { closeQuestion(); closeScheduled({ discarded: true }); } },
+            { label: t('compose.closeDraft.keepEditing'), kind: 'plain', onClick: closeQuestion },
+          ]}
+        />
+      )}
+    </>
+  );
+  const scheduledStrip = scheduledEdit && scheduledAt ? (
+    <ScheduledStrip sendAt={scheduledAt} mobile={isMobile} onChange={() => { setSendLaterView('times'); setSendLaterOpen(true); }} />
+  ) : null;
+  const scheduledChips = scheduledAttachments.length > 0 ? (
+    <AttachmentChips
+      attachments={scheduledAttachments.map(a => ({ name: a.filename, size: a.size }))}
+      onRemove={i => setScheduledAttachments(prev => prev.filter((_, j) => j !== i))}
+      mobile={isMobile}
+    />
+  ) : null;
 
   // ── Mobile full-screen compose ──────────────────────────────────────────────
   if (isMobile) {
@@ -1508,6 +2474,7 @@ export default function ComposeModal() {
 
     return (
       <>
+      <PluginSlot name="compose-observers" ctx={composerPluginContext} />
       <div style={{
         position: 'fixed', inset: 0, zIndex: 1999,
         background: 'rgba(0,0,0,0.25)',
@@ -1516,6 +2483,7 @@ export default function ComposeModal() {
       <div
         ref={composePanelRef}
         onKeyDown={handleKeyDown}
+        {...dropHandlers}
         style={{
           position: 'fixed', top: 0, left: 0, right: 0,
           height: viewportHeight,
@@ -1527,6 +2495,7 @@ export default function ComposeModal() {
         }}
       >
         <input ref={fileInputRef} type="file" multiple onChange={handleFileSelect} style={{ display: 'none' }} />
+        {dropOverlay}
         {/* Header */}
         <div style={{
           display: 'flex', alignItems: 'center',
@@ -1535,7 +2504,9 @@ export default function ComposeModal() {
         }}>
           <button
             onClick={() => {
-              if (isDirty() || switchBlockRef.current() || (draftUid != null && draftWasPreExisting.current)) {
+              if (scheduledEdit) { handleClose(); return; }
+              // As handleClose: an untouched reopened draft closes and stays in Drafts (#868).
+              if (isDirty() || switchBlockRef.current()) {
                 setCloseDialogMode('close');
                 setShowDiscardSheet(true);
               } else {
@@ -1545,40 +2516,55 @@ export default function ComposeModal() {
             style={{
               background: 'none', border: 'none',
               color: 'var(--accent)', fontSize: 16,
-              cursor: 'pointer', padding: '4px 0', minWidth: 60,
+              cursor: 'pointer', padding: '4px 0', minWidth: 0,
               WebkitTapHighlightColor: 'transparent',
+              // Gives way only once nothing else can (see below), with an ellipsis.
+              flexShrink: 0.01, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
             }}
           >
             {t('common.cancel')}
           </button>
-          <span style={{
-            flex: 1, textAlign: 'center',
-            fontSize: 16, fontWeight: 600, color: 'var(--text-primary)',
-          }}>
-            {modeLabel}
+          {/* A narrow phone at a larger font size (MailApp scales the layout) has no room for
+              everything: the title gives way first, then the icon buttons down to 28 px, then
+              Cancel. The group's own minimum is its buttons' minimums and Send's label, so Send
+              never leaves the screen. Too narrow to say more than a letter, the title is hidden
+              (compose-phone-title in index.css), though still read out, rather than cut to "N…". */}
+          <span className="compose-phone-title" style={{ flex: 1, minWidth: 0, padding: '0 6px' }}>
+            <span style={{
+              display: 'block', textAlign: 'center',
+              fontSize: 16, fontWeight: 600, color: 'var(--text-primary)',
+              overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
+            }}>
+              {modeLabel}
+            </span>
           </span>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 2, minWidth: 60, justifyContent: 'flex-end' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 2, justifyContent: 'flex-end' }}>
+            {!scheduledEdit && (
             <button
               onClick={() => requestDiscard(true)}
               disabled={discarding}
               aria-label={t('compose.discard')}
               title={t('compose.discard')}
               style={{
-                background: 'none', border: 'none', padding: '4px 8px',
-                cursor: discarding ? 'default' : 'pointer', display: 'flex', alignItems: 'center',
+                background: 'none', border: 'none', padding: '4px 6px',
+                cursor: discarding ? 'default' : 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center',
                 color: 'var(--text-tertiary)',
                 WebkitTapHighlightColor: 'transparent',
+                ...headerIconSize,
               }}
             >
               {trashIcon}
             </button>
+            )}
             <button
               onClick={() => setShowPrioritySheet(true)}
+              aria-label={t('compose.priority')}
               style={{
-                background: 'none', border: 'none', padding: '4px 8px',
-                cursor: 'pointer', display: 'flex', alignItems: 'center',
+                background: 'none', border: 'none', padding: '4px 6px',
+                cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center',
                 color: priority === 'high' ? 'var(--red)' : priority === 'low' ? '#4dabf7' : 'var(--text-tertiary)',
                 WebkitTapHighlightColor: 'transparent',
+                ...headerIconSize,
               }}
             >
               <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor">
@@ -1587,22 +2573,44 @@ export default function ComposeModal() {
               </svg>
             </button>
             <button
-              onClick={handleSend}
-              disabled={sending || (toChips.length === 0 && !toInput.trim())}
+              ref={sendLaterBtnRef}
+              type="button"
+              onClick={() => { setSendLaterView('root'); setSendLaterOpen(true); }}
+              disabled={sendDisabled}
+              aria-label={scheduledEdit ? t('compose.scheduleSend.edit.options') : t('compose.scheduleSend.title')}
+              aria-haspopup="dialog"
+              aria-expanded={sendLaterOpen}
+              data-send-later=""
+              style={{
+                // A basis, not a width: a set width would count in full in the group's minimum.
+                background: 'none', border: 'none', padding: 0, flex: '0 1 44px', height: 44, minWidth: 28,
+                display: 'flex', alignItems: 'center', justifyContent: 'center',
+                color: sendDisabled ? 'var(--text-tertiary)' : 'var(--accent)',
+                cursor: sendDisabled ? 'default' : 'pointer',
+                WebkitTapHighlightColor: 'transparent',
+              }}
+            >
+              <SendLaterIcon size={20} />
+            </button>
+            <button
+              onClick={() => handleSend()}
+              disabled={sendDisabled}
               style={{
                 background: 'none', border: 'none',
-                color: sending || (toChips.length === 0 && !toInput.trim()) ? 'var(--text-tertiary)' : 'var(--accent)',
+                color: sendDisabled ? 'var(--text-tertiary)' : 'var(--accent)',
                 fontSize: 16, fontWeight: 600,
-                cursor: sending || (toChips.length === 0 && !toInput.trim()) ? 'default' : 'pointer',
-                padding: '4px 0',
+                cursor: sendDisabled ? 'default' : 'pointer',
+                padding: '4px 0', minHeight: 44, flexShrink: 0, whiteSpace: 'nowrap',
                 WebkitTapHighlightColor: 'transparent',
                 transition: 'color 0.15s',
               }}
             >
-              {sending ? sendSpinner : t('compose.send')}
+              {sending ? sendSpinner : sendLabel}
             </button>
           </div>
         </div>
+
+        {scheduledStrip}
 
         {/* Reply/Reply All toggle */}
         {isReply && (
@@ -1682,6 +2690,7 @@ export default function ComposeModal() {
               autoFocus={initialFocus === 'to'}
               inputStyle={mobileInputStyle}
               getSuggestions={getSuggestions}
+              onCopies={addCopies}
               containerStyle={{ padding: 0 }}
             />
             {(!showCc || !showBcc) && (
@@ -1714,8 +2723,10 @@ export default function ComposeModal() {
                 chips={ccChips} onChipsChange={setCcChips}
                 value={ccInput} onChange={setCcInput}
                 placeholder={t('compose.ccPh')}
+                inputRef={ccInputRef}
                 inputStyle={mobileInputStyle}
                 getSuggestions={getSuggestions}
+                onCopies={addCopies}
                 containerStyle={{ padding: 0 }}
               />
             </div>
@@ -1729,8 +2740,10 @@ export default function ComposeModal() {
                 chips={bccChips} onChipsChange={setBccChips}
                 value={bccInput} onChange={setBccInput}
                 placeholder={t('compose.bccPh')}
+                inputRef={bccInputRef}
                 inputStyle={mobileInputStyle}
                 getSuggestions={getSuggestions}
+                onCopies={addCopies}
                 containerStyle={{ padding: 0 }}
               />
             </div>
@@ -1759,6 +2772,7 @@ export default function ComposeModal() {
                 </svg>
               </button>
               {renderSignatureToggle()}
+              <PluginSlot name="compose-actions" ctx={composerPluginContext} />
             </div>
           )}
           {plaintextEmail ? (
@@ -1781,6 +2795,7 @@ export default function ComposeModal() {
           ) : (
             <div className="tiptap-compose" style={{ flex: '1 0 auto', minHeight: 200, display: 'flex', flexDirection: 'column' }}>
               <RichToolbar editor={editor} onAttach={() => fileInputRef.current?.click()}
+                pluginContext={composerPluginContext}
                 signatureControl={renderSignatureToggle()}
                 htmlMode={htmlMode}
                 onToggleHtml={() => {
@@ -1789,44 +2804,23 @@ export default function ComposeModal() {
                 }}
                 isMobile
                 aiEnabled={!htmlMode && aiStatus?.enabled && aiStatus?.features?.compose}
+                aiReplyEnabled={aiReplyEnabled}
                 onAiAction={handleAiAction}
                 aiPanelOpen={!!aiPanel}
               />
               {aiPanel && !htmlMode && (
-                <div style={{ borderBottom: '1px solid var(--border-subtle)', background: 'var(--bg-secondary)', padding: '10px 16px' }}>
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8 }}>
-                    <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--accent)' }}>{t('compose.toolbar.aiPanelTitle')}</span>
-                    <button
-                      onClick={() => { aiAbortRef.current?.abort(); setAiPanel(null); }}
-                      style={{ background: 'none', border: 'none', cursor: 'pointer', color: 'var(--text-tertiary)', fontSize: 16, lineHeight: 1, padding: '0 2px' }}
-                    >×</button>
-                  </div>
-                  {aiPanel.status === 'generating' && !aiPanel.text && (
-                    <div style={{ fontSize: 12, color: 'var(--text-tertiary)' }}>{t('compose.toolbar.aiGenerating')}</div>
-                  )}
-                  {aiPanel.status === 'error' ? (
-                    <div style={{ fontSize: 12, color: 'var(--red)' }}>{t('compose.toolbar.aiError', { message: aiPanel.text })}</div>
-                  ) : (
-                    <div style={{ fontSize: 13, color: 'var(--text-primary)', whiteSpace: 'pre-wrap', maxHeight: 160, overflowY: 'auto', lineHeight: 1.5 }}>
-                      {aiPanel.text}
-                    </div>
-                  )}
-                  {aiPanel.status === 'done' && (
-                    <div style={{ marginTop: 8, display: 'flex', gap: 8 }}>
-                      <button
-                        onClick={applyAiText}
-                        style={{ fontSize: 13, padding: '8px 18px', background: 'var(--accent)', color: 'var(--accent-text)', border: 'none', borderRadius: 8, cursor: 'pointer', fontWeight: 500, WebkitTapHighlightColor: 'transparent' }}
-                      >{t('compose.toolbar.aiApply')}</button>
-                      <button
-                        onClick={() => setAiPanel(null)}
-                        style={{ fontSize: 13, padding: '8px 18px', background: 'none', border: '1px solid var(--border)', borderRadius: 8, color: 'var(--text-secondary)', cursor: 'pointer', WebkitTapHighlightColor: 'transparent' }}
-                      >{t('compose.toolbar.aiDismiss')}</button>
-                    </div>
-                  )}
-                </div>
+                <ComposeAiPanel
+                  mobile
+                  panel={aiPanel}
+                  onInstructionChange={instruction => setAiPanel(p => p ? { ...p, instruction } : p)}
+                  onGenerate={generateReply}
+                  onApply={applyAiText}
+                  onClose={closeAiPanel}
+                />
               )}
               {htmlMode ? (
                 <textarea
+                  ref={sourceTextareaRef}
                   value={htmlSource}
                   onChange={e => setHtmlSource(e.target.value)}
                   spellCheck={false}
@@ -1862,6 +2856,7 @@ export default function ComposeModal() {
                 contentEditable
                 suppressContentEditableWarning
                 spellCheck={false}
+                onPaste={pasteWithoutPageColors}
                 style={{
                   padding: '10px 16px', borderTop: '1px solid var(--border-subtle)',
                   color: 'var(--text-secondary)', fontSize: 13, lineHeight: 1.6,
@@ -1892,6 +2887,7 @@ export default function ComposeModal() {
           {attachments.length > 0 && (
             <AttachmentChips attachments={attachments} onRemove={i => setAttachments(prev => prev.filter((_, j) => j !== i))} mobile />
           )}
+          {scheduledChips}
 
           {/* Error */}
           {error && (
@@ -1921,7 +2917,7 @@ export default function ComposeModal() {
           }}>
             {!showCc && (
               <button
-                onClick={() => { setShowCc(true); setShowCcBccMenu(false); setCcBccMenuPos(null); }}
+                onClick={() => { setShowCcBccMenu(false); setCcBccMenuPos(null); openCc(); }}
                 style={{ width: '100%', padding: '13px 18px', textAlign: 'left', background: 'none', border: 'none', color: 'var(--text-primary)', fontSize: 15, cursor: 'pointer', borderBottom: !showBcc ? '1px solid var(--border-subtle)' : 'none', WebkitTapHighlightColor: 'transparent' }}
               >
                 {t('compose.cc')}
@@ -1929,7 +2925,7 @@ export default function ComposeModal() {
             )}
             {!showBcc && (
               <button
-                onClick={() => { setShowBcc(true); setShowCcBccMenu(false); setCcBccMenuPos(null); }}
+                onClick={() => { setShowCcBccMenu(false); setCcBccMenuPos(null); openBcc(); }}
                 style={{ width: '100%', padding: '13px 18px', textAlign: 'left', background: 'none', border: 'none', color: 'var(--text-primary)', fontSize: 15, cursor: 'pointer', WebkitTapHighlightColor: 'transparent' }}
               >
                 {t('compose.bcc')}
@@ -2030,10 +3026,10 @@ export default function ComposeModal() {
               {t('compose.emptySubject.title')}
             </div>
             <button
-              onClick={() => { setShowEmptySubjectWarn(false); handleSend({ skipSubjectWarn: true }); }}
+              onClick={() => { setShowEmptySubjectWarn(false); continueAfterWarning({ skipSubjectWarn: true }); }}
               style={{ width: '100%', padding: '16px 20px', textAlign: 'left', background: 'none', border: 'none', color: 'var(--accent)', fontSize: 16, fontWeight: 500, cursor: 'pointer', borderBottom: '1px solid var(--border-subtle)', WebkitTapHighlightColor: 'transparent' }}
             >
-              {t('compose.emptySubject.sendAnyway')}
+              {warnSchedules ? t('compose.scheduleSend.scheduleAnyway') : t('compose.emptySubject.sendAnyway')}
             </button>
             <button
               onClick={() => setShowEmptySubjectWarn(false)}
@@ -2067,10 +3063,10 @@ export default function ComposeModal() {
               {t('compose.forgottenAttachment.body')}
             </div>
             <button
-              onClick={() => { setShowForgottenAttachWarn(false); handleSend({ skipSubjectWarn: true, skipAttachWarn: true }); }}
+              onClick={() => { setShowForgottenAttachWarn(false); continueAfterWarning({ skipSubjectWarn: true, skipAttachWarn: true }); }}
               style={{ width: '100%', padding: '16px 20px', textAlign: 'left', background: 'none', border: 'none', color: 'var(--accent)', fontSize: 16, fontWeight: 500, cursor: 'pointer', borderBottom: '1px solid var(--border-subtle)', WebkitTapHighlightColor: 'transparent' }}
             >
-              {t('compose.forgottenAttachment.sendAnyway')}
+              {warnSchedules ? t('compose.scheduleSend.scheduleAnyway') : t('compose.forgottenAttachment.sendAnyway')}
             </button>
             <button
               onClick={() => setShowForgottenAttachWarn(false)}
@@ -2110,6 +3106,7 @@ export default function ComposeModal() {
           </div>
         </>
       )}
+      {scheduleOverlays}
       </>
     );
   }
@@ -2149,6 +3146,7 @@ export default function ComposeModal() {
 
   return (
     <>
+      <PluginSlot name="compose-observers" ctx={composerPluginContext} />
       {maximized && (
         <div
           onClick={() => setMaximized(false)}
@@ -2163,6 +3161,7 @@ export default function ComposeModal() {
       ref={composeWindowRef}
       className="compose-window"
       onKeyDown={handleKeyDown}
+      {...dropHandlers}
       style={maximized ? {
         position: 'fixed', top: 28, left: 28, right: 28, bottom: 28,
         background: 'var(--bg-secondary)', border: '1px solid var(--border)',
@@ -2171,7 +3170,7 @@ export default function ComposeModal() {
       } : pos ? {
         position: 'fixed', top: pos.y, left: pos.x,
         width: customSize?.width || 540,
-        ...(customSize?.height ? { height: customSize.height } : { maxHeight: '75vh' }),
+        ...(customSize?.height ? { height: customSize.height } : { maxHeight: descaleCss('75vh') }),
         maxWidth: 'calc(100vw - 16px)',
         background: 'var(--bg-secondary)', border: '1px solid var(--border)',
         borderRadius: 10, boxShadow: 'var(--shadow-modal)',
@@ -2179,7 +3178,7 @@ export default function ComposeModal() {
       } : {
         position: 'fixed', bottom: 0, right: 24,
         width: customSize?.width || 540, maxWidth: 'calc(100vw - 48px)',
-        ...(customSize?.height ? { height: customSize.height } : { maxHeight: '75vh' }),
+        ...(customSize?.height ? { height: customSize.height } : { maxHeight: descaleCss('75vh') }),
         background: 'var(--bg-secondary)', border: '1px solid var(--border)',
         borderRadius: 10,
         boxShadow: 'var(--shadow-modal)',
@@ -2188,6 +3187,7 @@ export default function ComposeModal() {
       }}
     >
       <input ref={fileInputRef} type="file" multiple onChange={handleFileSelect} style={{ display: 'none' }} />
+      {dropOverlay}
       <input ref={imageInputRef} type="file" accept="image/*" onChange={e => { const f = e.target.files?.[0]; if (f) insertImageIntoEditor(f); e.target.value = ''; }} style={{ display: 'none' }} />
       {/* Title bar */}
       <div
@@ -2298,6 +3298,8 @@ export default function ComposeModal() {
         </div>
       </div>
 
+      {scheduledStrip}
+
       {/* Fields — fixed height, not scrollable so toolbar dropdowns aren't clipped */}
       <div style={{ flexShrink: 0 }}>
         {/* From */}
@@ -2345,16 +3347,17 @@ export default function ComposeModal() {
             autoFocus={initialFocus === 'to'}
             inputStyle={{ ...inputStyle, borderBottom: 'none', padding: '6px 4px' }}
             getSuggestions={getSuggestions}
+            onCopies={addCopies}
           />
           {(!showCc || !showBcc) && (
             <div className="compose-ccbcc-quickadd" style={{ display: 'flex', flexShrink: 0 }}>
               {!showCc && (
-                <button onClick={() => setShowCc(true)} style={{ background: 'none', border: 'none', color: 'var(--text-tertiary)', cursor: 'pointer', fontSize: 11, padding: '9px 0 4px 6px' }}>
+                <button onClick={openCc} style={{ background: 'none', border: 'none', color: 'var(--text-tertiary)', cursor: 'pointer', fontSize: 11, padding: '9px 0 4px 6px' }}>
                   {t('compose.cc')}
                 </button>
               )}
               {!showBcc && (
-                <button onClick={() => setShowBcc(true)} style={{ background: 'none', border: 'none', color: 'var(--text-tertiary)', cursor: 'pointer', fontSize: 11, padding: '9px 0 4px 6px' }}>
+                <button onClick={openBcc} style={{ background: 'none', border: 'none', color: 'var(--text-tertiary)', cursor: 'pointer', fontSize: 11, padding: '9px 0 4px 6px' }}>
                   {t('compose.bcc')}
                 </button>
               )}
@@ -2370,8 +3373,10 @@ export default function ComposeModal() {
               chips={ccChips} onChipsChange={setCcChips}
               value={ccInput} onChange={setCcInput}
               placeholder={t('compose.ccPh')}
+              inputRef={ccInputRef}
               inputStyle={{ ...inputStyle, borderBottom: 'none', padding: '6px 4px' }}
               getSuggestions={getSuggestions}
+              onCopies={addCopies}
             />
           </div>
         )}
@@ -2384,8 +3389,10 @@ export default function ComposeModal() {
               chips={bccChips} onChipsChange={setBccChips}
               value={bccInput} onChange={setBccInput}
               placeholder={t('compose.bccPh')}
+              inputRef={bccInputRef}
               inputStyle={{ ...inputStyle, borderBottom: 'none', padding: '6px 4px' }}
               getSuggestions={getSuggestions}
+              onCopies={addCopies}
             />
           </div>
         )}
@@ -2403,6 +3410,7 @@ export default function ComposeModal() {
 
       {/* Toolbar — sits outside overflow container so dropdowns are never clipped */}
       {!plaintextEmail && <RichToolbar editor={editor} onAttach={() => fileInputRef.current?.click()} onInsertImage={() => imageInputRef.current?.click()}
+        pluginContext={composerPluginContext}
         signatureControl={renderSignatureToggle()}
         htmlMode={htmlMode}
         onToggleHtml={() => {
@@ -2410,41 +3418,18 @@ export default function ComposeModal() {
           else { editor?.commands.setContent(htmlSource, false); setHtmlMode(false); }
         }}
         aiEnabled={!htmlMode && aiStatus?.enabled && aiStatus?.features?.compose}
+        aiReplyEnabled={aiReplyEnabled}
         onAiAction={handleAiAction}
         aiPanelOpen={!!aiPanel}
       />}
       {aiPanel && !plaintextEmail && !htmlMode && (
-        <div style={{ borderBottom: '1px solid var(--border-subtle)', background: 'var(--bg-secondary)', padding: '10px 14px' }}>
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8 }}>
-            <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--accent)' }}>{t('compose.toolbar.aiPanelTitle')}</span>
-            <button
-              onClick={() => { aiAbortRef.current?.abort(); setAiPanel(null); }}
-              style={{ background: 'none', border: 'none', cursor: 'pointer', color: 'var(--text-tertiary)', fontSize: 16, lineHeight: 1, padding: '0 2px' }}
-            >×</button>
-          </div>
-          {aiPanel.status === 'generating' && !aiPanel.text && (
-            <div style={{ fontSize: 12, color: 'var(--text-tertiary)' }}>{t('compose.toolbar.aiGenerating')}</div>
-          )}
-          {aiPanel.status === 'error' ? (
-            <div style={{ fontSize: 12, color: 'var(--red)' }}>{t('compose.toolbar.aiError', { message: aiPanel.text })}</div>
-          ) : (
-            <div style={{ fontSize: 13, color: 'var(--text-primary)', whiteSpace: 'pre-wrap', maxHeight: 160, overflowY: 'auto', lineHeight: 1.5 }}>
-              {aiPanel.text}
-            </div>
-          )}
-          {aiPanel.status === 'done' && (
-            <div style={{ marginTop: 8, display: 'flex', gap: 8 }}>
-              <button
-                onClick={applyAiText}
-                style={{ fontSize: 12, padding: '5px 14px', background: 'var(--accent)', color: 'var(--accent-text)', border: 'none', borderRadius: 6, cursor: 'pointer', fontWeight: 500 }}
-              >{t('compose.toolbar.aiApply')}</button>
-              <button
-                onClick={() => setAiPanel(null)}
-                style={{ fontSize: 12, padding: '5px 14px', background: 'none', border: '1px solid var(--border)', borderRadius: 6, color: 'var(--text-secondary)', cursor: 'pointer' }}
-              >{t('compose.toolbar.aiDismiss')}</button>
-            </div>
-          )}
-        </div>
+        <ComposeAiPanel
+          panel={aiPanel}
+          onInstructionChange={instruction => setAiPanel(p => p ? { ...p, instruction } : p)}
+          onGenerate={generateReply}
+          onApply={applyAiText}
+          onClose={closeAiPanel}
+        />
       )}
       {fwdAttachments.length > 0 && (
         <AttachmentChips attachments={fwdAttachments.map(a => ({ name: a.filename, size: a.size }))} onRemove={i => setFwdAttachments(prev => prev.filter((_, j) => j !== i))} />
@@ -2452,6 +3437,7 @@ export default function ComposeModal() {
       {attachments.length > 0 && (
         <AttachmentChips attachments={attachments} onRemove={i => setAttachments(prev => prev.filter((_, j) => j !== i))} />
       )}
+      {scheduledChips}
 
       {/* Scrollable body area */}
       <div style={{ flex: 1, overflow: 'auto', minHeight: 0 }}>
@@ -2475,6 +3461,7 @@ export default function ComposeModal() {
           />
         ) : htmlMode ? (
           <textarea
+            ref={sourceTextareaRef}
             value={htmlSource}
             onChange={e => setHtmlSource(e.target.value)}
             spellCheck={false}
@@ -2509,6 +3496,7 @@ export default function ComposeModal() {
               contentEditable
               suppressContentEditableWarning
               spellCheck={false}
+              onPaste={pasteWithoutPageColors}
               style={{
                 width: '100%', minHeight: 120,
                 padding: '10px 14px',
@@ -2543,23 +3531,61 @@ export default function ComposeModal() {
         padding: '10px 14px', borderTop: '1px solid var(--border-subtle)',
         display: 'flex', alignItems: 'center', gap: 10, flexShrink: 0,
       }}>
-        <button
-          onClick={handleSend}
-          disabled={sending || (toChips.length === 0 && !toInput.trim())}
-          title={sending ? undefined : t('compose.sendTooltip')}
-          style={{
-            padding: '8px 20px', background: 'var(--accent)',
-            border: 'none', borderRadius: 7, color: 'var(--accent-text)',
-            fontSize: 13, fontWeight: 500,
-            cursor: sending || (toChips.length === 0 && !toInput.trim()) ? 'not-allowed' : 'pointer',
-            opacity: sending || (toChips.length === 0 && !toInput.trim()) ? 0.6 : 1,
-            display: 'flex', alignItems: 'center', gap: 6,
-            transition: 'opacity 0.15s',
-          }}
-        >
-          {sending ? sendSpinner : sendIcon}
-          {sending ? t('compose.sending') : t('compose.send')}
-        </button>
+        {/* Split Send button: the chevron opens Send later (design 5.1, 5.4). */}
+        <div style={{ position: 'relative', display: 'flex', flexShrink: 0 }}>
+          <button
+            onClick={() => handleSend()}
+            disabled={sendDisabled}
+            title={sending ? undefined : scheduledEdit ? undefined : t('compose.sendTooltip')}
+            style={{
+              padding: '8px 16px 8px 20px', background: 'var(--accent)',
+              border: 'none', borderRadius: '7px 0 0 7px', color: 'var(--accent-text)',
+              fontSize: 13, fontWeight: 500,
+              cursor: sendDisabled ? 'not-allowed' : 'pointer',
+              opacity: sendDisabled ? 0.6 : 1,
+              display: 'flex', alignItems: 'center', gap: 6,
+              transition: 'opacity 0.15s',
+            }}
+          >
+            {sending ? sendSpinner : sendIcon}
+            {sending ? (scheduledEdit ? t('compose.scheduleSend.edit.updating') : t('compose.sending')) : sendLabel}
+          </button>
+          <button
+            ref={sendLaterBtnRef}
+            type="button"
+            onClick={() => { setSendLaterView('root'); setSendLaterOpen(open => !open); }}
+            disabled={sendDisabled}
+            aria-label={scheduledEdit ? t('compose.scheduleSend.edit.options') : t('compose.scheduleSend.title')}
+            title={scheduledEdit ? t('compose.scheduleSend.edit.options') : t('compose.scheduleSend.tooltip')}
+            aria-haspopup="menu"
+            aria-expanded={sendLaterOpen}
+            data-send-later=""
+            style={{
+              padding: '8px 8px', background: 'var(--accent)',
+              border: 'none', borderLeft: '1px solid rgba(255,255,255,0.28)', borderRadius: '0 7px 7px 0',
+              color: 'var(--accent-text)', display: 'flex', alignItems: 'center',
+              cursor: sendDisabled ? 'not-allowed' : 'pointer',
+              opacity: sendDisabled ? 0.6 : 1,
+              transition: 'opacity 0.15s',
+            }}
+          >
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" aria-hidden="true">
+              <polyline points="6 9 12 15 18 9"/>
+            </svg>
+          </button>
+          {sendLaterOpen && (
+            <SendLaterMenu
+              triggerRef={sendLaterBtnRef}
+              onClose={() => setSendLaterOpen(false)}
+              onPick={at => handleSchedule(at)}
+              editing={Boolean(scheduledEdit)}
+              onUnschedule={() => handleUnschedule()}
+              onSendNow={() => handleSendNow()}
+              initialView={sendLaterView}
+              busy={sending}
+            />
+          )}
+        </div>
 
         {plaintextEmail && (
           <button
@@ -2577,6 +3603,7 @@ export default function ComposeModal() {
           </button>
         )}
         {plaintextEmail && renderSignatureToggle()}
+        {plaintextEmail && <PluginSlot name="compose-actions" ctx={composerPluginContext} />}
 
         {error && <span style={{ fontSize: 12, color: 'var(--red)', flex: 1 }}>{error}</span>}
 
@@ -2597,22 +3624,26 @@ export default function ComposeModal() {
           <option value="low">{t('compose.priorityLow')}</option>
         </select>
 
-        <button
-          onClick={() => handleSaveDraft()}
-          disabled={savingDraft}
-          style={{ background: 'none', border: 'none', color: 'var(--text-tertiary)', cursor: savingDraft ? 'default' : 'pointer', fontSize: 12, padding: '4px 8px' }}
-        >
-          {savingDraft ? t('compose.savingDraft') : t('compose.saveDraft')}
-        </button>
-        <button
-          onClick={() => requestDiscard(false)}
-          disabled={discarding}
-          aria-label={t('compose.discard')}
-          title={t('compose.discard')}
-          style={{ background: 'none', border: 'none', color: 'var(--text-tertiary)', cursor: discarding ? 'default' : 'pointer', padding: '4px 6px', display: 'flex', alignItems: 'center' }}
-        >
-          {trashIcon}
-        </button>
+        {!scheduledEdit && (
+          <>
+            <button
+              onClick={() => handleSaveDraft()}
+              disabled={savingDraft}
+              style={{ background: 'none', border: 'none', color: 'var(--text-tertiary)', cursor: savingDraft ? 'default' : 'pointer', fontSize: 12, padding: '4px 8px' }}
+            >
+              {savingDraft ? t('compose.savingDraft') : t('compose.saveDraft')}
+            </button>
+            <button
+              onClick={() => requestDiscard(false)}
+              disabled={discarding}
+              aria-label={t('compose.discard')}
+              title={t('compose.discard')}
+              style={{ background: 'none', border: 'none', color: 'var(--text-tertiary)', cursor: discarding ? 'default' : 'pointer', padding: '4px 6px', display: 'flex', alignItems: 'center' }}
+            >
+              {trashIcon}
+            </button>
+          </>
+        )}
       </div>
 
       {!maximized && (
@@ -2655,10 +3686,10 @@ export default function ComposeModal() {
               {t('compose.emptySubject.cancel')}
             </button>
             <button
-              onClick={() => { setShowEmptySubjectWarn(false); handleSend({ skipSubjectWarn: true }); }}
+              onClick={() => { setShowEmptySubjectWarn(false); continueAfterWarning({ skipSubjectWarn: true }); }}
               style={{ padding: '7px 14px', background: 'var(--accent)', border: 'none', borderRadius: 6, color: 'var(--accent-text)', fontSize: 13, fontWeight: 600, cursor: 'pointer' }}
             >
-              {t('compose.emptySubject.sendAnyway')}
+              {warnSchedules ? t('compose.scheduleSend.scheduleAnyway') : t('compose.emptySubject.sendAnyway')}
             </button>
           </div>
         </div>
@@ -2692,10 +3723,10 @@ export default function ComposeModal() {
               {t('compose.forgottenAttachment.cancel')}
             </button>
             <button
-              onClick={() => { setShowForgottenAttachWarn(false); handleSend({ skipSubjectWarn: true, skipAttachWarn: true }); }}
+              onClick={() => { setShowForgottenAttachWarn(false); continueAfterWarning({ skipSubjectWarn: true, skipAttachWarn: true }); }}
               style={{ padding: '7px 14px', background: 'var(--accent)', border: 'none', borderRadius: 6, color: 'var(--accent-text)', fontSize: 13, fontWeight: 600, cursor: 'pointer' }}
             >
-              {t('compose.forgottenAttachment.sendAnyway')}
+              {warnSchedules ? t('compose.scheduleSend.scheduleAnyway') : t('compose.forgottenAttachment.sendAnyway')}
             </button>
           </div>
         </div>
@@ -2772,6 +3803,7 @@ export default function ComposeModal() {
         </div>
       </>
     )}
+    {scheduleOverlays}
     </>
   );
 }
@@ -2881,6 +3913,16 @@ function Sep() {
   return <span style={{ width: 1, background: 'var(--border-subtle)', margin: '2px 4px', alignSelf: 'stretch' }} />;
 }
 
+function DirectionIcon({ rtl, size }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+      <path d="M19 3h-8a3.5 3.5 0 0 0 0 7h2"/><line x1="13" y1="3" x2="13" y2="14"/><line x1="17" y1="3" x2="17" y2="14"/>
+      <line x1="4" y1="19" x2="20" y2="19"/>
+      {rtl ? <polyline points="7 16 4 19 7 22"/> : <polyline points="17 16 20 19 17 22"/>}
+    </svg>
+  );
+}
+
 function ColorMenuSection({ title, colors, activeColor, onColor, onClear, clearLabel, customColorLabel, noColorLabel, showNoColor, showClear = true }) {
   const customInputRef = useRef(null);
   const customColor = /^#[0-9a-f]{6}$/i.test(activeColor || '') ? activeColor : '#000000';
@@ -2949,7 +3991,87 @@ function ColorMenuSection({ title, colors, activeColor, onColor, onClear, clearL
   );
 }
 
-function RichToolbar({ editor, onAttach, onInsertImage, signatureControl, htmlMode, onToggleHtml, isMobile, aiEnabled, onAiAction, aiPanelOpen }) {
+// The AI's suggestion above the editor, with Apply and Dismiss once it is ready. For "Reply with
+// AI" it also holds the instruction, which stays editable so the reply can be asked for again in
+// other words.
+function ComposeAiPanel({ panel, mobile = false, onInstructionChange, onGenerate, onApply, onClose }) {
+  const { t } = useTranslation();
+  const busy = panel.status === 'reading' || panel.status === 'generating';
+  const buttonBase = mobile
+    ? { fontSize: 13, padding: '8px 18px', borderRadius: 8, cursor: 'pointer', WebkitTapHighlightColor: 'transparent' }
+    : { fontSize: 12, padding: '5px 14px', borderRadius: 6, cursor: 'pointer' };
+  const primary = { ...buttonBase, background: 'var(--accent)', color: 'var(--accent-text)', border: 'none', fontWeight: 500 };
+  const secondary = { ...buttonBase, background: 'none', border: '1px solid var(--border)', color: 'var(--text-secondary)' };
+  const generate = () => { if (!busy) onGenerate(panel.instruction); };
+  const replying = panel.action === 'reply';
+
+  return (
+    <div style={{ borderBottom: '1px solid var(--border-subtle)', background: 'var(--bg-secondary)', padding: mobile ? '10px 16px' : '10px 14px' }}>
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8 }}>
+        <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--accent)' }}>
+          {replying ? t('compose.toolbar.aiReply') : t('compose.toolbar.aiPanelTitle')}
+        </span>
+        <button
+          onClick={onClose}
+          aria-label={t('compose.toolbar.aiDismiss')}
+          style={{ background: 'none', border: 'none', cursor: 'pointer', color: 'var(--text-tertiary)', fontSize: 16, lineHeight: 1, padding: '0 2px' }}
+        >×</button>
+      </div>
+      {replying && (
+        <div style={{ display: 'flex', gap: 8, marginBottom: panel.status === 'input' ? 0 : 8 }}>
+          <input
+            autoFocus
+            value={panel.instruction}
+            onChange={e => onInstructionChange(e.target.value)}
+            onKeyDown={e => { if (e.key === 'Enter' && !e.ctrlKey && !e.metaKey) { e.preventDefault(); generate(); } }}
+            placeholder={t('compose.toolbar.aiReplyPlaceholder')}
+            aria-label={t('compose.toolbar.aiReplyInstruction')}
+            maxLength={MAX_INSTRUCTION_CHARS}
+            style={{
+              flex: 1, minWidth: 0, background: 'var(--bg-tertiary)', border: '1px solid var(--border)',
+              borderRadius: mobile ? 8 : 6, padding: mobile ? '8px 10px' : '5px 8px',
+              color: 'var(--text-primary)', fontSize: mobile ? 16 : 12, outline: 'none',
+            }}
+          />
+          <button onClick={generate} disabled={busy} style={{ ...primary, flexShrink: 0, opacity: busy ? 0.6 : 1, cursor: busy ? 'default' : 'pointer' }}>
+            {panel.status === 'input' ? t('compose.toolbar.aiReplyGenerate') : t('message.aiRegenerate')}
+          </button>
+        </div>
+      )}
+      {/* Always there, so a screen reader announces each status line as it changes. */}
+      <div role="status" aria-live="polite">
+        {panel.status === 'reading' && (
+          <div style={{ fontSize: 12, color: 'var(--text-tertiary)' }}>{t('compose.toolbar.aiReplyReading')}</div>
+        )}
+        {panel.status === 'generating' && !panel.text && (
+          <div style={{ fontSize: 12, color: 'var(--text-tertiary)' }}>{t('compose.toolbar.aiGenerating')}</div>
+        )}
+        {panel.partial && panel.text && panel.status !== 'error' && (
+          <div style={{ fontSize: 11, color: 'var(--text-tertiary)', marginBottom: 6 }}>
+            {panel.partial.tooLong
+              ? t('compose.toolbar.aiReplyPartial')
+              : t('compose.toolbar.aiReplyLeftOut', { count: panel.partial.read })}
+          </div>
+        )}
+      </div>
+      {panel.status === 'error' ? (
+        <div role="alert" style={{ fontSize: 12, color: 'var(--red)' }}>{t('compose.toolbar.aiError', { message: panel.text })}</div>
+      ) : panel.text ? (
+        <div style={{ fontSize: 13, color: 'var(--text-primary)', whiteSpace: 'pre-wrap', maxHeight: 160, overflowY: 'auto', lineHeight: 1.5 }}>
+          {panel.text}
+        </div>
+      ) : null}
+      {panel.status === 'done' && (
+        <div style={{ marginTop: 8, display: 'flex', gap: 8 }}>
+          <button onClick={onApply} style={primary}>{t('compose.toolbar.aiApply')}</button>
+          <button onClick={onClose} style={secondary}>{t('compose.toolbar.aiDismiss')}</button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function RichToolbar({ editor, onAttach, onInsertImage, signatureControl, htmlMode, onToggleHtml, isMobile, aiEnabled, aiReplyEnabled, onAiAction, aiPanelOpen, pluginContext, extraControls }) {
   const { t } = useTranslation();
   const uiScale = useUiScale();
   const savedSelectionRef = useRef(null);
@@ -2971,12 +4093,31 @@ function RichToolbar({ editor, onAttach, onInsertImage, signatureControl, htmlMo
   const emojiPopRef = useRef(null);
   const linkPopRef = useRef(null);
   const linkInputRef = useRef(null);
-  const [showMobileMore, setShowMobileMore] = useState(false);
+  const [showMore, setShowMore] = useState(false);
 
   // Refs on the toolbar rows so we can keep their controls out of the Tab order (#266).
   const desktopBarRef = useRef(null);
   const mobileBarRef = useRef(null);
   const mobileMoreRef = useRef(null);
+  const desktopMoreRef = useRef(null);
+
+  // Measure in visual coordinates so font scaling and translated labels are included.
+  // Layout effect positions the picker before paint; resizing it or the viewport reclamps it.
+  useLayoutEffect(() => {
+    if (!tablePos || !tablePopRef.current) return;
+    const clamp = () => {
+      const popup = tablePopRef.current;
+      const width = popup.getBoundingClientRect().width;
+      const anchor = tableBtnRef.current.getBoundingClientRect();
+      const left = Math.max(4, Math.min(anchor.left, window.innerWidth - width - 4));
+      popup.style.left = `${descale(left, uiScale)}px`;
+    };
+    clamp();
+    const observer = new ResizeObserver(clamp);
+    observer.observe(tablePopRef.current);
+    window.addEventListener('resize', clamp);
+    return () => { observer.disconnect(); window.removeEventListener('resize', clamp); };
+  }, [tablePos, uiScale]);
 
   // Keep every formatting-toolbar control out of the Tab sequence so Tab from the
   // Subject field lands directly in the editor body (#266). Formatting stays reachable
@@ -2984,7 +4125,7 @@ function RichToolbar({ editor, onAttach, onInsertImage, signatureControl, htmlMo
   // each render so conditionally-mounted controls (AI, HTML source, mobile "more") are
   // covered too. The popovers render outside these rows, so their inputs stay focusable.
   useEffect(() => {
-    [desktopBarRef, mobileBarRef, mobileMoreRef].forEach(r =>
+    [desktopBarRef, desktopMoreRef, mobileBarRef, mobileMoreRef].forEach(r =>
       r.current?.querySelectorAll('button, select').forEach(el => { el.tabIndex = -1; })
     );
   });
@@ -3004,7 +4145,7 @@ function RichToolbar({ editor, onAttach, onInsertImage, signatureControl, htmlMo
       if (typeMenuPos && typeMenuBtnRef.current && !typeMenuBtnRef.current.contains(e.target) && typeMenuRef.current && !typeMenuRef.current.contains(e.target)) setTypeMenuPos(null);
       if (emojiPos && emojiBtnRef.current && !emojiBtnRef.current.contains(e.target) && emojiPopRef.current && !emojiPopRef.current.contains(e.target)) setEmojiPos(null);
       if (linkPos && linkBtnRef.current && !linkBtnRef.current.contains(e.target) && linkPopRef.current && !linkPopRef.current.contains(e.target)) setLinkPos(null);
-      if (tablePos && tableBtnRef.current && !tableBtnRef.current.contains(e.target) && tablePopRef.current && !tablePopRef.current.contains(e.target)) setTablePos(null);
+      if (tablePos && !tableBtnRef.current?.contains(e.target) && !tablePopRef.current?.contains(e.target)) setTablePos(null);
       if (aiMenuPos && aiBtnRef.current && !aiBtnRef.current.contains(e.target) && aiMenuRef.current && !aiMenuRef.current.contains(e.target)) setAiMenuPos(null);
     };
     document.addEventListener('mousedown', handler);
@@ -3025,9 +4166,11 @@ function RichToolbar({ editor, onAttach, onInsertImage, signatureControl, htmlMo
       bulletList: ed.isActive('bulletList'),
       orderedList: ed.isActive('orderedList'),
       link: ed.isActive('link'),
-      alignLeft: ed.isActive({ textAlign: 'left' }) || !ed.isActive({ textAlign: 'center' }) && !ed.isActive({ textAlign: 'right' }) && !ed.isActive({ textAlign: 'justify' }),
+      alignLeft: ed.isActive({ textAlign: 'left' }) || !ed.isActive({ dir: 'rtl' }) && !ed.isActive({ textAlign: 'center' }) && !ed.isActive({ textAlign: 'right' }) && !ed.isActive({ textAlign: 'justify' }),
       alignCenter: ed.isActive({ textAlign: 'center' }),
-      alignRight: ed.isActive({ textAlign: 'right' }),
+      alignRight: ed.isActive({ textAlign: 'right' }) || ed.isActive({ dir: 'rtl' }) && !ed.isActive({ textAlign: 'left' }) && !ed.isActive({ textAlign: 'center' }) && !ed.isActive({ textAlign: 'justify' }),
+      directionLtr: ed.isActive({ dir: 'ltr' }),
+      directionRtl: ed.isActive({ dir: 'rtl' }),
       color: ed.getAttributes('textStyle').color,
       backgroundColor: ed.getAttributes('textStyle').backgroundColor,
       fontFamily: ed.getAttributes('textStyle').fontFamily,
@@ -3052,6 +4195,11 @@ function RichToolbar({ editor, onAttach, onInsertImage, signatureControl, htmlMo
     const left = Math.max(4, Math.min(r.left, window.innerWidth - width - 4));
     setTypeMenuPos({ top: r.bottom + 4, left, width });
     setEmojiPos(null); setLinkPos(null); setTablePos(null);
+  };
+  const toggleMore = (e) => {
+    e.preventDefault();
+    setShowMore(m => !m);
+    setTypeMenuPos(null); setEmojiPos(null); setLinkPos(null); setTablePos(null); setAiMenuPos(null);
   };
   const openEmoji = async (e) => {
     e.preventDefault();
@@ -3106,8 +4254,7 @@ function RichToolbar({ editor, onAttach, onInsertImage, signatureControl, htmlMo
     e.preventDefault();
     if (tablePos) { setTablePos(null); return; }
     const r = tableBtnRef.current.getBoundingClientRect();
-    const left = Math.max(4, Math.min(r.left, window.innerWidth - 200));
-    setTablePos({ top: r.bottom + 4, left });
+    setTablePos({ top: r.bottom + 4, left: r.left });
     setTypeMenuPos(null); setEmojiPos(null); setLinkPos(null);
   };
 
@@ -3148,6 +4295,79 @@ function RichToolbar({ editor, onAttach, onInsertImage, signatureControl, htmlMo
     <button key={title} title={title} onMouseDown={onMD} style={{ background: active ? 'var(--bg-hover)' : 'none', border: 'none', borderRadius: 4, padding: '6px 4px', color: active ? 'var(--accent)' : 'var(--text-secondary)', cursor: 'pointer', fontSize: 14, fontWeight: 600, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', flex: 1, WebkitTapHighlightColor: 'transparent' }}>{children}</button>
   );
 
+  const moreMenuButton = (onToggleHtml || aiEnabled || extraControls || pluginContext) && (
+    <div style={{ marginLeft: 'auto', display: 'inline-flex', alignItems: 'center', gap: 2, flexShrink: 0 }}>
+    <Sep />
+    <button type="button" title={t('message.more')} aria-label={t('message.more')}
+      aria-expanded={showMore} onMouseDown={toggleMore}
+      style={{
+        background: showMore ? 'var(--bg-hover)' : htmlMode ? 'var(--accent-dim)' : 'none',
+        border: 'none', borderRadius: 4, padding: isMobile ? '6px 10px' : '3px 6px',
+        cursor: 'pointer', display: 'inline-flex', alignItems: 'center', flexShrink: 0,
+        color: (showMore || htmlMode) ? 'var(--accent)' : 'var(--text-secondary)',
+        fontSize: 18, fontWeight: 300, lineHeight: 1, justifyContent: 'center',
+        WebkitTapHighlightColor: 'transparent',
+      }}>
+      +
+    </button>
+    </div>
+  );
+
+  const tableButton = (
+    <button ref={tableBtnRef} type="button" title={t('compose.toolbar.insertTable')}
+      aria-label={t('compose.toolbar.insertTable')} onMouseDown={openTable}
+      style={{
+        background: tablePos ? 'var(--bg-hover)' : 'none', border: 'none', borderRadius: 4,
+        padding: isMobile ? '6px 10px' : '3px 6px', cursor: 'pointer', display: 'inline-flex', alignItems: 'center',
+        color: tablePos ? 'var(--accent)' : 'var(--text-secondary)',
+      }}>
+      <svg width={isMobile ? 16 : 13} height={isMobile ? 16 : 13} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+        <rect x="3" y="3" width="18" height="18" rx="1"/><line x1="3" y1="9" x2="21" y2="9"/><line x1="3" y1="15" x2="21" y2="15"/><line x1="9" y1="3" x2="9" y2="21"/><line x1="15" y1="3" x2="15" y2="21"/>
+      </svg>
+    </button>
+  );
+
+  const aiButton = aiEnabled && (
+    <button ref={aiBtnRef} type="button" aria-label={t('compose.toolbar.aiAssist')} title={t('compose.toolbar.aiAssist')} onMouseDown={e => {
+      e.preventDefault();
+      if (aiMenuPos) { setAiMenuPos(null); return; }
+      const r = aiBtnRef.current.getBoundingClientRect();
+      const left = Math.max(4, Math.min(r.left, window.innerWidth - 160));
+      setAiMenuPos({ top: r.bottom + 4, left });
+    }} style={{
+      background: (aiMenuPos || aiPanelOpen) ? 'var(--accent-dim)' : 'none', border: 'none', borderRadius: 4,
+      padding: isMobile ? '6px 10px' : '3px 6px', cursor: 'pointer', display: 'inline-flex', alignItems: 'center',
+      color: (aiMenuPos || aiPanelOpen) ? 'var(--accent)' : 'var(--text-secondary)',
+    }}>
+      <svg width={isMobile ? 16 : 13} height={isMobile ? 16 : 13} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
+        <path d="m12 3-1.912 5.813a2 2 0 0 1-1.275 1.275L3 12l5.813 1.912a2 2 0 0 1 1.275 1.275L12 21l1.912-5.813a2 2 0 0 1 1.275-1.275L21 12l-5.813-1.912a2 2 0 0 1-1.275-1.275L12 3Z"/>
+        <path d="M5 3v4M19 17v4M3 5h4M17 19h4"/>
+      </svg>
+    </button>
+  );
+
+  // ============================================================================
+  // Toolbar development: add all new toolbar icons to the showMore submenu below.
+  // Keep the main toolbar compact by placing additional actions in moreControls.
+  // ============================================================================
+  const moreControls = (
+    <>
+      {extraControls}
+      {pluginContext && <PluginSlot name="compose-actions" ctx={{ ...pluginContext, isMobile }} />}
+      {aiButton}
+      {onToggleHtml && (
+        <button type="button" title={htmlMode ? 'Back to rich text' : 'Edit HTML source'}
+          aria-label={htmlMode ? 'Back to rich text' : 'Edit HTML source'}
+          onMouseDown={e => { e.preventDefault(); onToggleHtml(); }} style={{
+            background: htmlMode ? 'var(--accent-dim)' : 'none', border: 'none', borderRadius: 4,
+            padding: isMobile ? '6px 10px' : '3px 6px', cursor: 'pointer', display: 'inline-flex', alignItems: 'center',
+            color: htmlMode ? 'var(--accent)' : 'var(--text-secondary)',
+            fontFamily: 'monospace', fontSize: 11, fontWeight: 600, letterSpacing: '-0.5px',
+          }}>{'</>'}</button>
+      )}
+    </>
+  );
+
   return (
     <>
       {isMobile ? (
@@ -3170,28 +4390,11 @@ function RichToolbar({ editor, onAttach, onInsertImage, signatureControl, htmlMo
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M10 13a5 5 0 007.54.54l3-3a5 5 0 00-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 00-7.54-.54l-3 3a5 5 0 007.07 7.07l1.71-1.71"/></svg>
             </button>
             {signatureControl}
-            {aiEnabled && (
-              <button ref={aiBtnRef} title={t('compose.toolbar.aiAssist')} onMouseDown={e => {
-                e.preventDefault();
-                if (aiMenuPos) { setAiMenuPos(null); return; }
-                const r = aiBtnRef.current.getBoundingClientRect();
-                const left = Math.max(4, Math.min(r.left, window.innerWidth - 160));
-                setAiMenuPos({ top: r.bottom + 4, left });
-              }} style={{
-                background: (aiMenuPos || aiPanelOpen) ? 'var(--accent-dim)' : 'none', border: 'none', borderRadius: 4,
-                padding: '6px 4px', cursor: 'pointer', display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
-                flex: 1, color: (aiMenuPos || aiPanelOpen) ? 'var(--accent)' : 'var(--text-secondary)', WebkitTapHighlightColor: 'transparent',
-              }}>
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
-                  <path d="m12 3-1.912 5.813a2 2 0 0 1-1.275 1.275L3 12l5.813 1.912a2 2 0 0 1 1.275 1.275L12 21l1.912-5.813a2 2 0 0 1 1.275-1.275L21 12l-5.813-1.912a2 2 0 0 1-1.275-1.275L12 3Z"/>
-                  <path d="M5 3v4M19 17v4M3 5h4M17 19h4"/>
-                </svg>
-              </button>
-            )}
-            <button title={t('compose.toolbar.moreFormatting')} onMouseDown={e => { e.preventDefault(); setShowMobileMore(m => !m); }}
-              style={{ background: showMobileMore ? 'var(--bg-hover)' : 'none', border: 'none', borderRadius: 4, padding: '6px 4px', color: showMobileMore ? 'var(--accent)' : 'var(--text-secondary)', cursor: 'pointer', fontSize: 18, fontWeight: 300, lineHeight: 1, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', flex: 1, WebkitTapHighlightColor: 'transparent' }}>+</button>
+            {tableButton}
+            <button title={t('compose.toolbar.moreFormatting')} aria-expanded={showMore} onMouseDown={toggleMore}
+              style={{ background: showMore ? 'var(--bg-hover)' : 'none', border: 'none', borderRadius: 4, padding: '6px 4px', color: showMore ? 'var(--accent)' : 'var(--text-secondary)', cursor: 'pointer', fontSize: 18, fontWeight: 300, lineHeight: 1, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', flex: 1, WebkitTapHighlightColor: 'transparent' }}>+</button>
           </div>
-          {showMobileMore && (
+          {showMore && (
             <div ref={mobileMoreRef} style={{ borderBottom: '1px solid var(--border-subtle)', display: 'flex', alignItems: 'center', padding: '2px 0', flexWrap: 'wrap' }}>
               <button ref={typeMenuBtnRef} title={t('compose.toolbar.typography')} onMouseDown={openTypeMenu}
                 style={{ background: typeMenuPos ? 'var(--bg-hover)' : 'none', border: 'none', borderRadius: 4, padding: '6px 10px', cursor: 'pointer', display: 'inline-flex', flexDirection: 'row', alignItems: 'center', gap: 6, color: typeMenuPos ? 'var(--accent)' : 'var(--text-secondary)', WebkitTapHighlightColor: 'transparent' }}>
@@ -3207,16 +4410,12 @@ function RichToolbar({ editor, onAttach, onInsertImage, signatureControl, htmlMo
               {mtb(es.alignLeft, 'Align left', e => { e.preventDefault(); editor.chain().focus().setTextAlign('left').run(); }, <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="15" y2="12"/><line x1="3" y1="18" x2="18" y2="18"/></svg>)}
               {mtb(es.alignCenter, 'Align center', e => { e.preventDefault(); editor.chain().focus().setTextAlign('center').run(); }, <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><line x1="3" y1="6" x2="21" y2="6"/><line x1="6" y1="12" x2="18" y2="12"/><line x1="4" y1="18" x2="20" y2="18"/></svg>)}
               {mtb(es.alignRight, 'Align right', e => { e.preventDefault(); editor.chain().focus().setTextAlign('right').run(); }, <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><line x1="3" y1="6" x2="21" y2="6"/><line x1="9" y1="12" x2="21" y2="12"/><line x1="6" y1="18" x2="21" y2="18"/></svg>)}
+              {mtb(es.directionLtr, t('compose.toolbar.directionLtr'), e => { e.preventDefault(); editor.chain().focus().setTextDirection('ltr').run(); }, <DirectionIcon size={15} />)}
+              {mtb(es.directionRtl, t('compose.toolbar.directionRtl'), e => { e.preventDefault(); editor.chain().focus().setTextDirection('rtl').run(); }, <DirectionIcon rtl size={15} />)}
               <Sep />
               {mtb(es.bulletList, 'Bullet list', e => { e.preventDefault(); editor.chain().focus().toggleBulletList().run(); }, <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><line x1="9" y1="6" x2="20" y2="6"/><line x1="9" y1="12" x2="20" y2="12"/><line x1="9" y1="18" x2="20" y2="18"/><circle cx="4" cy="6" r="1.5" fill="currentColor" stroke="none"/><circle cx="4" cy="12" r="1.5" fill="currentColor" stroke="none"/><circle cx="4" cy="18" r="1.5" fill="currentColor" stroke="none"/></svg>)}
               {mtb(es.orderedList, 'Numbered list', e => { e.preventDefault(); editor.chain().focus().toggleOrderedList().run(); }, <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><line x1="10" y1="6" x2="21" y2="6"/><line x1="10" y1="12" x2="21" y2="12"/><line x1="10" y1="18" x2="21" y2="18"/><text x="1" y="8" fontSize="7" fill="currentColor" stroke="none" fontFamily="sans-serif">1.</text><text x="1" y="14" fontSize="7" fill="currentColor" stroke="none" fontFamily="sans-serif">2.</text><text x="1" y="20" fontSize="7" fill="currentColor" stroke="none" fontFamily="sans-serif">3.</text></svg>)}
-              {onToggleHtml && (
-                <>
-                  <Sep />
-                  <button title={htmlMode ? 'Back to rich text' : 'Edit HTML source'} onMouseDown={e => { e.preventDefault(); onToggleHtml(); }}
-                    style={{ background: htmlMode ? 'var(--accent-dim)' : 'none', border: 'none', borderRadius: 4, padding: '6px 10px', cursor: 'pointer', display: 'inline-flex', alignItems: 'center', color: htmlMode ? 'var(--accent)' : 'var(--text-secondary)', fontFamily: 'monospace', fontSize: 11, fontWeight: 600, letterSpacing: '-0.5px', WebkitTapHighlightColor: 'transparent' }}>{'</>'}</button>
-                </>
-              )}
+              {moreControls}
             </div>
           )}
         </>
@@ -3259,6 +4458,8 @@ function RichToolbar({ editor, onAttach, onInsertImage, signatureControl, htmlMo
           <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><line x1="3" y1="6" x2="21" y2="6"/><line x1="6" y1="12" x2="18" y2="12"/><line x1="4" y1="18" x2="20" y2="18"/></svg>)}
         {tb(es.alignRight, 'Align right', e => { e.preventDefault(); editor.chain().focus().setTextAlign('right').run(); },
           <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><line x1="3" y1="6" x2="21" y2="6"/><line x1="9" y1="12" x2="21" y2="12"/><line x1="6" y1="18" x2="21" y2="18"/></svg>)}
+        {tb(es.directionLtr, t('compose.toolbar.directionLtr'), e => { e.preventDefault(); editor.chain().focus().setTextDirection('ltr').run(); }, <DirectionIcon size={13} />)}
+        {tb(es.directionRtl, t('compose.toolbar.directionRtl'), e => { e.preventDefault(); editor.chain().focus().setTextDirection('rtl').run(); }, <DirectionIcon rtl size={13} />)}
 
         <Sep />
 
@@ -3288,53 +4489,22 @@ function RichToolbar({ editor, onAttach, onInsertImage, signatureControl, htmlMo
           </button>
         )}
 
-        <button ref={tableBtnRef} title={t('compose.toolbar.insertTable')} onMouseDown={openTable}
-          style={{ background: tablePos ? 'var(--bg-hover)' : 'none', border: 'none', borderRadius: 4, padding: '3px 6px', cursor: 'pointer', display: 'inline-flex', alignItems: 'center', color: 'var(--text-secondary)' }}>
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-            <rect x="3" y="3" width="18" height="18" rx="1"/><line x1="3" y1="9" x2="21" y2="9"/><line x1="3" y1="15" x2="21" y2="15"/><line x1="9" y1="3" x2="9" y2="21"/><line x1="15" y1="3" x2="15" y2="21"/>
-          </svg>
-        </button>
+        {tableButton}
 
         {signatureControl}
 
-        {aiEnabled && (
-          <>
-            <Sep />
-            <button ref={aiBtnRef} title={t('compose.toolbar.aiAssist')} onMouseDown={e => {
-              e.preventDefault();
-              if (aiMenuPos) { setAiMenuPos(null); return; }
-              const r = aiBtnRef.current.getBoundingClientRect();
-              const left = Math.max(4, Math.min(r.left, window.innerWidth - 160));
-              setAiMenuPos({ top: r.bottom + 4, left });
-            }} style={{
-              background: (aiMenuPos || aiPanelOpen) ? 'var(--accent-dim)' : 'none', border: 'none', borderRadius: 4,
-              padding: '3px 6px', cursor: 'pointer', display: 'inline-flex', alignItems: 'center',
-              color: (aiMenuPos || aiPanelOpen) ? 'var(--accent)' : 'var(--text-secondary)',
-            }}>
-              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
-                <path d="m12 3-1.912 5.813a2 2 0 0 1-1.275 1.275L3 12l5.813 1.912a2 2 0 0 1 1.275 1.275L12 21l1.912-5.813a2 2 0 0 1 1.275-1.275L21 12l-5.813-1.912a2 2 0 0 1-1.275-1.275L12 3Z"/>
-                <path d="M5 3v4M19 17v4M3 5h4M17 19h4"/>
-              </svg>
-            </button>
-          </>
-        )}
-
-        {onToggleHtml && (
-          <>
-            <Sep />
-            <button title={htmlMode ? 'Back to rich text' : 'Edit HTML source'} onMouseDown={e => { e.preventDefault(); onToggleHtml(); }}
-              style={{
-                background: htmlMode ? 'var(--accent-dim)' : 'none', border: 'none', borderRadius: 4,
-                padding: '3px 6px', cursor: 'pointer', display: 'inline-flex', alignItems: 'center',
-                color: htmlMode ? 'var(--accent)' : 'var(--text-secondary)',
-                fontFamily: 'monospace', fontSize: 11, fontWeight: 600, letterSpacing: '-0.5px',
-              }}>
-              {'</>'}
-            </button>
-          </>
-        )}
+        {moreMenuButton}
 
       </div>
+      )}
+
+      {!isMobile && showMore && (
+        <div ref={desktopMoreRef} style={{
+          borderBottom: '1px solid var(--border-subtle)', display: 'flex', alignItems: 'center',
+          justifyContent: 'flex-end', padding: '4px 10px', gap: 2, flexWrap: 'wrap',
+        }}>
+          {moreControls}
+        </div>
       )}
 
       {/* Popups — position:fixed so they escape any overflow clipping */}
@@ -3438,12 +4608,13 @@ function RichToolbar({ editor, onAttach, onInsertImage, signatureControl, htmlMo
       {tablePos && (
         <div ref={tablePopRef} style={{
           position: 'fixed', top: descale(tablePos.top, uiScale), left: descale(tablePos.left, uiScale), zIndex: 9900,
+          width: 'max-content', maxWidth: `calc(${100 / uiScale}vw - ${8 / uiScale}px)`, boxSizing: 'border-box',
           background: 'var(--bg-elevated)', border: '1px solid var(--border)',
           borderRadius: 8, padding: '10px 12px', boxShadow: 'var(--shadow-popover)',
           display: 'flex', flexDirection: 'column', gap: 8,
         }}>
           <span style={{ fontSize: 11, color: 'var(--text-tertiary)', fontWeight: 500 }}>{t('compose.toolbar.insertTable')}</span>
-          <div style={{ display: 'flex', gap: 6 }}>
+          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
             {[
               { label: '3×3', rows: 3, cols: 3 },
               { label: '3×4', rows: 3, cols: 4 },
@@ -3479,7 +4650,10 @@ function RichToolbar({ editor, onAttach, onInsertImage, signatureControl, htmlMo
           padding: '4px 0', minWidth: 148,
         }}>
           {[
-            { key: 'draft', label: t('compose.toolbar.aiWriteDraft') },
+            // A reply is written from the conversation, which Write draft does not read.
+            aiReplyEnabled
+              ? { key: 'reply', label: t('compose.toolbar.aiReply') }
+              : { key: 'draft', label: t('compose.toolbar.aiWriteDraft') },
             { key: 'improve', label: t('compose.toolbar.aiImprove') },
             { key: 'shorten', label: t('compose.toolbar.aiShorten') },
             { key: 'grammar', label: t('compose.toolbar.aiFixGrammar') },
@@ -3587,14 +4761,15 @@ function AttachmentChips({ attachments, onRemove, mobile }) {
   );
 }
 
-function ChipInput({ chips, onChipsChange, value, onChange, placeholder, autoFocus, inputStyle, getSuggestions, containerStyle }) {
+function ChipInput({ chips, onChipsChange, value, onChange, placeholder, autoFocus, inputRef: givenInputRef, inputStyle, getSuggestions, containerStyle, onCopies }) {
   const { t } = useTranslation();
   const uiScale = useUiScale();
   const [suggestions, setSuggestions] = useState([]);
   const [suggIdx, setSuggIdx] = useState(-1);
   const debounceRef = useRef(null);
   const wrapperRef = useRef(null);
-  const inputRef = useRef(null);
+  const ownInputRef = useRef(null);
+  const inputRef = givenInputRef ?? ownInputRef;
   const [dropStyle, setDropStyle] = useState(null);
   const [menu, setMenu] = useState(null); // { x, y, index } | null — recipient chip context menu
   const longPressRef = useRef(null);
@@ -3627,10 +4802,71 @@ function ChipInput({ chips, onChipsChange, value, onChange, placeholder, autoFoc
 
   const clearSuggestions = () => { setSuggestions([]); setSuggIdx(-1); setDropStyle(null); };
 
+  // A pasted list ("Ann <ann@x.com>, Bob <bob@x.com>") becomes one chip per address (#806),
+  // and `mailto:` prefixes are stripped automatically.
+  // Cc and Bcc recipients of a `mailto:` go to those fields (see addCopies). Called after this
+  // field's own onChipsChange: in the Cc or Bcc field that sets the chips outright, and would
+  // drop what addCopies queued before it.
+  const routeCopies = ({ cc = [], bcc = [] } = {}) => {
+    if (cc.length || bcc.length) onCopies?.({ cc, bcc });
+  };
+
   const commitInput = () => {
-    const trimmed = value.trim();
-    if (trimmed) { onChipsChange([...chips, trimmed]); onChange(''); }
+    const parsed = parseRecipientList(value);
+    const recipients = parsed.parts;
+    const copied = parsed.cc.length > 0 || parsed.bcc.length > 0;
+    if (recipients.length) onChipsChange([...chips, ...recipients]);
+    routeCopies(parsed);
+    if (recipients.length || copied || (value.trim() && !isUnfinishedMailto(value))) onChange('');
     clearSuggestions();
+  };
+
+  const handlePaste = (event) => {
+    const pastedText = readPastedRecipientText(event.clipboardData);
+    if (!pastedText) return;
+    const input = event.currentTarget;
+    const start = input.selectionStart ?? value.length;
+    const end = input.selectionEnd ?? value.length;
+    const result = applyRecipientPaste({ value, selectionStart: start, selectionEnd: end, pastedText });
+    if (!result) return;
+    event.preventDefault();
+    if (result.kind === 'chips') {
+      onChipsChange([...chips, ...result.recipients]);
+      onChange('');
+      clearSuggestions();
+      routeCopies(result);
+    } else {
+      onChange(result.value);
+      routeCopies(result);
+      if (end < value.length && typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(() => {
+          if (document.activeElement === input) {
+            try { input.setSelectionRange(result.caret, result.caret); } catch { /* intentional */ }
+          }
+        });
+      }
+    }
+  };
+
+  const handleChange = (e) => {
+    const nextValue = e.target.value;
+    const inputType = e.nativeEvent?.inputType;
+    if (inputType === 'insertFromPaste' || inputType === 'insertFromDrop') {
+      const parsed = parseRecipientList(nextValue);
+      if (parsed.parts.length >= 2) {
+        onChipsChange([...chips, ...parsed.parts]);
+        onChange('');
+        clearSuggestions();
+        routeCopies(parsed);
+        return;
+      }
+      if (parsed.strippedMailto) {
+        onChange(parsed.parts[0] || '');
+        routeCopies(parsed);
+        return;
+      }
+    }
+    onChange(nextValue);
   };
 
   const commitSuggestion = (contact) => {
@@ -3652,12 +4888,14 @@ function ChipInput({ chips, onChipsChange, value, onChange, placeholder, autoFoc
       // validation at send time.
       if (e.key === 'Enter' || e.key === 'Tab') {
         e.preventDefault();
+        const parsed = parseChips(value);
         if (suggIdx >= 0) commitSuggestion(suggestions[suggIdx]);
-        else if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value.trim())) commitInput();
+        else if (parsed.length > 1 || (parsed.length === 1 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(parsed[0]))) commitInput();
         else commitSuggestion(suggestions[0]);
         return;
       }
     }
+    if (e.key === ',' && endsInsideRecipient(value)) return; // part of a quoted name, typed as is
     if (e.key === ',' || e.key === 'Enter' || e.key === 'Tab') {
       if (value.trim()) { e.preventDefault(); commitInput(); }
     } else if (e.key === 'Backspace' && !value && chips.length) {
@@ -3676,8 +4914,10 @@ function ChipInput({ chips, onChipsChange, value, onChange, placeholder, autoFoc
   const startEdit = (i) => {
     const chipText = chips[i];
     const rest = chips.filter((_, j) => j !== i);
-    const pending = value.trim();
-    onChipsChange(pending ? [...rest, pending] : rest);
+    const pendingParse = parseRecipientList(value);
+    const pending = pendingParse.parts;
+    onChipsChange(pending.length ? [...rest, ...pending] : rest);
+    routeCopies(pendingParse);
     onChange(chipText);
     clearSuggestions();
     setMenu(null);
@@ -3743,9 +4983,10 @@ function ChipInput({ chips, onChipsChange, value, onChange, placeholder, autoFoc
         ref={inputRef}
         type="text"
         value={value}
-        onChange={e => onChange(e.target.value)}
+        onChange={handleChange}
         onKeyDown={handleKeyDown}
         onBlur={commitInput}
+        onPaste={handlePaste}
         placeholder={chips.length ? '' : placeholder}
         autoFocus={autoFocus}
         style={{ ...inputStyle, flex: '1 1 80px', minWidth: 80 }}

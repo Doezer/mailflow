@@ -3,22 +3,38 @@ package sh.mailflow.app;
 import android.content.ActivityNotFoundException;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.PackageInfo;
 import android.net.Uri;
+import android.net.http.SslError;
+import android.webkit.ClientCertRequest;
+import android.webkit.SslErrorHandler;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
 import android.webkit.WebView;
 import com.getcapacitor.Bridge;
+import androidx.webkit.WebViewCompat;
 import com.getcapacitor.BridgeWebViewClient;
 
 public class MailFlowWebViewClient extends BridgeWebViewClient {
-    private static final String FALLBACK_URL = "file:///android_asset/public/host-unavailable.html";
+    // Served by Capacitor's local server, not from file://: its "Change host" button needs the
+    // Capacitor bridge, which a file:// page does not get.
+    private static final String FALLBACK_PATH = "/host-unavailable.html";
+    static final String REASON_CERTIFICATE = "certificate";
+    static final String REASON_WEBVIEW = "webview";
+    // The web app is built with Vite's default target, 'baseline-widely-available' (Chrome 111
+    // in Vite 8). An older WebView fails on its syntax and shows a blank page (#776).
+    static final int MIN_WEBVIEW_MAJOR = 111;
+    private final Bridge bridge;
     private final Context context;
+    private final MainActivity activity;
     private boolean loadingFallback = false;
 
-    public MailFlowWebViewClient(Bridge bridge, Context context) {
+    public MailFlowWebViewClient(Bridge bridge, MainActivity activity) {
         super(bridge);
-        this.context = context.getApplicationContext();
+        this.bridge = bridge;
+        this.context = activity.getApplicationContext();
+        this.activity = activity;
     }
 
     @Override
@@ -27,7 +43,12 @@ public class MailFlowWebViewClient extends BridgeWebViewClient {
         if (request == null || uri == null) return super.shouldOverrideUrlLoading(view, request);
 
         String url = uri.toString();
-        if (isConfiguredHost(url) || FALLBACK_URL.equals(url)) return false;
+        if (request.isForMainFrame() && openOidcLogin(view, url)) return true;
+        if (request.isForMainFrame() && isConfiguredHost(url) && isWebViewTooOld(context)) {
+            loadFallback(view, REASON_WEBVIEW);
+            return true;
+        }
+        if (isConfiguredHost(url) || isAppPage(url)) return false;
         if (!request.isForMainFrame()) return isWebUrl(uri);
         if (openExternallyIfNeeded(url)) return true;
 
@@ -36,12 +57,22 @@ public class MailFlowWebViewClient extends BridgeWebViewClient {
 
     @Override
     public boolean shouldOverrideUrlLoading(WebView view, String url) {
-        if (isConfiguredHost(url) || FALLBACK_URL.equals(url)) return false;
+        if (openOidcLogin(view, url)) return true;
+        if (isConfiguredHost(url) && isWebViewTooOld(context)) {
+            loadFallback(view, REASON_WEBVIEW);
+            return true;
+        }
+        if (isConfiguredHost(url) || isAppPage(url)) return false;
         if (openExternallyIfNeeded(url)) {
             return true;
         }
 
         return super.shouldOverrideUrlLoading(view, url);
+    }
+
+    @Override
+    public void onReceivedClientCertRequest(WebView view, ClientCertRequest request) {
+        MailFlowClientCertificate.handle(activity, request, MailFlowNativePlugin.getSavedHost(context));
     }
 
     @Override
@@ -55,11 +86,22 @@ public class MailFlowWebViewClient extends BridgeWebViewClient {
         }
     }
 
+    // The default cancels silently, which left a host with an untrusted certificate on a blank
+    // screen (#776). Still cancelled, but the host's own failures now say why.
+    @Override
+    public void onReceivedSslError(WebView view, SslErrorHandler handler, SslError error) {
+        handler.cancel();
+        if (error != null && isConfiguredHost(error.getUrl())) {
+            loadFallback(view, REASON_CERTIFICATE);
+        }
+    }
+
     @Override
     public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
         super.onReceivedError(view, request, error);
 
         if (request.isForMainFrame() && isConfiguredHost(request.getUrl().toString())) {
+            MailFlowClientCertificate.forgetDecline(context);
             loadFallback(view);
         }
     }
@@ -68,12 +110,12 @@ public class MailFlowWebViewClient extends BridgeWebViewClient {
     public void onPageFinished(WebView view, String url) {
         super.onPageFinished(view, url);
 
-        if (FALLBACK_URL.equals(url)) return;
+        if (isFallback(url)) return;
         loadingFallback = false;
 
         if (!isConfiguredHost(url)) return;
 
-        MailFlowNativePlugin.injectCapacitorCompat(view);
+        MailFlowNativePlugin.injectCapacitorCompat(view, MailFlowNativePlugin.getSavedHost(context));
         MailFlowNativePlugin.injectPendingActions(view, context);
 
         view.evaluateJavascript("(document.body ? document.body.innerText : '')", (text) -> {
@@ -84,9 +126,26 @@ public class MailFlowWebViewClient extends BridgeWebViewClient {
         });
     }
 
+    private boolean openOidcLogin(WebView view, String url) {
+        String host = MailFlowNativePlugin.getSavedHost(context);
+        if (!MailFlowOidcLogin.isStartUrl(host, url)) return false;
+        MailFlowOidcLogin.open(activity, view, host, url);
+        return true;
+    }
+
     private boolean isConfiguredHost(String url) {
         String host = MailFlowNativePlugin.getSavedHost(context);
         return host != null && NativeSecurity.isSameOrigin(host, url);
+    }
+
+    // The app's own pages (setup, host unavailable), on Capacitor's local server.
+    private boolean isAppPage(String url) {
+        String local = bridge.getLocalUrl();
+        return local != null && url != null && NativeSecurity.isSameOrigin(local, url);
+    }
+
+    private boolean isFallback(String url) {
+        return isAppPage(url) && FALLBACK_PATH.equals(Uri.parse(url).getPath());
     }
 
     private boolean isWebUrl(Uri uri) {
@@ -95,7 +154,7 @@ public class MailFlowWebViewClient extends BridgeWebViewClient {
     }
 
     private boolean openExternallyIfNeeded(String url) {
-        if (url == null || url.trim().isEmpty() || isConfiguredHost(url) || FALLBACK_URL.equals(url)) {
+        if (url == null || url.trim().isEmpty() || isConfiguredHost(url) || isAppPage(url)) {
             return false;
         }
 
@@ -118,8 +177,30 @@ public class MailFlowWebViewClient extends BridgeWebViewClient {
     }
 
     private void loadFallback(WebView view) {
+        loadFallback(view, null);
+    }
+
+    void loadFallback(WebView view, String reason) {
         if (loadingFallback) return;
         loadingFallback = true;
-        view.post(() -> view.loadUrl(FALLBACK_URL));
+        String query = reason == null ? "" : "?reason=" + reason;
+        view.post(() -> view.loadUrl(bridge.getLocalUrl() + FALLBACK_PATH + query));
+    }
+
+    static boolean isWebViewTooOld(Context context) {
+        try {
+            PackageInfo webView = WebViewCompat.getCurrentWebViewPackage(context);
+            return webView != null && isOlderThanSupported(webView.versionName);
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    // "83.0.4103.106" -> too old. Anything unparseable is given the benefit of the doubt.
+    static boolean isOlderThanSupported(String versionName) {
+        if (versionName == null) return false;
+        String major = versionName.split("\\.", 2)[0].trim();
+        if (!major.matches("\\d{1,4}")) return false;
+        return Integer.parseInt(major) < MIN_WEBVIEW_MAJOR;
     }
 }

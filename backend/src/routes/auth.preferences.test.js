@@ -23,12 +23,12 @@ vi.mock('../services/authLimiter.js', () => ({
   authLimiterConfig: { maxRequests: 10, windowMs: 900000 },
 }));
 vi.mock('../services/authEvents.js', () => ({ logAuthEvent: vi.fn() }));
-vi.mock('../services/mailer.js', () => ({ sendSystemEmail: vi.fn() }));
+vi.mock('../services/mailer.js', () => ({ sendSystemEmail: vi.fn(), SystemEmailNotConfigured: class SystemEmailNotConfigured extends Error {} }));
 vi.mock('./oidc.js', () => ({ buildEndSessionUrl: vi.fn() }));
 vi.mock('../services/categorizer.js', () => ({
   invalidateGlobalCategorizationCache: vi.fn(),
 }));
-vi.mock('../services/redis.js', () => ({ redisClient: {} }));
+vi.mock('../services/kvStore.js', () => ({ kv: {} }));
 vi.mock('../services/rateLimiter.js', () => ({
   consume: vi.fn(),
   reset: vi.fn(),
@@ -187,6 +187,26 @@ describe('PATCH /auth/preferences autoOpenReplyDrafts', () => {
   });
 });
 
+describe('PATCH /auth/preferences autosaveDrafts (#810)', () => {
+  for (const value of [true, false]) it(`persists explicit ${value}`, async () => {
+    const res = { status: vi.fn().mockReturnThis(), json: vi.fn() };
+    await patchPreferences({ session: { userId: 'user-1' }, body: { autosaveDrafts: value } }, res);
+    expect(query.mock.calls[0][0]).toContain("jsonb_build_object('autosaveDrafts', $51::boolean)");
+    expect(query.mock.calls[0][1][50]).toBe(value);
+  });
+  it('leaves it alone when not sent', async () => {
+    const res = { status: vi.fn().mockReturnThis(), json: vi.fn() };
+    await patchPreferences({ session: { userId: 'user-1' }, body: { theme: 'dark' } }, res);
+    expect(query.mock.calls[0][1][50]).toBeNull();
+  });
+  it.each(['false', 0, null])('rejects %p without a write', async (value) => {
+    const res = { status: vi.fn().mockReturnThis(), json: vi.fn() };
+    await patchPreferences({ session: { userId: 'user-1' }, body: { autosaveDrafts: value } }, res);
+    expect(res.status).toHaveBeenCalledWith(400);
+    expect(query).not.toHaveBeenCalled();
+  });
+});
+
 describe('PATCH /auth/preferences afterRemove (#572)', () => {
   it.each(['next', 'previous', 'list'])('stores %s', async (value) => {
     const res = { status: vi.fn().mockReturnThis(), json: vi.fn() };
@@ -199,5 +219,108 @@ describe('PATCH /auth/preferences afterRemove (#572)', () => {
     const res = { status: vi.fn().mockReturnThis(), json: vi.fn() };
     await patchPreferences({ session: { userId: 'user-1' }, body: { afterRemove: value } }, res);
     expect(query.mock.calls[0][1][45]).toBeNull();
+  });
+});
+
+describe('PATCH /auth/preferences darkEmailBodies (#228)', () => {
+  for (const value of [true, false]) it(`persists explicit ${value}`, async () => {
+    const res = { status: vi.fn().mockReturnThis(), json: vi.fn() };
+    await patchPreferences({ session: { userId: 'user-1' }, body: { darkEmailBodies: value } }, res);
+    expect(query.mock.calls[0][0]).toContain("jsonb_build_object('darkEmailBodies', $47::boolean)");
+    expect(query.mock.calls[0][1][46]).toBe(value);
+  });
+  it('rejects a nonboolean without a write', async () => {
+    const res = { status: vi.fn().mockReturnThis(), json: vi.fn() };
+    await patchPreferences({ session: { userId: 'user-1' }, body: { darkEmailBodies: 'yes' } }, res);
+    expect(res.status).toHaveBeenCalledWith(400);
+    expect(query).not.toHaveBeenCalled();
+  });
+});
+
+describe('PATCH /auth/preferences listSort', () => {
+  const res = () => ({ status: vi.fn().mockReturnThis(), json: vi.fn() });
+  const account = '22222222-2222-4222-8222-222222222222';
+
+  it('stores each folder\'s order and leaves out folders at the default', async () => {
+    const listSort = {
+      [`${account}:Archive`]: { sort: 'from', dir: 'asc', starredFirst: false },
+      'all:INBOX': { sort: 'date', dir: 'desc', starredFirst: true },
+      [`${account}:INBOX`]: { sort: 'date', dir: 'desc', starredFirst: false },
+    };
+    await patchPreferences({ session: { userId: 'user-1' }, body: { listSort } }, res());
+
+    const [sql, params] = query.mock.calls[0];
+    expect(sql).toContain("jsonb_build_object('listSort', $48::jsonb)");
+    expect(JSON.parse(params[47])).toEqual({
+      [`${account}:Archive`]: { sort: 'from', dir: 'asc', starredFirst: false },
+      'all:INBOX': { sort: 'date', dir: 'desc', starredFirst: true },
+    });
+  });
+
+  it('leaves listSort alone when it is not sent', async () => {
+    await patchPreferences({ session: { userId: 'user-1' }, body: { pageSize: '50' } }, res());
+    expect(query.mock.calls[0][1][47]).toBeNull();
+  });
+
+  for (const [name, listSort] of [
+    ['an array', []],
+    ['an unknown order', { 'all:INBOX': { sort: 'size' } }],
+    ['an unknown direction', { 'all:INBOX': { sort: 'from', dir: 'up' } }],
+    ['a key without an account', { INBOX: { sort: 'from' } }],
+    ['a non-boolean starredFirst', { 'all:INBOX': { starredFirst: 'yes' } }],
+  ]) {
+    it(`refuses ${name}`, async () => {
+      const r = res();
+      await patchPreferences({ session: { userId: 'user-1' }, body: { listSort } }, r);
+      expect(r.status).toHaveBeenCalledWith(400);
+      expect(query).not.toHaveBeenCalled();
+    });
+  }
+});
+
+describe('PATCH /auth/preferences timeFormat (#758)', () => {
+  const res = () => ({ status: vi.fn().mockReturnThis(), json: vi.fn() });
+
+  for (const value of ['auto', '12', '24']) {
+    it(`stores ${value}`, async () => {
+      await patchPreferences({ session: { userId: 'user-1' }, body: { timeFormat: value } }, res());
+      const [sql, params] = query.mock.calls[0];
+      expect(sql).toContain("jsonb_build_object('timeFormat', $49::text)");
+      expect(params[48]).toBe(value);
+    });
+  }
+
+  it('ignores an unknown value rather than persisting it', async () => {
+    await patchPreferences({ session: { userId: 'user-1' }, body: { timeFormat: '13' } }, res());
+    expect(query.mock.calls[0][1][48]).toBeNull();
+  });
+
+  it('leaves timeFormat alone when it is not sent', async () => {
+    await patchPreferences({ session: { userId: 'user-1' }, body: { pageSize: '50' } }, res());
+    expect(query.mock.calls[0][1][48]).toBeNull();
+  });
+});
+
+describe('PATCH /auth/preferences undoSendSeconds (#769)', () => {
+  const res = () => ({ status: vi.fn().mockReturnThis(), json: vi.fn() });
+
+  for (const value of [0, 5, 10, 20, 30]) {
+    it(`stores ${value}`, async () => {
+      await patchPreferences({ session: { userId: 'user-1' }, body: { undoSendSeconds: value } }, res());
+      const [sql, params] = query.mock.calls[0];
+      expect(sql).toContain("jsonb_build_object('undoSendSeconds', $52::text)");
+      // 0 (Off) is a real value, not an absence: it must arrive as '0', not null.
+      expect(params[51]).toBe(String(value));
+    });
+  }
+
+  it('ignores an unknown value rather than persisting it', async () => {
+    await patchPreferences({ session: { userId: 'user-1' }, body: { undoSendSeconds: 7 } }, res());
+    expect(query.mock.calls[0][1][51]).toBeNull();
+  });
+
+  it('leaves undoSendSeconds alone when it is not sent', async () => {
+    await patchPreferences({ session: { userId: 'user-1' }, body: { pageSize: '50' } }, res());
+    expect(query.mock.calls[0][1][51]).toBeNull();
   });
 });

@@ -15,7 +15,9 @@ registerHooks({
   load(url, context, nextLoad) {
     if (url.endsWith('react-i18next/dist/es/index.js') || url.endsWith('/react-i18next')) {
       return { format: 'module', shortCircuit: true, source: [
-        'export const useTranslation = () => ({ t: (k) => k, i18n: { language: "en", changeLanguage: () => {} } });',
+        // Keys stand in for text. The one string that wraps another (the AI panel's error) shows
+        // what it wraps, so a test can tell which error it is.
+        'export const useTranslation = () => ({ t: (k, o) => (o?.message ? `${k} ${o.message}` : k), i18n: { language: "en", changeLanguage: () => {} } });',
         'export const initReactI18next = { type: "3rdParty", init: () => {} };',
         'export const Trans = ({ children }) => children ?? null;',
         'export const I18nextProvider = ({ children }) => children ?? null;',
@@ -131,6 +133,45 @@ describe('reopening a draft saved by another client', () => {
     assert.equal(saved[0].existingUid, 7);
     assert.equal(saved[0].existingFolder, 'Drafts');
     assert.match(saved[0].body, /Thanks\./);
+  });
+});
+
+// #810: autosave can be turned off. The timer and the tab-hidden save share one path, so the tab
+// asks for both. Save draft still saves, and turning it back on applies to the open message.
+describe('with autosave turned off', () => {
+  let close;
+  before(async () => {
+    useStore.setState({ autosaveDrafts: false });
+    close = await openDraft({ plaintextEmail: false, body: GMAIL_DRAFT });
+  });
+  after(async () => { await close(); useStore.setState({ autosaveDrafts: true }); });
+
+  test('an edit is not saved when the tab is hidden', async () => {
+    const editor = document.querySelector('.ProseMirror').editor;
+    await React.act(async () => { editor.commands.insertContent(' Not yet.'); });
+    await hideTab();
+    assert.equal(saved.length, 0);
+  });
+
+  test('Save draft still saves', async () => {
+    const button = [...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'compose.saveDraft');
+    assert.ok(button, 'the Save draft button is shown');
+    await React.act(async () => { button.click(); });
+    await React.act(async () => {});
+    assert.equal(saved.length, 1);
+    assert.match(saved[0].body, /Not yet\./);
+  });
+
+  test('turned back on, the open message saves its next edit', async () => {
+    saved.length = 0;
+    const editor = document.querySelector('.ProseMirror').editor;
+    await React.act(async () => { editor.commands.insertContent(' Now.'); });
+    await hideTab();
+    assert.equal(saved.length, 0, 'precondition: still off');
+    await React.act(async () => { useStore.setState({ autosaveDrafts: true }); });
+    await hideTab();
+    assert.equal(saved.length, 1);
+    assert.match(saved[0].body, /Now\./);
   });
 });
 
@@ -293,6 +334,98 @@ describe('automatic Cc and Bcc (#491)', () => {
     api.post = async (path, body) => { posted.push({ path, body }); return { sentFolder: 'Sent' }; };
   });
   after(() => { api.post = realPost; });
+
+  for (const label of ['compose.to', 'compose.cc', 'compose.bcc']) {
+    for (const method of ['paste', 'enter']) {
+      test(`${label} splits comma-separated recipients on ${method}`, async () => {
+        const existing = 'existing@example.invalid';
+        const close = await mountCompose({ to: [existing], cc: [existing], bcc: [existing] }, { accounts: [account('A')] });
+        try {
+          const input = rowOf(label).querySelector('input');
+          const text = 'Doug Coffin <doug@test.ca>, Megan Coffin <megan@test.ca>';
+          if (method === 'enter') {
+            await addChip(label, text);
+          } else {
+            await React.act(async () => {
+              const event = new window.Event('paste', { bubbles: true, cancelable: true });
+              Object.defineProperty(event, 'clipboardData', { value: { getData: () => text } });
+              input.dispatchEvent(event);
+              assert.equal(event.defaultPrevented, true);
+            });
+          }
+          assert.deepEqual(chips(label), [existing, 'Doug Coffin <doug@test.ca>', 'Megan Coffin <megan@test.ca>']);
+          assert.equal(input.value, '');
+        } finally { await close(); }
+      });
+    }
+  }
+
+  test('pasting a list preserves quoted commas and replaces only the selected input text', async () => {
+    const close = await mountCompose({}, { accounts: [account('A')] });
+    try {
+      const input = rowOf('compose.to').querySelector('input');
+      await typeInto(input, 'First <first@test.ca>, replace, Last <last@test.ca>');
+      input.setSelectionRange(input.value.indexOf('replace'), input.value.indexOf('replace') + 7);
+      await React.act(async () => {
+        const event = new window.Event('paste', { bubbles: true, cancelable: true });
+        Object.defineProperty(event, 'clipboardData', { value: { getData: () => '"Coffin, Doug" <doug@test.ca>, Megan <megan@test.ca>' } });
+        input.dispatchEvent(event);
+      });
+      assert.deepEqual(chips('compose.to'), ['First <first@test.ca>', '"Coffin, Doug" <doug@test.ca>', 'Megan <megan@test.ca>', 'Last <last@test.ca>']);
+      assert.equal(input.value, '');
+    } finally { await close(); }
+  });
+
+  // A mailto: link names Cc and Bcc recipients too. They go to those fields, opened if hidden: in
+  // the field pasted into, a Bcc address would be shown to everyone, and dropped it was lost.
+  test('a pasted mailto: puts its cc and bcc in those fields, opening them, and sends them', async () => {
+    const close = await mountCompose({}, { accounts: [account('A')] });
+    try {
+      assert.equal([...document.querySelectorAll('span')].some(s => s.textContent === 'compose.cc'), false, 'Cc starts hidden');
+      const input = rowOf('compose.to').querySelector('input');
+      await React.act(async () => {
+        const event = new window.Event('paste', { bubbles: true, cancelable: true });
+        Object.defineProperty(event, 'clipboardData', { value: { getData: () => 'mailto:ann@example.invalid?cc=bob@example.invalid,Carol%20%3Ccarol@example.invalid%3E&bcc=dave+tag@example.invalid&subject=Hi' } });
+        input.dispatchEvent(event);
+        assert.equal(event.defaultPrevented, true);
+      });
+      assert.equal(input.value, 'ann@example.invalid');
+      assert.deepEqual(chips('compose.cc'), ['bob@example.invalid', 'Carol <carol@example.invalid>']);
+      assert.deepEqual(chips('compose.bcc'), ['dave+tag@example.invalid']);
+      await typeSubject('Hi');
+      const sent = await send();
+      assert.ok(sent, 'the message was sent');
+      assert.deepEqual(sent.to, ['ann@example.invalid']);
+      assert.deepEqual(sent.cc, ['bob@example.invalid', 'Carol <carol@example.invalid>']);
+      assert.deepEqual(sent.bcc, ['dave+tag@example.invalid']);
+    } finally { await close(); }
+  });
+
+  test('a mailto: cc already in Cc is not added twice, and one pasted into Cc goes there once', async () => {
+    const close = await mountCompose({ cc: ['Bob@Example.invalid'] }, { accounts: [account('A')] });
+    try {
+      const input = rowOf('compose.cc').querySelector('input');
+      await React.act(async () => {
+        const event = new window.Event('paste', { bubbles: true, cancelable: true });
+        Object.defineProperty(event, 'clipboardData', { value: { getData: () => 'mailto:x@example.invalid, mailto:y@example.invalid?cc=bob@example.invalid,zed@example.invalid' } });
+        input.dispatchEvent(event);
+      });
+      assert.deepEqual(chips('compose.cc'), ['Bob@Example.invalid', 'x@example.invalid', 'y@example.invalid', 'zed@example.invalid']);
+    } finally { await close(); }
+  });
+
+  test('a mailto: still typed in To when sending sends its cc and bcc too', async () => {
+    const close = await mountCompose({}, { accounts: [account('A')] });
+    try {
+      await typeInto(rowOf('compose.to').querySelector('input'), 'mailto:ann@example.invalid?cc=bob@example.invalid&bcc=dave@example.invalid');
+      await typeSubject('Hi');
+      const sent = await send();
+      assert.ok(sent, 'the message was sent');
+      assert.deepEqual(sent.to, ['ann@example.invalid']);
+      assert.deepEqual(sent.cc, ['bob@example.invalid']);
+      assert.deepEqual(sent.bcc, ['dave@example.invalid']);
+    } finally { await close(); }
+  });
 
   test('a new message shows the account\'s automatic Bcc in a visible Bcc row', async () => {
     const close = await mountCompose({}, { accounts: [account('A', { bcc: [ME] })] });
@@ -707,6 +840,29 @@ describe('automatic Cc and Bcc (#491)', () => {
     } finally { await close(); }
   });
 
+  test('sent Reply -> Reply All -> Reply retains external To and only toggles extras', async () => {
+    const { openReplyFromMessage } = await import('../utils/composeFromMessage.js');
+    const owner = account('A');
+    owner.email_address = 'owner@example.test';
+    const to = [{ email: 'first@example.test' }, { email: 'second@example.test' }];
+    const cc = [{ email: 'extra@example.test' }];
+    let data;
+    await openReplyFromMessage({ account_id: 'A', from_email: owner.email_address, reply_to: [{ email: owner.email_address }], to_addresses: to, cc_addresses: cc }, {
+      accounts: [owner], openCompose: p => { data = p; }, getMessageBody: async () => null,
+    });
+    const close = await mountCompose(data, { accounts: [owner] });
+    try {
+      assert.deepEqual(chips('compose.to'), to.map(a => a.email));
+      assert.deepEqual(chips('compose.cc') ?? [], []);
+      await switchReplyType('compose.replyAll');
+      assert.deepEqual(chips('compose.to'), to.map(a => a.email));
+      assert.deepEqual(chips('compose.cc'), cc.map(a => a.email));
+      await switchReplyType('compose.reply');
+      assert.deepEqual(chips('compose.to'), to.map(a => a.email));
+      assert.deepEqual(chips('compose.cc') ?? [], []);
+    } finally { await close(); }
+  });
+
   test('Reply to Reply All keeps the automatic Cc and leaves no address in both Cc and Bcc', async () => {
     const close = await mountCompose(reply(THREAD), { accounts: [account('A', BOTH_LISTS)] });
     try {
@@ -794,6 +950,85 @@ describe('automatic Cc and Bcc (#491)', () => {
       assert.deepEqual(chips('compose.bcc'), ['u@example.invalid', ME]);
       await hideTab();
       assert.equal(saved.length, 0);
+    } finally { await close(); }
+  });
+});
+
+describe('opening Cc and Bcc', () => {
+  const account = (id, extra = {}) => ({ id, enabled: true, email_address: `${id}@example.invalid`, name: id, color: '#fff', ...extra });
+
+  async function mountCompose(composeData, accounts) {
+    useStore.setState({ plaintextEmail: false, accounts, selectedAccountId: accounts[0]?.id ?? null, defaultSender: '', composing: false, composeData: null, prepareComposeSwitch: null });
+    useStore.getState().openCompose(composeData);
+    const root = createRoot(document.getElementById('root'));
+    await React.act(async () => { root.render(React.createElement(ComposeModal)); });
+    await React.act(async () => {});
+    return () => React.act(async () => root.unmount());
+  }
+  const rowOf = (label) => [...document.querySelectorAll('span')].find(s => s.textContent === label)?.parentElement ?? null;
+  const inputOf = (label) => rowOf(label)?.querySelector('input') ?? null;
+  // The row the cursor is in, by its label. A failed assert.equal on DOM elements prints them
+  // in full, which for a jsdom node is the whole document and React tree.
+  const cursorIn = () => ['compose.to', 'compose.cc', 'compose.bcc'].find(label => inputOf(label) === document.activeElement)
+    ?? document.activeElement?.tagName;
+  const button = (label) => [...document.querySelectorAll('button')].find(b => b.textContent === label);
+  // Returns where the cursor was when the click's handlers returned, before act runs the work
+  // React queued: iOS raises the keyboard only for focus given while it is handling the tap.
+  const click = async (el) => {
+    let cursorDuringClick;
+    await React.act(async () => {
+      el.dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
+      cursorDuringClick = cursorIn();
+    });
+    return cursorDuringClick;
+  };
+
+  test('the Cc and Bcc buttons open their row with the cursor in it', async () => {
+    const close = await mountCompose({}, [account('A')]);
+    try {
+      assert.equal(cursorIn(), 'compose.to', 'a new message starts in To');
+      assert.equal(await click(button('compose.cc')), 'compose.cc', 'focused during the click');
+      assert.equal(cursorIn(), 'compose.cc');
+      assert.equal(await click(button('compose.bcc')), 'compose.bcc', 'focused during the click');
+      assert.equal(cursorIn(), 'compose.bcc');
+    } finally { await close(); }
+  });
+
+  test('on a phone, Cc and Bcc picked from the menu open with the cursor in them', async () => {
+    const width = window.innerWidth;
+    Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: 375 });
+    const close = await mountCompose({}, [account('A')]);
+    // The phone layout puts Cc and Bcc in a menu behind the chevron at the end of the To row.
+    const chevron = () => [...rowOf('compose.to').children].find(el => el.tagName === 'BUTTON');
+    try {
+      assert.ok(chevron(), 'the phone layout is rendered');
+      await click(chevron());
+      assert.equal(await click(button('compose.cc')), 'compose.cc', 'focused during the tap');
+      assert.equal(cursorIn(), 'compose.cc');
+      await click(chevron());
+      assert.equal(await click(button('compose.bcc')), 'compose.bcc', 'focused during the tap');
+      assert.equal(cursorIn(), 'compose.bcc');
+    } finally {
+      await close();
+      Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: width });
+    }
+  });
+
+  test('a row the account opens by itself leaves the cursor where it is', async () => {
+    // Opened before the accounts load: the account's automatic Bcc row appears when they
+    // arrive, which can be while the user is already typing.
+    const close = await mountCompose({ accountId: 'late', aliasId: 'al1' }, []);
+    try {
+      await click(button('compose.cc'));
+      assert.equal(cursorIn(), 'compose.cc');
+      await React.act(async () => {
+        useStore.setState({ accounts: [account('late', {
+          auto_bcc_addresses: ['me@example.invalid'],
+          aliases: [{ id: 'al1', email: 'alias@example.invalid', name: 'Alias' }],
+        })] });
+      });
+      assert.ok(inputOf('compose.bcc'), 'the automatic Bcc row opened');
+      assert.equal(cursorIn(), 'compose.cc', 'and the cursor stayed in Cc');
     } finally { await close(); }
   });
 });
@@ -889,6 +1124,47 @@ describe('undo send', () => {
   });
 });
 
+describe('undo send off (#769)', () => {
+  // Off (0) sends straight away: the server answers delivered, not pending, so no Undo
+  // toast appears and the sent confirmation is the only notification.
+  const Host = () => (useStore(s => s.composing) ? React.createElement(ComposeModal) : null);
+  const posted = [];
+  const deleted = [];
+  let unmount;
+  before(async () => {
+    useStore.setState({
+      plaintextEmail: false, composing: false, composeData: null, prepareComposeSwitch: null,
+      notifications: [], undoSendSeconds: 0,
+      accounts: [{ id: 'acct', enabled: true, email_address: 'me@example.invalid', name: 'Me', color: '#fff' }],
+    });
+    api.post = async (path, payload) => {
+      posted.push({ path, payload });
+      return { ok: true, messageId: 'm1' };
+    };
+    api.deleteDraft = async (...args) => { deleted.push(args); return { ok: true }; };
+    useStore.getState().openCompose({
+      accountId: 'acct', draftUid: 11, draftFolder: 'Drafts',
+      to: ['Bob <bob@example.invalid>'], cc: [], subject: 'Quick note', body: '<p>Hi.</p>',
+    });
+    const root = createRoot(document.getElementById('root'));
+    await React.act(async () => { root.render(React.createElement(Host)); });
+    await React.act(async () => {});
+    unmount = () => React.act(async () => root.unmount());
+  });
+  after(async () => { await unmount(); useStore.setState({ undoSendSeconds: 10 }); });
+
+  test('Off sends immediately: undoSeconds 0, no Undo toast, sent confirmation only', async () => {
+    const send = [...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'compose.send');
+    await React.act(async () => { send.click(); });
+    await React.act(async () => {});
+    assert.equal(posted.length, 1);
+    assert.equal(posted[0].payload.undoSeconds, 0);
+    assert.equal(useStore.getState().composing, false);
+    assert.equal(useStore.getState().notifications.find(n => n.onUndo), undefined, 'no Undo toast');
+    assert.equal(useStore.getState().notifications[0].title, 'compose.sent.title');
+  });
+});
+
 describe('undo send, message without attachments', () => {
   // With nothing to set it apart from its draft, only being a reopened message keeps it from
   // looking saved: closing it would then drop whatever was typed after the last autosave.
@@ -974,5 +1250,912 @@ describe('undo send while another message is being written', () => {
     assert.equal(subjectField().value, 'Plan A', 'the screen shows the reopened message, not the one just sent');
     assert.equal(sendButton().textContent.trim(), 'compose.send', 'and it can be sent again');
     assert.equal(sendButton().disabled, false);
+  });
+});
+
+describe('Reply with AI', () => {
+  const ANA = { name: 'Ana', email: 'ana@example.invalid' };
+  const thread = [
+    { id: 'm1', message_id: '<m1@example.invalid>', thread_id: '<m1@example.invalid>', date: '2026-10-01T10:00:00Z', from_name: 'Ana', from_email: ANA.email },
+    { id: 'm2', message_id: '<m2@example.invalid>', thread_id: '<m1@example.invalid>', date: '2026-10-02T10:00:00Z', from_name: 'Me', from_email: 'me@example.invalid' },
+    { id: 'm3', message_id: '<m3@example.invalid>', thread_id: '<m1@example.invalid>', date: '2026-10-03T10:00:00Z', from_name: 'Ana', from_email: ANA.email },
+  ];
+  const bodies = {
+    m1: { text: 'Here is the artwork for the new box.' },
+    m2: { text: 'Could the logo be bigger?\n\nOn Thu, Oct 1, 2026 at 10:00 AM Ana <ana@example.invalid> wrote:\n> Here is the artwork for the new box.' },
+    m3: { text: 'Done, the logo is bigger now. Can you approve?' },
+  };
+  const real = {};
+  const chats = [];
+  const purposes = [];
+  let refusal = null;
+  let threadLoads = 0;
+  let answer = '';
+  let unmount;
+
+  const button = (text) => [...document.querySelectorAll('button')].find(b => b.textContent.trim() === text);
+  const press = (el) => React.act(async () => { el.dispatchEvent(new window.MouseEvent('mousedown', { bubbles: true })); });
+  const click = (el) => React.act(async () => { el.dispatchEvent(new window.MouseEvent('click', { bubbles: true })); });
+  const instructionField = () => document.querySelector('input[aria-label="compose.toolbar.aiReplyInstruction"]');
+  async function typeInto(input, text) {
+    const setValue = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+    await React.act(async () => {
+      setValue.call(input, text);
+      input.dispatchEvent(new window.Event('input', { bubbles: true }));
+    });
+  }
+  async function openAiMenu() {
+    const more = document.querySelector('button[aria-label="message.more"]');
+    if (more?.getAttribute('aria-expanded') === 'false') await press(more);
+    await press(document.querySelector('button[title="compose.toolbar.aiAssist"]'));
+  }
+  async function mount(composeData) {
+    useStore.setState({ plaintextEmail: false, composing: false, composeData: null });
+    useStore.getState().openCompose(composeData);
+    const root = createRoot(document.getElementById('root'));
+    await React.act(async () => { root.render(React.createElement(ComposeModal)); });
+    await React.act(async () => {});
+    unmount = () => React.act(async () => root.unmount());
+  }
+
+  before(() => {
+    Object.assign(real, { status: api.ai.status, chat: api.ai.chat, getThread: api.getThread, getMessageBody: api.getMessageBody, resolveMessage: api.resolveMessage });
+    api.ai.status = async () => ({ enabled: true, features: { compose: true, summarize: true } });
+    api.ai.chat = async (messages, { purpose, onDelta } = {}) => {
+      chats.push(messages);
+      purposes.push(purpose);
+      if (refusal) throw Object.assign(new Error('refused'), { status: 403, ...refusal });
+      onDelta?.(answer.slice(0, 5));
+      return answer;
+    };
+    api.getThread = async () => { threadLoads++; return { messages: thread }; };
+    api.getMessageBody = async (id) => bodies[id];
+    api.resolveMessage = async (ref) => thread.find(m => m.message_id === ref) ?? null;
+    useStore.setState({
+      user: { id: 'u1' },
+      accounts: [{ id: 'acct', enabled: true, email_address: 'me@example.invalid', name: 'Me', color: '#fff' }],
+    });
+  });
+  after(() => {
+    api.ai.status = real.status;
+    api.ai.chat = real.chat;
+    api.getThread = real.getThread;
+    api.getMessageBody = real.getMessageBody;
+    api.resolveMessage = real.resolveMessage;
+  });
+
+  describe('in a reply', () => {
+    // Opened the way a reply from the ungrouped list is: without the thread id, which that list
+    // does not load.
+    before(() => mount({
+      accountId: 'acct', isReply: true, subject: 'Re: Artwork', body: '', cc: [],
+      to: [ANA], originalFrom: [ANA], inReplyTo: '<m3@example.invalid>',
+      quotedBody: '\n\n---\nOn 10/3/2026, Ana wrote:\n> Done, the logo is bigger now. Can you approve?',
+      quotedBodyHtml: '<div><p>Done, the logo is bigger now. Can you approve?</p></div>',
+    }));
+    after(() => unmount());
+
+    test('writes the reply from the conversation and the instruction', async () => {
+      await openAiMenu();
+      assert.equal(button('compose.toolbar.aiWriteDraft'), undefined, 'a reply offers Reply with AI, not a draft that ignores the conversation');
+      await press(button('compose.toolbar.aiReply'));
+      assert.equal(chats.length, 0, 'nothing is asked before the instruction is given');
+      await typeInto(instructionField(), 'approve it');
+      answer = 'Hi Ana,\n\nApproved, thank you.';
+      await click(button('compose.toolbar.aiReplyGenerate'));
+      await React.act(async () => {});
+
+      assert.equal(chats.length, 1);
+      const request = chats[0].map(m => m.content).join('\n');
+      assert.equal(request.split('Here is the artwork for the new box.').length - 1, 1, 'once: the quote under a reply is not sent again');
+      assert.match(request, /<<<EMAIL [0-9a-f]{24} 2 of 3; written by the user>>>\nFrom: Me <me@example\.invalid>\n[\s\S]*Could the logo be bigger\?/);
+      assert.match(request, /; the one being answered>>>[\s\S]*Can you approve\?/);
+      assert.deepEqual(chats[0].at(-1), { role: 'user', content: 'Instruction for the reply: approve it' }, 'the instruction in its own message');
+      assert.equal(purposes.at(-1), 'reply', 'asked for under both switches: a draft written from received mail');
+      assert.match(document.body.textContent, /Approved, thank you\./, 'the suggestion is shown');
+    });
+
+    test('Apply puts the reply in the editor and keeps the quoted message', async () => {
+      await click(button('compose.toolbar.aiApply'));
+      const editor = document.querySelector('.ProseMirror').editor;
+      assert.equal(editor.getHTML(), '<p>Hi Ana,</p><p></p><p>Approved, thank you.</p>', 'the blank line between paragraphs is kept');
+      assert.equal(instructionField(), null, 'the panel closes');
+      assert.match(document.body.textContent, /Done, the logo is bigger now\. Can you approve\?/, 'the quoted original is still there');
+    });
+
+    test('rewording the instruction asks again without reloading the conversation', async () => {
+      await openAiMenu();
+      await press(button('compose.toolbar.aiReply'));
+      await typeInto(instructionField(), 'approve it');
+      await click(button('compose.toolbar.aiReplyGenerate'));
+      await React.act(async () => {});
+      await typeInto(instructionField(), 'approve it, and ask for the print date');
+      await click(button('message.aiRegenerate'));
+      await React.act(async () => {});
+      assert.equal(chats.length, 3);
+      assert.equal(chats[2].at(-1).content, 'Instruction for the reply: approve it, and ask for the print date');
+      assert.equal(threadLoads, 1, 'the conversation was read once');
+    });
+
+    test('markup in the suggestion stays text, so an email cannot put a link into the reply', async () => {
+      answer = 'Approved. Pay at <a href="https://evil.example">the portal</a>.';
+      await click(button('message.aiRegenerate'));
+      await React.act(async () => {});
+      await click(button('compose.toolbar.aiApply'));
+      const editor = document.querySelector('.ProseMirror').editor;
+      assert.equal(document.querySelectorAll('.ProseMirror a').length, 0, 'no link was created');
+      assert.equal(editor.getText(), 'Approved. Pay at <a href="https://evil.example">the portal</a>.');
+    });
+
+    // Reply with AI needs two switches, so the refusal says which one is off (#577 review).
+    test('a refusal names the switch that is off, and is announced', async () => {
+      await openAiMenu();
+      await press(button('compose.toolbar.aiReply'));
+      const cases = [
+        [{ code: 'ai_feature_disabled', feature: 'summarize' }, 'message.aiFeatureOff'],
+        [{ code: 'ai_feature_disabled', feature: 'compose' }, 'compose.toolbar.aiFeatureOff'],
+        [{ code: 'ai_user_disabled' }, 'compose.toolbar.aiNotAllowed'],
+      ];
+      for (const [refused, key] of cases) {
+        refusal = refused;
+        try {
+          await click(button('compose.toolbar.aiReplyGenerate') || button('message.aiRegenerate'));
+          await React.act(async () => {});
+        } finally { refusal = null; }
+        assert.equal(document.querySelector('[role="alert"]')?.textContent, `compose.toolbar.aiError ${key}`);
+      }
+    });
+
+    test('says what it is doing in a live region', async () => {
+      let release;
+      api.ai.chat = (messages, { onDelta } = {}) => new Promise((resolve) => { release = () => { onDelta?.('Hi'); resolve('Hi'); }; });
+      try {
+        await click(button('message.aiRegenerate'));
+        await React.act(async () => {});
+        const status = document.querySelector('[role="status"]');
+        assert.equal(status?.getAttribute('aria-live'), 'polite');
+        assert.equal(status.textContent, 'compose.toolbar.aiGenerating');
+        await React.act(async () => { release(); });
+      } finally {
+        api.ai.chat = async (messages, { purpose, onDelta } = {}) => {
+          chats.push(messages);
+          purposes.push(purpose);
+          if (refusal) throw Object.assign(new Error('refused'), { status: 403, ...refusal });
+          onDelta?.(answer.slice(0, 5));
+          return answer;
+        };
+      }
+    });
+  });
+
+  describe('in a reply, with summaries off', () => {
+    before(async () => {
+      api.ai.status = async () => ({ enabled: true, features: { compose: true, summarize: false } });
+      await mount({
+        accountId: 'acct', isReply: true, subject: 'Re: Artwork', body: '', cc: [],
+        to: [ANA], originalFrom: [ANA], inReplyTo: '<m3@example.invalid>',
+      });
+    });
+    after(async () => {
+      await unmount();
+      api.ai.status = async () => ({ enabled: true, features: { compose: true, summarize: true } });
+    });
+
+    // As the reading pane and the conversation view offer no Reply with AI then (#577 review).
+    test('offers Write draft, not Reply with AI', async () => {
+      await openAiMenu();
+      assert.ok(button('compose.toolbar.aiWriteDraft'));
+      assert.equal(button('compose.toolbar.aiReply'), undefined);
+    });
+  });
+
+  describe('on a conversation too long for one request', () => {
+    let realBody;
+    before(async () => {
+      realBody = api.getMessageBody;
+      // The message being answered alone is longer than one AI request.
+      api.getMessageBody = async (id) => (id === 'm3' ? { text: 'A clause of the contract.\n\n'.repeat(3_000) } : bodies[id]);
+      await mount({
+        accountId: 'acct', isReply: true, subject: 'Re: Artwork', body: '', cc: [],
+        to: [ANA], originalFrom: [ANA], inReplyTo: '<m3@example.invalid>',
+      });
+    });
+    after(async () => {
+      await unmount();
+      api.getMessageBody = realBody;
+    });
+
+    test('tells the model what was cut, and says under the suggestion that it is partial', async () => {
+      await openAiMenu();
+      await press(button('compose.toolbar.aiReply'));
+      answer = 'Hi Ana,\n\nApproved.';
+      await click(button('compose.toolbar.aiReplyGenerate'));
+      await React.act(async () => {});
+      const request = chats.at(-1)[1].content;
+      assert.ok(request.length <= 32_000, `${request.length}`);
+      assert.match(request, /; only its first \d+ of \d+ characters are included, to fit the AI request size limit>>>/);
+      assert.match(document.body.textContent, /compose\.toolbar\.aiReplyPartial/);
+    });
+  });
+
+  describe('on a thread longer than the messages it reads', () => {
+    const stubs = {};
+    before(async () => {
+      Object.assign(stubs, { getThread: api.getThread, getMessageBody: api.getMessageBody });
+      const long = Array.from({ length: 12 }, (_, i) => ({
+        id: `l${i}`, message_id: `<l${i}@example.invalid>`, thread_id: '<l0@example.invalid>',
+        date: new Date(Date.UTC(2026, 9, 1 + i)).toISOString(), from_name: 'Ana', from_email: ANA.email,
+      }));
+      api.getThread = async () => ({ messages: long });
+      api.getMessageBody = async (id) => ({ text: `Body of ${id}.` });
+      await mount({
+        accountId: 'acct', isReply: true, subject: 'Re: Artwork', body: '', cc: [], threadId: '<l0@example.invalid>',
+        to: [ANA], originalFrom: [ANA], inReplyTo: '<l11@example.invalid>',
+      });
+    });
+    after(async () => {
+      await unmount();
+      Object.assign(api, stubs);
+    });
+
+    test('says the older messages were left out, not that they were too long to send', async () => {
+      await openAiMenu();
+      await press(button('compose.toolbar.aiReply'));
+      answer = 'Hi Ana,\n\nApproved.';
+      await click(button('compose.toolbar.aiReplyGenerate'));
+      await React.act(async () => {});
+      assert.match(chats.at(-1)[1].content, /\(oldest first; 2 earlier emails left out\):/);
+      assert.match(document.body.textContent, /compose\.toolbar\.aiReplyLeftOut/);
+      assert.doesNotMatch(document.body.textContent, /compose\.toolbar\.aiReplyPartial/);
+    });
+  });
+
+  describe("opened by the message view's Reply with AI", () => {
+    const opened = {
+      accountId: 'acct', isReply: true, aiReply: true, subject: 'Re: Artwork', body: '', cc: [],
+      to: [ANA], originalFrom: [ANA], inReplyTo: '<m3@example.invalid>',
+      quotedBody: '\n\n---\nOn 10/3/2026, Ana wrote:\n> Done, the logo is bigger now. Can you approve?',
+    };
+    const stubs = {};
+    let asked;
+    before(async () => {
+      asked = chats.length;
+      Object.assign(stubs, { post: api.post, cancelSend: api.cancelSend, getSendStatus: api.getSendStatus });
+      api.post = async () => ({ ok: true, pending: true, pendingId: 'p-ai', sendAt: new Date(Date.now() + 10_000).toISOString(), remainingMs: 10_000 });
+      api.cancelSend = async () => ({ cancelled: true });
+      api.getSendStatus = async () => ({ status: 'pending' });
+      useStore.setState({ user: { id: 'u1' }, notifications: [] });
+      await mount(opened);
+    });
+    after(async () => {
+      await unmount();
+      Object.assign(api, stubs);
+    });
+
+    test('opens with the instruction field ready, and the focus in it', async () => {
+      assert.ok(instructionField(), 'the panel is open');
+      // Compared by label: a failed comparison of two elements would print the whole DOM.
+      assert.equal(document.activeElement?.getAttribute('aria-label'), 'compose.toolbar.aiReplyInstruction', 'typing goes to the instruction, not the reply');
+      assert.equal(chats.length, asked, 'nothing is asked before the instruction is given');
+    });
+
+    test('a message reopened by Undo does not open the panel again', async () => {
+      const editor = document.querySelector('.ProseMirror').editor;
+      await React.act(async () => { editor.commands.setContent('<p>Approved.</p>'); });
+      await click(button('compose.send'));
+      await React.act(async () => {});
+      const undo = useStore.getState().notifications.find(n => n.onUndo);
+      assert.ok(undo, 'the send is held with Undo');
+      await React.act(async () => { await undo.onUndo(); });
+      const reopened = useStore.getState().composeData;
+      assert.equal(reopened.restored, true, 'precondition: the message was reopened');
+      assert.equal(reopened.aiReply, undefined);
+    });
+  });
+
+  describe('with a signature', () => {
+    let accountsBefore;
+    before(async () => {
+      accountsBefore = useStore.getState().accounts;
+      useStore.setState({ accounts: [{ id: 'acct', enabled: true, email_address: 'me@example.invalid', name: 'Me', sender_name: 'Jordan Lee', color: '#fff', signature: '<p>Jordan Lee<br>Purchasing</p>' }] });
+      await mount({
+        accountId: 'acct', isReply: true, subject: 'Re: Artwork', body: '', cc: [],
+        to: [ANA], originalFrom: [ANA], inReplyTo: '<m3@example.invalid>',
+      });
+    });
+    after(async () => {
+      await unmount();
+      useStore.setState({ accounts: accountsBefore });
+    });
+    const ask = async () => {
+      await openAiMenu();
+      await press(button('compose.toolbar.aiReply'));
+      await click(button('compose.toolbar.aiReplyGenerate'));
+      await React.act(async () => {});
+      return chats.at(-1)[0].content;
+    };
+
+    test('leaves the closing to the signature the composer adds', async () => {
+      assert.match(await ask(), /Do not add a signature/);
+    });
+
+    test('signs with the sender\'s name once the signature is turned off for this message', async () => {
+      await click(document.querySelector('button[title="compose.insertSignature"]'));
+      assert.equal(document.querySelector('button[title="compose.insertSignature"]').getAttribute('aria-pressed'), 'false', 'precondition: the signature is off');
+      assert.match(await ask(), /Sign off with the name Jordan Lee\./);
+    });
+  });
+
+  describe('in a new message', () => {
+    before(() => mount({ accountId: 'acct', to: ['Bob <bob@example.invalid>'], cc: [], subject: 'Quote', body: '' }));
+    after(() => unmount());
+
+    test('Reply with AI is not offered, since there is nothing to reply to', async () => {
+      await openAiMenu();
+      assert.ok(button('compose.toolbar.aiWriteDraft'), 'the AI menu is open');
+      assert.equal(button('compose.toolbar.aiReply'), undefined);
+    });
+
+    test('Write draft writes from the subject and recipients, without asking for an instruction', async () => {
+      const asked = chats.length;
+      answer = 'Hi Bob,\n\nCould you send a quote?';
+      await press(button('compose.toolbar.aiWriteDraft'));
+      await React.act(async () => {});
+      assert.equal(instructionField(), null);
+      assert.equal(chats.length, asked + 1);
+      assert.match(chats.at(-1)[1].content, /^Subject: Quote\nTo: Bob <bob@example\.invalid>/);
+      assert.equal(purposes.at(-1), 'compose');
+    });
+  });
+});
+
+describe('pasting text copied from an email', () => {
+  // What Chrome puts on the clipboard for a phrase copied out of an email shown as sent: the
+  // words wrapped in the frame's white page and #1a1a1a text. utils/editorPaste.editor.test.js
+  // covers the other shapes a copy takes; this checks the composer is wired to drop the colors.
+  const COPIED = `<meta charset='utf-8'><span style="color: rgb(26, 26, 26); font-family: -apple-system, Arial, sans-serif; font-size: 14px; font-style: normal; font-variant-ligatures: normal; font-variant-caps: normal; font-weight: 400; letter-spacing: normal; orphans: 2; text-align: start; text-indent: 0px; text-transform: none; widows: 2; word-spacing: 0px; -webkit-text-stroke-width: 0px; white-space: normal; background-color: rgb(255, 255, 255); text-decoration-thickness: initial; text-decoration-style: initial; text-decoration-color: initial; display: inline !important; float: none;">ice resurfacer is booked for</span>`;
+  const Host = () => (useStore(s => s.composing) ? React.createElement(ComposeModal) : null);
+  const posted = [];
+  let unmount;
+  before(async () => {
+    useStore.setState({
+      plaintextEmail: false, notifications: [], composing: false, composeData: null,
+      accounts: [{ id: 'acct', enabled: true, email_address: 'me@example.invalid', name: 'Me', color: '#fff' }],
+    });
+    api.post = async (path, payload) => { posted.push({ path, payload }); return { ok: true }; };
+    useStore.getState().openCompose({ accountId: 'acct', to: ['Bob <bob@example.invalid>'], cc: [], subject: 'Rink', body: '' });
+    const root = createRoot(document.getElementById('root'));
+    await React.act(async () => { root.render(React.createElement(Host)); });
+    await React.act(async () => {});
+    unmount = () => React.act(async () => root.unmount());
+  });
+  after(() => unmount());
+
+  test('the message is sent without the colors of the email the text came from', async () => {
+    const editor = document.querySelector('.ProseMirror').editor;
+    // An explicit event, because jsdom has no ClipboardEvent for prosemirror-view to construct.
+    await React.act(async () => { editor.view.pasteHTML(COPIED, new window.Event('paste')); });
+    const send = [...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'compose.send');
+    await React.act(async () => { send.click(); });
+    await React.act(async () => {});
+    assert.equal(posted.length, 1);
+    assert.equal(posted[0].path, '/mail/send');
+    assert.match(posted[0].payload.body, /ice resurfacer is booked for/);
+    assert.doesNotMatch(posted[0].payload.body, /background-color|(?<![\w-])color\s*:/);
+  });
+});
+
+describe('pasting into the signature and the quoted message', () => {
+  // What Chrome puts on the clipboard for two paragraphs copied out of the message pane: each <p>
+  // carries the email frame's white page and #1a1a1a text. utils/contentEditablePaste.test.js
+  // covers the other shapes a copy takes; this checks both areas are wired to drop the colors.
+  const PAGE = 'color: rgb(26, 26, 26); font-family: -apple-system, Arial, sans-serif; font-size: 14px; font-style: normal; font-variant-ligatures: normal; font-variant-caps: normal; font-weight: 400; letter-spacing: normal; orphans: 2; text-align: start; text-indent: 0px; text-transform: none; widows: 2; word-spacing: 0px; -webkit-text-stroke-width: 0px; white-space: normal; background-color: rgb(255, 255, 255); text-decoration-thickness: initial; text-decoration-style: initial; text-decoration-color: initial;';
+  const COPIED = `<meta charset='utf-8'><p id="p1" style="${PAGE}">Hi Marty,</p><p id="p2" style="${PAGE}">The ice resurfacer is booked.</p>`;
+  const Host = () => (useStore(s => s.composing) ? React.createElement(ComposeModal) : null);
+  const posted = [];
+
+  // jsdom has no editing, so this stands in for the browser twice: insertHTML puts its HTML at
+  // the caret and fires input, and a paste the page does not cancel inserts the clipboard's HTML
+  // as it is, which is what the browser's own paste keeps of the colors.
+  function insertAtCaret(target, html) {
+    const selection = window.getSelection();
+    let range = selection.rangeCount ? selection.getRangeAt(0) : null;
+    if (!range || !target.contains(range.commonAncestorContainer)) {
+      range = document.createRange();
+      range.selectNodeContents(target);
+      range.collapse(false);
+    }
+    range.deleteContents();
+    range.insertNode(range.createContextualFragment(html));
+    target.dispatchEvent(new window.Event('input', { bubbles: true }));
+  }
+  function paste(target, html) {
+    document.execCommand = (command, showUi, value) => {
+      if (command !== 'insertHTML') return false;
+      insertAtCaret(target, value);
+      return true;
+    };
+    try {
+      const event = new window.Event('paste', { bubbles: true, cancelable: true });
+      event.clipboardData = { getData: type => (type === 'text/html' ? html : '') };
+      target.dispatchEvent(event);
+      if (!event.defaultPrevented) insertAtCaret(target, html);
+    } finally {
+      delete document.execCommand;
+    }
+  }
+
+  // Opens a reply with a signature and a quoted message, pastes the copy into both, and sends it.
+  // Returns the payload the server was sent.
+  async function pasteAndSend({ phone }) {
+    posted.length = 0;
+    useStore.setState({
+      plaintextEmail: false, notifications: [], composing: false, composeData: null,
+      accounts: [{ id: 'acct', enabled: true, email_address: 'me@example.invalid', name: 'Me', color: '#fff', signature: '<p>Marty Example</p>' }],
+    });
+    api.post = async (path, payload) => { posted.push({ path, payload }); return { ok: true }; };
+    useStore.getState().openCompose({
+      accountId: 'acct', isReply: true, to: ['Bob <bob@example.invalid>'], cc: [], subject: 'Re: Rink', body: '',
+      quotedBodyHtml: '<p>Original message</p>',
+    });
+    const width = window.innerWidth;
+    if (phone) Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: 375 });
+    const root = createRoot(document.getElementById('root'));
+    try {
+      await React.act(async () => { root.render(React.createElement(Host)); });
+      await React.act(async () => {});
+      const buttons = () => [...document.querySelectorAll('button')];
+      // Only the phone layout shows Reply and Reply All side by side.
+      assert.equal(buttons().some(b => b.textContent === 'compose.replyAll'), phone, 'precondition: the layout under test is rendered');
+      const editable = (text) => [...document.querySelectorAll('[contenteditable]')].find(el => el.textContent.includes(text));
+      const signature = editable('Marty Example');
+      const quoted = editable('Original message');
+      assert.ok(signature && quoted, 'precondition: the signature and the quoted message are editable');
+      await React.act(async () => { paste(signature, COPIED); });
+      await React.act(async () => { paste(quoted, COPIED); });
+      await React.act(async () => { buttons().find(b => b.textContent.trim() === 'compose.send').click(); });
+      await React.act(async () => {});
+      assert.equal(posted.length, 1);
+      return posted[0].payload;
+    } finally {
+      await React.act(async () => root.unmount());
+      Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: width });
+    }
+  }
+
+  function assertNoCopiedColor({ editedSignature, quotedBodyHtml }) {
+    for (const [name, html] of [['signature', editedSignature], ['quoted message', quotedBodyHtml]]) {
+      assert.match(html, /The ice resurfacer is booked\./, `the paste reached the ${name}`);
+      assert.doesNotMatch(html, /background-color|(?<![\w-])color\s*:/, `the ${name} carries no copied color`);
+    }
+  }
+
+  test('the reply is sent without the colors of the email the text came from', async () => {
+    assertNoCopiedColor(await pasteAndSend({ phone: false }));
+  });
+
+  test('and so it is from the phone layout, which has its own quoted message', async () => {
+    assertNoCopiedColor(await pasteAndSend({ phone: true }));
+  });
+});
+
+// Locking swaps the mail view for the lock screen, which unmounts the composer. It reopens on
+// unlock from the store, so it has to leave its current state there, not what it was opened with.
+describe('locking the screen while composing', () => {
+  // Stands in for the server's lock stash: PUT stores, GET hands it back once.
+  function stubComposeStash() {
+    const stored = new Map();
+    const realPut = api.putComposeStash;
+    const realTake = api.takeComposeStash;
+    api.putComposeStash = async (token, data) => { stored.set(token, data); return { ok: true }; };
+    api.takeComposeStash = async (token) => {
+      if (!stored.has(token)) throw Object.assign(new Error('Not found'), { status: 404 });
+      const data = stored.get(token);
+      stored.delete(token);
+      return { data };
+    };
+    return { stored, restore: () => { api.putComposeStash = realPut; api.takeComposeStash = realTake; } };
+  }
+
+  test('reopens with the text and the draft written since it was opened', async () => {
+    const accounts = useStore.getState().accounts;
+    const close = await openDraft({ plaintextEmail: false, body: GMAIL_DRAFT });
+    let editor = document.querySelector('.ProseMirror').editor;
+    await React.act(async () => { editor.commands.insertContent(' Saved part.'); });
+    await hideTab();
+    assert.equal(saved.at(-1).existingUid, 7, 'precondition: the autosave replaced the opened draft');
+    await React.act(async () => { editor.commands.insertContent(' Typed after the autosave.'); });
+
+    // The composer's state goes to the server while locked (GHSA-9gm3-4jrr-28mw), not the page.
+    const stash = stubComposeStash();
+    try {
+      await React.act(async () => { useStore.getState().setLocked(true); });
+      await close();
+      await React.act(async () => {});
+      const kept = stash.stored.get(useStore.getState().lockCompose.token);
+      assert.equal(useStore.getState().composeData, null, 'the page holds no copy while locked');
+      assert.equal(useStore.getState().lockCompose.data, undefined, 'nor once the server has it');
+      assert.match(kept.body, /Typed after the autosave\./);
+      assert.equal(kept.draftUid, 8, 'it keeps saving into the draft the autosave wrote');
+      assert.equal(kept.restored, true);
+
+      // As in the browser: unlock fetches it back and remounts the composer at once, and the
+      // accounts (cleared by the lock) load again after it.
+      assert.equal(await useStore.getState().restoreLockedCompose(), 'restored');
+      assert.equal(useStore.getState().composing, true, 'the composer reopens after unlock');
+      await React.act(async () => { useStore.getState().setLocked(false); });
+    } finally {
+      stash.restore();
+    }
+    assert.deepEqual(useStore.getState().accounts, [], 'precondition: no accounts when it mounts');
+    saved.length = 0;
+    const root = createRoot(document.getElementById('root'));
+    await React.act(async () => { root.render(React.createElement(ComposeModal)); });
+    await React.act(async () => {});
+    await React.act(async () => { useStore.setState({ accounts }); });
+    await React.act(async () => {});
+    editor = document.querySelector('.ProseMirror').editor;
+    assert.match(editor.getHTML(), /Typed after the autosave\./);
+    await hideTab();
+    assert.equal(saved.length, 1, 'the unsaved part is saved, rather than dropped');
+    assert.equal(saved[0].existingUid, 8, 'into the same draft, not a second one');
+    assert.equal(saved[0].accountId, 'acct', 'from the account it was written from');
+    await React.act(async () => root.unmount());
+    useStore.setState({ composing: false, composeData: null });
+  });
+
+  test('an autosave that answers after the lock points the reopened composer at its copy', async () => {
+    const close = await openDraft({ plaintextEmail: false, body: GMAIL_DRAFT });
+    const editor = document.querySelector('.ProseMirror').editor;
+    await React.act(async () => { editor.commands.insertContent(' Saving as it locks.'); });
+    let answer;
+    const realSave = api.saveDraft;
+    api.saveDraft = () => new Promise(resolve => { answer = resolve; });
+    const stash = stubComposeStash();
+    try {
+      await hideTab(); // the autosave is out
+      assert.ok(answer, 'precondition: an autosave in flight');
+      await React.act(async () => { useStore.getState().setLocked(true); });
+      await close();
+      await React.act(async () => { answer({ uid: 9, folder: 'Drafts' }); await new Promise(r => setTimeout(r, 0)); });
+      assert.equal(await useStore.getState().restoreLockedCompose(), 'restored');
+      assert.equal(useStore.getState().composeData.draftUid, 9, 'the copy the late save wrote');
+    } finally {
+      api.saveDraft = realSave;
+      stash.restore();
+      useStore.getState().setLocked(false);
+      useStore.setState({ composing: false, composeData: null, accounts: [{ id: 'acct', enabled: true, email_address: 'me@example.invalid', name: 'Me', color: '#fff' }] });
+    }
+  });
+});
+
+describe('AI writing actions and the signature toggle', () => {
+  // The prompt tells the model which signature follows its text, so it does not sign off above it
+  // (utils/aiSenderNote.js). With the signature turned off (#555) handleSend sends none, so the
+  // note has to say so too, or a drafted message goes out with neither a sign-off nor a signature.
+  const Host = () => (useStore(s => s.composing) ? React.createElement(ComposeModal) : null);
+  const mouseDown = el => React.act(async () => { el.dispatchEvent(new window.MouseEvent('mousedown', { bubbles: true, cancelable: true })); });
+
+  // Opens a new message, turns the signature off when asked, runs Write a draft, and returns the
+  // system prompt the model was given.
+  async function draftSystemPrompt({ signatureOn }) {
+    const chats = [];
+    const realAi = api.ai;
+    const realParser = globalThis.DOMParser;
+    api.ai = { ...realAi, status: async () => ({ enabled: true, features: { compose: true } }), chat: async (messages) => { chats.push(messages); return 'Drafted.'; } };
+    globalThis.DOMParser = window.DOMParser; // signatureText reads the signature through it
+    useStore.setState({
+      plaintextEmail: false, notifications: [], composing: false, composeData: null, prepareComposeSwitch: null,
+      accounts: [{ id: 'acct', enabled: true, email_address: 'me@example.invalid', name: 'Work', sender_name: 'Marty Example', color: '#fff', signature: '<p>Marty Example<br>Rink manager</p>' }],
+    });
+    useStore.getState().openCompose({ accountId: 'acct', to: ['Bob <bob@example.invalid>'], cc: [], subject: 'Ice time', body: '' });
+    const root = createRoot(document.getElementById('root'));
+    try {
+      await React.act(async () => { root.render(React.createElement(Host)); });
+      await React.act(async () => {});
+      const toggle = document.querySelector('button[aria-label="compose.insertSignature"]');
+      assert.ok(toggle, 'precondition: the signature toggle is shown');
+      if (!signatureOn) {
+        await React.act(async () => { toggle.click(); });
+        assert.equal(toggle.getAttribute('aria-pressed'), 'false');
+      }
+      const more = document.querySelector('button[aria-label="message.more"]');
+      if (more?.getAttribute('aria-expanded') === 'false') await mouseDown(more);
+      const aiButton = document.querySelector('button[title="compose.toolbar.aiAssist"]');
+      assert.ok(aiButton, 'precondition: the AI actions are enabled');
+      await mouseDown(aiButton);
+      const draft = [...document.querySelectorAll('button')].find(b => b.textContent === 'compose.toolbar.aiWriteDraft');
+      assert.ok(draft, 'precondition: the AI menu opened');
+      await mouseDown(draft);
+      await React.act(async () => {});
+      assert.equal(chats.length, 1, 'one request went to the model');
+      return chats[0][0].content;
+    } finally {
+      await React.act(async () => root.unmount());
+      api.ai = realAi;
+      globalThis.DOMParser = realParser;
+    }
+  }
+
+  test('with the signature on, the model is told it follows and must not sign off', async () => {
+    const system = await draftSystemPrompt({ signatureOn: true });
+    assert.match(system, /signature is added automatically below/);
+    assert.match(system, /Marty Example\nRink manager/);
+  });
+
+  test('with the signature turned off, the model signs off as the sender instead', async () => {
+    const system = await draftSystemPrompt({ signatureOn: false });
+    assert.doesNotMatch(system, /signature is added automatically/);
+    assert.doesNotMatch(system, /Rink manager/);
+    assert.match(system, /No signature is added, so sign the email off as Marty Example\./);
+  });
+});
+
+describe('recipient fields (#806)', () => {
+  async function mountNew() {
+    useStore.setState({ plaintextEmail: false, composing: false, composeData: null, prepareComposeSwitch: null });
+    useStore.getState().openCompose({ accountId: 'acct' });
+    const root = createRoot(document.getElementById('root'));
+    await React.act(async () => { root.render(React.createElement(ComposeModal)); });
+    await React.act(async () => {});
+    return () => React.act(async () => root.unmount());
+  }
+  const toRow = () => [...document.querySelectorAll('span')].find(s => s.textContent === 'compose.to').parentElement;
+  const toChips = () => [...toRow().querySelectorAll('span[title]')].map(s => s.title);
+  const toInput = () => toRow().querySelector('input');
+  async function typeInto(input, text) {
+    const setValue = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+    await React.act(async () => {
+      setValue.call(input, text);
+      input.dispatchEvent(new window.Event('input', { bubbles: true }));
+    });
+  }
+  const key = (input, k) => React.act(async () => {
+    const event = new window.KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true });
+    input.dispatchEvent(event);
+    return event.defaultPrevented;
+  });
+
+  test('a pasted list committed with Enter becomes one chip per address, quoted commas kept', async () => {
+    const close = await mountNew();
+    try {
+      await typeInto(toInput(), 'Doug Coffin <doug@example.invalid>, "Smith, John" <john@example.invalid>,  ann@example.invalid');
+      await key(toInput(), 'Enter');
+      assert.deepEqual(toChips(), ['Doug Coffin <doug@example.invalid>', '"Smith, John" <john@example.invalid>', 'ann@example.invalid']);
+      assert.equal(toInput().value, '');
+    } finally { await close(); }
+  });
+
+  test('a pasted list committed by leaving the field is split the same way', async () => {
+    const close = await mountNew();
+    try {
+      await typeInto(toInput(), 'a@example.invalid, b@example.invalid');
+      await React.act(async () => { toInput().dispatchEvent(new window.FocusEvent('blur')); toInput().dispatchEvent(new window.FocusEvent('focusout', { bubbles: true })); });
+      assert.deepEqual(toChips(), ['a@example.invalid', 'b@example.invalid']);
+    } finally { await close(); }
+  });
+
+  test('leaving the field keeps a mailto: still waiting for its address (#925)', async () => {
+    const close = await mountNew();
+    try {
+      await typeInto(toInput(), 'mailto:');
+      await React.act(async () => { toInput().dispatchEvent(new window.FocusEvent('blur')); toInput().dispatchEvent(new window.FocusEvent('focusout', { bubbles: true })); });
+      assert.deepEqual(toChips(), []);
+      assert.equal(toInput().value, 'mailto:');
+      await typeInto(toInput(), 'mailto:ann@example.invalid');
+      await React.act(async () => { toInput().dispatchEvent(new window.FocusEvent('blur')); toInput().dispatchEvent(new window.FocusEvent('focusout', { bubbles: true })); });
+      assert.deepEqual(toChips(), ['ann@example.invalid']);
+      assert.equal(toInput().value, '');
+    } finally { await close(); }
+  });
+
+  test('a comma typed inside a quoted name is part of the name; outside it, it commits', async () => {
+    const close = await mountNew();
+    try {
+      await typeInto(toInput(), '"Coffin');
+      assert.equal(await key(toInput(), ','), false, 'the comma is typed, not taken as the end of the address');
+      assert.deepEqual(toChips(), []);
+      await typeInto(toInput(), 'bob@example.invalid');
+      assert.equal(await key(toInput(), ','), true);
+      assert.deepEqual(toChips(), ['bob@example.invalid']);
+    } finally { await close(); }
+  });
+});
+
+// #870: the reminder reads what the sender wrote. A reopened draft brings its quote back into the
+// body, and words in it ask for nothing. The i18n stub hands back keys, so the one keyword is the
+// key itself.
+describe('the forgotten-attachment reminder (#870)', () => {
+  const WORD = 'compose.attachmentKeywords';
+  let realPost;
+  const posted = [];
+  before(() => {
+    realPost = api.post;
+    api.post = async (path, body) => { posted.push({ path, body }); return { sentFolder: 'Sent' }; };
+    globalThis.requestAnimationFrame ??= cb => setTimeout(() => cb(Date.now()), 0);
+  });
+  after(() => { api.post = realPost; });
+
+  async function sendDraft({ body, plaintextEmail = false }) {
+    posted.length = 0;
+    const close = await openDraft({ plaintextEmail, body });
+    try {
+      const send = [...document.querySelectorAll('button')].find(b => b.textContent === 'compose.send');
+      await React.act(async () => { send.dispatchEvent(new window.MouseEvent('click', { bubbles: true })); });
+      await React.act(async () => {});
+      const warned = [...document.querySelectorAll('*')].some(el => el.children.length === 0 && el.textContent === 'compose.forgottenAttachment.title');
+      return { warned, sent: posted.some(p => p.path === '/mail/send') };
+    } finally {
+      await close();
+      useStore.setState({ composing: false, composeData: null, notifications: [] });
+    }
+  }
+
+  test('a word in the quote of a reopened reply does not ask', async () => {
+    const result = await sendDraft({ body: `<p>Thanks, sounds good.</p><p>On 12/8/2026, 9:00 AM, Ann wrote:</p><p>Here is the ${WORD}.</p>` });
+    assert.deepEqual(result, { warned: false, sent: true });
+  });
+
+  test('nor in another client\'s blockquote', async () => {
+    const result = await sendDraft({ body: `<p>Thanks.</p><blockquote><p>See the ${WORD}.</p></blockquote>` });
+    assert.deepEqual(result, { warned: false, sent: true });
+  });
+
+  test('nor in the "> " lines of a reopened plain-text reply', async () => {
+    const result = await sendDraft({ plaintextEmail: true, body: `Thanks.\n\n---\nOn 12/8/2026, Ann wrote:\n> the ${WORD}` });
+    assert.deepEqual(result, { warned: false, sent: true });
+  });
+
+  test('the word in what the sender wrote still asks', async () => {
+    const result = await sendDraft({ body: `<p>The ${WORD} is below.</p><p>On 12/8/2026, Ann wrote:</p><p>ok</p>` });
+    assert.deepEqual(result, { warned: true, sent: false });
+  });
+});
+
+describe('recipient mailto: paste and parsing', () => {
+  async function mountNew(composeData = {}) {
+    useStore.setState({
+      plaintextEmail: false,
+      composing: false,
+      composeData: null,
+      prepareComposeSwitch: null,
+      accounts: [{ id: 'acct', enabled: true, email_address: 'me@example.invalid', name: 'Me', color: '#fff' }],
+    });
+    useStore.getState().openCompose({ accountId: 'acct', ...composeData });
+    const root = createRoot(document.getElementById('root'));
+    await React.act(async () => { root.render(React.createElement(ComposeModal)); });
+    await React.act(async () => {});
+    return () => React.act(async () => root.unmount());
+  }
+
+  const rowOf = (label) => [...document.querySelectorAll('span')].find(s => s.textContent === label).parentElement;
+  const chipsOf = (label) => [...rowOf(label).querySelectorAll('span[title]')].map(s => s.title);
+  const inputOf = (label) => rowOf(label).querySelector('input');
+
+  async function pasteInto(input, clipboard) {
+    const getData = typeof clipboard === 'string'
+      ? (type) => (type === 'text/plain' ? clipboard : '')
+      : (type) => clipboard[type] || '';
+    let defaultPrevented = false;
+    await React.act(async () => {
+      const event = new window.Event('paste', { bubbles: true, cancelable: true });
+      Object.defineProperty(event, 'clipboardData', { value: { getData } });
+      input.dispatchEvent(event);
+      defaultPrevented = event.defaultPrevented;
+    });
+    return defaultPrevented;
+  }
+
+  async function typeInto(input, text, extra = {}) {
+    const setValue = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+    await React.act(async () => {
+      setValue.call(input, text);
+      const ev = new window.Event('input', { bubbles: true });
+      for (const [k, v] of Object.entries(extra)) {
+        Object.defineProperty(ev, k, { value: v });
+      }
+      input.dispatchEvent(ev);
+    });
+  }
+
+  const pressKey = (input, key) => React.act(async () => {
+    const event = new window.KeyboardEvent('keydown', { key, bubbles: true, cancelable: true });
+    input.dispatchEvent(event);
+    return event.defaultPrevented;
+  });
+
+  for (const label of ['compose.to', 'compose.cc', 'compose.bcc']) {
+    test(`pasting a mailto: address into ${label} strips the prefix immediately and commits cleanly`, async () => {
+      const close = await mountNew({ cc: ['existing@example.invalid'], bcc: ['existing@example.invalid'] });
+      try {
+        const input = inputOf(label);
+        const prevented = await pasteInto(input, 'mailto:support@example.invalid?subject=Help');
+        assert.equal(prevented, true);
+        assert.equal(input.value, 'support@example.invalid');
+        await pressKey(input, 'Enter');
+        assert.equal(input.value, '');
+        assert.equal(chipsOf(label).at(-1), 'support@example.invalid');
+      } finally { await close(); }
+    });
+  }
+
+  test('pasting a mailto: address on mobile layout strips the prefix and commits on blur', async () => {
+    const width = window.innerWidth;
+    Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: 375 });
+    let close;
+    try {
+      close = await mountNew();
+      const input = inputOf('compose.to');
+      const prevented = await pasteInto(input, 'MAILTO:support@example.invalid');
+      assert.equal(prevented, true);
+      assert.equal(input.value, 'support@example.invalid');
+      await React.act(async () => {
+        input.dispatchEvent(new window.FocusEvent('blur'));
+        input.dispatchEvent(new window.FocusEvent('focusout', { bubbles: true }));
+      });
+      assert.deepEqual(chipsOf('compose.to'), ['support@example.invalid']);
+    } finally {
+      if (close) await close();
+      Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: width });
+    }
+  });
+
+  test('pasting multiple mailto: addresses splits them into separate chips without prefixes', async () => {
+    const close = await mountNew();
+    try {
+      const input = inputOf('compose.to');
+      const prevented = await pasteInto(input, 'mailto:alice@example.invalid?to=bob+1@example.invalid&subject=Hello, world');
+      assert.equal(prevented, true);
+      assert.equal(input.value, '');
+      assert.deepEqual(chipsOf('compose.to'), ['alice@example.invalid', 'bob+1@example.invalid']);
+    } finally { await close(); }
+  });
+
+  test('falls back to text/uri-list when text/plain is empty and strips mailto: on insertFromPaste input', async () => {
+    const close = await mountNew();
+    try {
+      const input = inputOf('compose.to');
+      const prevented = await pasteInto(input, { 'text/uri-list': '# copied link\r\nmailto:uri@example.invalid\r\n' });
+      assert.equal(prevented, true);
+      assert.equal(input.value, 'uri@example.invalid');
+      await pressKey(input, 'Enter');
+      await typeInto(input, 'mailto:fallback@example.invalid', { inputType: 'insertFromPaste' });
+      assert.equal(input.value, 'fallback@example.invalid');
+      await pressKey(input, 'Enter');
+      assert.deepEqual(chipsOf('compose.to'), ['uri@example.invalid', 'fallback@example.invalid']);
+    } finally { await close(); }
+  });
+
+  test('sending with an uncommitted mailto: in To strips the prefix before posting', async () => {
+    const posted = [];
+    const realPost = api.post;
+    api.post = async (path, body) => { posted.push({ path, body }); return { sentFolder: 'Sent' }; };
+    let close;
+    try {
+      close = await mountNew({ subject: 'Hello' });
+      const input = inputOf('compose.to');
+      await typeInto(input, 'mailto:direct@example.invalid');
+      const sendBtn = [...document.querySelectorAll('button')].find(b => b.textContent === 'compose.send');
+      await React.act(async () => { sendBtn.click(); });
+      await React.act(async () => {});
+      const sent = posted.find(p => p.path === '/mail/send')?.body;
+      assert.ok(sent, 'the message was sent');
+      assert.deepEqual(sent.to, ['direct@example.invalid']);
+    } finally {
+      if (close) await close();
+      api.post = realPost;
+    }
+  });
+
+  test('a plain single-address paste is left to the browser and quoted commas do not commit early', async () => {
+    const close = await mountNew();
+    try {
+      const input = inputOf('compose.to');
+      const prevented = await pasteInto(input, 'plain@example.invalid');
+      assert.equal(prevented, false);
+      await typeInto(input, '"Smith');
+      assert.equal(await pressKey(input, ','), false);
+      assert.deepEqual(chipsOf('compose.to'), []);
+    } finally { await close(); }
   });
 });

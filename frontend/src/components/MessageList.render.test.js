@@ -9,7 +9,7 @@
 // hook transforms .jsx with sucrase, and react-i18next is stubbed because the component only
 // needs t() to return something.
 
-import { test, describe } from 'node:test';
+import { test, describe, after, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { registerHooks } from 'node:module';
@@ -67,18 +67,33 @@ globalThis.__VITE_ENV__ = { MODE: 'test', DEV: false, PROD: true };
 // needs a real shape; everything else can be an empty object, unless a test serves a path
 // through ROUTES as [status, body].
 let SERVED = [];
+// The list's total as the server reports it: the folder counter, which can run ahead of the rows.
+let SERVED_TOTAL = null;
 let ROUTES = {};
-globalThis.fetch = async (url) => {
+// Every request, with its JSON body, for tests that assert what reached the server.
+let CALLS = [];
+globalThis.fetch = async (url, opts = {}) => {
   const path = String(url);
-  const [status, body] = Object.entries(ROUTES).find(([p]) => path.endsWith(p))?.[1]
-    ?? [200, path.includes('/mail/messages?') ? { messages: SERVED, total: SERVED.length } : {}];
-  return { ok: status < 400, status, headers: { get: () => 'application/json' }, json: async () => body, text: async () => JSON.stringify(body) };
+  let sent = null;
+  try { sent = typeof opts.body === 'string' ? JSON.parse(opts.body) : null; } catch { /* not JSON */ }
+  CALLS.push({ path, method: opts.method || 'GET', body: sent });
+  // A route may carry response headers as a third element.
+  const [status, body, headers = {}] = Object.entries(ROUTES).find(([p]) => path.endsWith(p))?.[1]
+    ?? [200, path.includes('/mail/messages?') ? { messages: SERVED, total: SERVED_TOTAL ?? SERVED.length } : {}];
+  return { ok: status < 400, status, headers: { get: name => headers[name] ?? (/content-type/i.test(name) ? 'application/json' : null) }, json: async () => body, text: async () => JSON.stringify(body) };
 };
 
 const React = await import('react');
 const { createRoot } = await import('react-dom/client');
 const { useStore } = await import('../store/index.js');
+// A read here is an optimistic unread change, which the store checks again every 15 s until the
+// server reports a count, for up to three minutes. Nothing here reports one, so the process sat that
+// long after the last test. A different user stops it, as a sign-out does.
+after(() => { useStore.getState().setUser({ id: 'after-all-tests' }); });
 const { shortcutBus } = await import('../utils/shortcutBus.js');
+const { flushUndoables } = await import('../utils/undoableAction.js');
+const { resolveConversationSelection } = await import('../utils/conversation.js');
+const { openAdjacentRow } = await import('../utils/listSelection.js');
 const MessageList = (await import('./MessageList.jsx')).default;
 
 const ACCOUNT = { id: 'acct-1', email_address: 'a@example.com', name: 'A', color: '#6366f1', include_in_unified_inbox: true };
@@ -96,13 +111,13 @@ let container, root;
 
 // Mount fresh for each scenario. MessageList refetches on mount and overwrites anything seeded
 // in the store, so the fixture is served through fetch rather than set as state.
-async function mount({ rows, threadedView, folder = 'INBOX' }) {
+async function mount({ rows, threadedView, folder = 'INBOX', accountId = 'acct-1', accounts = [ACCOUNT] }) {
   SERVED = rows;
   if (root) await React.act(async () => root.unmount());
   container = dom.window.document.getElementById('root');
   useStore.setState({
-    accounts: [ACCOUNT], accountsReady: true,
-    selectedAccountId: 'acct-1', selectedFolder: folder,
+    accounts, accountsReady: true,
+    selectedAccountId: accountId, selectedFolder: folder,
     messages: rows, messagesTotal: rows.length, hasMoreMessages: false, loadingMessages: false,
     searchQuery: '', threadedView,
     folders: { 'acct-1': [{ path: 'INBOX', name: 'INBOX' }, { path: 'Archive', name: 'Archive' }, { path: 'Drafts', name: 'Drafts', special_use: '\\Drafts' }] },
@@ -139,6 +154,80 @@ describe('MessageList — drag source (#130)', () => {
   });
 });
 
+// iPads report a coarse primary pointer at every width but are 810 px and wider, so the list took
+// the desktop path: no swipe actions, and press-and-hold lifted the row for drag-and-drop (#873).
+describe('MessageList — touch rows on a tablet at desktop width (#873)', () => {
+  const desktopMatchMedia = dom.window.matchMedia;
+  beforeEach(() => {
+    dom.window.matchMedia = (q) => ({ matches: q === '(pointer: coarse)', addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {} });
+    globalThis.matchMedia = dom.window.matchMedia;
+  });
+  afterEach(() => {
+    dom.window.matchMedia = desktopMatchMedia;
+    globalThis.matchMedia = desktopMatchMedia;
+  });
+
+  const touch = (el, type, x, y) => {
+    const ev = new dom.window.Event(type, { bubbles: true, cancelable: true });
+    const touches = type === 'touchend' ? [] : [{ clientX: x, clientY: y }];
+    Object.defineProperty(ev, 'touches', { value: touches });
+    el.dispatchEvent(ev);
+  };
+
+  for (const [label, rows, threadedView, id] of [
+    // Own ids: the swipe marks the row read, and that optimistic state would follow msg-1 into
+    // later tests.
+    ['a message row', [{ ...MESSAGE, id: 'touch-1', uid: 71 }], false, 'touch-1'],
+    ['a conversation row', [{ ...THREAD, id: 'touch-2', uid: 72, thread_id: 'thr-touch' }], true, 'touch-2'],
+  ]) {
+    test(`${label} is not draggable and swipes right to mark read`, async () => {
+      await mount({ rows, threadedView });
+      const el = draggableIn(id);
+      assert.equal(el.getAttribute('draggable'), 'false');
+      assert.equal(el.style.touchAction, 'pan-y', 'expected the swipe handlers to be attached');
+      CALLS = [];
+      await React.act(async () => {
+        touch(el, 'touchstart', 100, 20);
+        touch(el, 'touchmove', 140, 22);
+        touch(el, 'touchmove', 200, 24);
+        touch(el, 'touchend', 0, 0);
+      });
+      await React.act(async () => { await new Promise(r => setTimeout(r, 0)); });
+      assert.ok(CALLS.some(c => c.method !== 'GET' && /read/i.test(c.path + JSON.stringify(c.body))),
+        `expected a mark-read request, got ${JSON.stringify(CALLS.map(c => [c.method, c.path]))}`);
+    });
+  }
+
+  test('a desktop with a mouse keeps drag-and-drop and no swipe handlers', async () => {
+    dom.window.matchMedia = desktopMatchMedia;
+    globalThis.matchMedia = desktopMatchMedia;
+    await mount({ rows: [MESSAGE], threadedView: false });
+    const el = draggableIn('msg-1');
+    assert.equal(el.getAttribute('draggable'), 'true');
+    assert.equal(el.style.touchAction, '');
+  });
+});
+
+// The server never groups the Snoozed view (#269): each snoozed message is its own row with when it
+// comes back. Drawn as conversation rows, with conversations on, unread mail showed as read and the
+// rows of one snoozed conversation shared a key.
+describe('MessageList — the Snoozed view with conversations on', () => {
+  test('lists each snoozed message on its own, with when it comes back', async () => {
+    const until = new Date(Date.now() + 86_400_000).toISOString();
+    const a = { ...MESSAGE, id: 'sz-a', folder: 'Snoozed', thread_id: 'thr-s', snooze_until: until };
+    const b = { ...MESSAGE, id: 'sz-b', folder: 'Snoozed', thread_id: 'thr-s', snooze_until: until, message_id: '<m2@example.com>' };
+    await mount({ rows: [a, b], threadedView: true, folder: 'Snoozed' });
+    assert.ok(container.querySelector('[data-msgid="sz-a"]') && container.querySelector('[data-msgid="sz-b"]'), 'both rows');
+    const shown = container.querySelectorAll('[title^="messageList.snoozedUntil"]').length;
+    assert.equal(shown, 2, 'each row says when it comes back');
+    // Unread, so the sender is bold; a conversation row read that from a count this view lacks.
+    const sender = [...container.querySelector('[data-msgid="sz-a"]').querySelectorAll('*')]
+      .find(el => el.children.length === 0 && el.textContent === 'Sender');
+    assert.ok(sender, 'the sender is shown');
+    assert.equal(sender.style.fontWeight, '600', 'and shown unread');
+  });
+});
+
 describe('MessageList — selected-row shortcuts', () => {
   test('mark unread updates a selected GTD rail copy and its section row', async () => {
     await mount({ rows: [MESSAGE], threadedView: false });
@@ -167,6 +256,39 @@ describe('MessageList — selected-row shortcuts', () => {
     useStore.getState().setSelectedMessage(null);
     await React.act(async () => { shortcutBus.emit('forward'); shortcutBus.emit('replyAllFromSelection'); await new Promise(r => setTimeout(r, 10)); });
     assert.equal(drafts.length, 2);
+  });
+});
+
+// Deleting a conversation row sends what the thread route returns to bulk-delete, which expunges a
+// copy already in Trash. The route marks that copy in_trash; this account's folder list has not
+// loaded and INBOX.Trash goes by no name the client knows, so only the mark leaves it alone. The ids
+// are this test's own: the delete guards are module state and would hide THREAD from later tests.
+describe('MessageList — deleting a conversation leaves its copy in Trash', () => {
+  test('the bulk-delete request leaves out the copy the thread route marks in_trash', async () => {
+    const row = { ...THREAD, id: 'tr-new', message_id: '<tr-new@example.com>', thread_id: 'thr-tr' };
+    ROUTES['/mail/thread?id=thr-tr&folder=INBOX'] = [200, { messages: [
+      { ...MESSAGE, id: 'tr-old', folder: 'INBOX.Trash', message_id: '<tr-old@example.com>', thread_id: 'thr-tr', in_trash: true },
+      { ...MESSAGE, id: 'tr-new', message_id: '<tr-new@example.com>', thread_id: 'thr-tr', in_trash: false },
+      { ...MESSAGE, id: 'tr-reply', folder: 'Sent', message_id: '<tr-reply@example.com>', thread_id: 'thr-tr', in_trash: false },
+    ] }];
+    await mount({ rows: [row], threadedView: true });
+    await React.act(async () => {
+      useStore.setState({ folders: {}, notifications: [] });
+      useStore.getState().setSelectedMessage(row.id);
+    });
+    CALLS = [];
+    await React.act(async () => { shortcutBus.emit('delete'); await new Promise(r => setTimeout(r, 30)); });
+    // Unmounting sends the pending delete at once instead of after the undo window. Its undo toast
+    // would otherwise be the first thing the Ctrl+Z test below undoes.
+    await React.act(async () => root.unmount());
+    root = null;
+    await React.act(async () => {
+      useStore.setState({ selectedMessageId: null, notifications: [] });
+      await new Promise(r => setTimeout(r, 30));
+    });
+    const request = CALLS.find(c => c.path.endsWith('/mail/messages/bulk-delete'));
+    assert.ok(request, 'expected a bulk-delete request');
+    assert.deepEqual(request.body.ids.sort(), ['tr-new', 'tr-reply']);
   });
 });
 
@@ -268,7 +390,12 @@ describe('MessageList — undo bar length', () => {
     const progress = [...container.querySelectorAll('div')]
       .map(el => el.style.animation)
       .filter(a => a.startsWith('action-bar-progress'));
-    assert.deepEqual(progress.sort(), ['action-bar-progress 4500ms linear forwards', 'action-bar-progress 9876ms linear forwards']);
+    // "<duration> linear <delay> forwards": the delay is what of the window has already gone
+    // (negative), which for a bar raised just now is nothing, or a millisecond or two.
+    const parsed = progress.map(a => a.match(/^action-bar-progress (\d+)ms linear (-?\d+)ms forwards$/));
+    assert.ok(parsed.every(Boolean), progress.join(' | '));
+    assert.deepEqual(parsed.map(m => Number(m[1])).sort((a, b) => a - b), [4500, 9876]);
+    assert.ok(parsed.every(m => Number(m[2]) <= 0 && Number(m[2]) > -50), progress.join(' | '));
     await React.act(async () => { useStore.setState({ notifications: [] }); });
   });
 });
@@ -311,11 +438,11 @@ describe('MessageList — reopening a saved draft keeps its Bcc', () => {
     to_addresses: [{ name: '', email: 'alice@example.com' }], cc_addresses: [],
     in_reply_to: '<parent@example.com>', thread_references: '<root@example.com> <parent@example.com>' };
 
-  const openDraft = async ({ bcc }) => {
-    ROUTES = { '/mail/messages/draft-1/body': [200, { html: '<p>hello</p>', text: 'hello' }], '/mail/messages/draft-1/bcc': bcc };
+  const openDraft = async ({ bcc, body = { html: '<p>hello</p>', text: 'hello' }, draft = DRAFT }) => {
+    ROUTES = { '/mail/messages/draft-1/body?remoteImages=1': [200, body], '/mail/messages/draft-1/bcc': bcc };
     const opened = [];
     await React.act(async () => { useStore.setState({ openCompose: d => opened.push(d), notifications: [], selectedMessageId: null }); });
-    await mount({ rows: [DRAFT], threadedView: false, folder: 'Drafts' });
+    await mount({ rows: [draft], threadedView: false, folder: 'Drafts' });
     const row = container.querySelector('[data-msgid="draft-1"]');
     assert.ok(row, 'expected a row for the draft');
     await React.act(async () => {
@@ -334,6 +461,30 @@ describe('MessageList — reopening a saved draft keeps its Bcc', () => {
     assert.deepEqual(opened[0].bcc, bcc);
     assert.equal(opened[0].inReplyTo, DRAFT.in_reply_to);
     assert.equal(opened[0].references, DRAFT.thread_references);
+  });
+
+  // Saving replaces the draft and compose saves no attachments, so compose has to know about them:
+  // it then sends them from the draft's own parts and refuses to save over it.
+  test('a draft with attachments hands compose its parts', async () => {
+    const opened = await openDraft({ bcc: [200, { bcc: [] }], draft: { ...DRAFT, has_attachments: true },
+      body: { html: '<p>hello</p>', attachments: [{ part: '2', filename: 'report.pdf', size: 1200 }] } });
+    assert.equal(opened.length, 1);
+    assert.equal(opened[0].externalAttachments.length, 1);
+    assert.deepEqual(opened[0].forwardedAttachments, [{ messageId: 'draft-1', part: '2', filename: 'report.pdf', size: 1200 }]);
+    assert.equal(opened[0].unresolvedExternalAttachments, false);
+  });
+
+  test('a draft flagged with attachments that are not listed cannot be saved over', async () => {
+    const opened = await openDraft({ bcc: [200, { bcc: [] }], draft: { ...DRAFT, has_attachments: true },
+      body: { html: '<p>hello</p>', attachments: [] } });
+    assert.equal(opened[0].unresolvedExternalAttachments, true);
+  });
+
+  test('a draft without attachments stays an ordinary draft', async () => {
+    const opened = await openDraft({ bcc: [200, { bcc: [] }] });
+    assert.deepEqual(opened[0].externalAttachments, []);
+    assert.deepEqual(opened[0].forwardedAttachments, []);
+    assert.equal(opened[0].unresolvedExternalAttachments, false);
   });
 
   test('a draft whose Bcc cannot be read opens read-only, with an error, never in compose', async () => {
@@ -434,3 +585,1664 @@ describe('MessageList reply draft indicators', () => {
     assert.equal(container.querySelector('[aria-label="Open reply draft"]'), null);
   });
 });
+
+describe('plugin row metadata', () => {
+  test('shows GTD chips on flat and threaded inbox rows only for activated accounts', async () => {
+    await import('../plugins/gtd/index.jsx');
+    const { patchGtdMetadata, clearGtdMetadata } = await import('../plugins/gtd/metadataStore.js');
+    try {
+      for (const [row, threadedView] of [[MESSAGE, false], [THREAD, true]]) {
+        await mount({ rows: [row], threadedView });
+        await React.act(async () => {
+          useStore.setState({ accounts: [{ ...ACCOUNT, gtd_enabled: true }], enabledPlugins: ['gtd'], activeGtdTab: null });
+          patchGtdMetadata(row, 'todo', row.date);
+        });
+        assert.ok(container.querySelector(`[data-msgid="${row.id}"] [aria-label="gtd.state.todo"]`));
+        await React.act(async () => { useStore.setState({ enabledPlugins: [] }); });
+        assert.equal(container.querySelector('[aria-label="gtd.state.todo"]'), null);
+        await React.act(async () => {
+          useStore.setState({ enabledPlugins: ['gtd'], accounts: [ACCOUNT] });
+        });
+        assert.equal(container.querySelector('[aria-label="gtd.state.todo"]'), null);
+      }
+    } finally {
+      await React.act(async () => { clearGtdMetadata(); useStore.setState({ enabledPlugins: [], accounts: [ACCOUNT] }); });
+    }
+  });
+});
+
+describe('MessageList — a conversation another account also received (#476)', () => {
+  // One email delivered to two of the reader's accounts is two mailbox items, and the thread
+  // route returns both so the conversation can show them. In acct-1's own view its row
+  // stands for acct-1's copies only, so that is all a conversation action may touch.
+  // Each test uses its own thread number: the read and delete guards are module state. The thread
+  // route marks every message is_draft.
+  const ACCOUNT_B = { ...ACCOUNT, id: 'acct-2', email_address: 'b@example.com', name: 'B' };
+  const conversation = (n, { unified = false } = {}) => {
+    const date = new Date(Date.now() - n * 60_000).toISOString();
+    const older = { ...MESSAGE, id: `a-old-${n}`, uid: 100 + n, message_id: `<old-${n}@example.com>`, thread_id: `thr-${n}`, date: new Date(Date.now() - n * 60_000 - 3_600_000).toISOString() };
+    const newest = { ...MESSAGE, id: `a-new-${n}`, uid: 200 + n, message_id: `<new-${n}@example.com>`, thread_id: `thr-${n}`, date };
+    const copy = { ...newest, id: `b-new-${n}`, account_id: 'acct-2' };
+    ROUTES[`/mail/thread?id=thr-${n}&folder=INBOX${unified ? '&unified=true' : ''}`] = [200, { messages: [older, newest, copy].map(m => ({ ...m, is_draft: false })) }];
+    return { ...newest, message_count: 2, unread_count: 2 };
+  };
+  const settle = () => React.act(async () => { await new Promise(r => setTimeout(r, 30)); });
+  // ThreadRow shows its hover cluster from the header's onMouseEnter, so the event starts there.
+  const hoverClick = async (msgid, title) => {
+    const header = container.querySelector(`[data-msgid="${msgid}"] [draggable]`);
+    await React.act(async () => { header.dispatchEvent(new dom.window.MouseEvent('mouseover', { bubbles: true })); });
+    const button = container.querySelector(`[data-msgid="${msgid}"] button[title="${title}"]`);
+    assert.ok(button, `expected a ${title} button on ${msgid}`);
+    await React.act(async () => { button.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true })); });
+    await settle();
+  };
+  const idsSentTo = pattern => CALLS.filter(c => pattern.test(c.path)).flatMap(c => c.body?.ids || []).sort();
+  // Unmounting sends a pending delete at once instead of after the 4.5 s undo window. Its undo
+  // toast is dropped too, or the next mount renders it with a timer that outlives the file.
+  const flushDeletes = async () => {
+    await React.act(async () => root.unmount());
+    root = null;
+    useStore.setState({ notifications: [] });
+    await settle();
+    const single = CALLS.filter(c => c.method === 'DELETE').map(c => c.path.split('/').pop());
+    return [...idsSentTo(/bulk-delete/), ...single].sort();
+  };
+  const start = async (rows, opts = {}) => {
+    await mount({ rows, threadedView: true, accounts: [ACCOUNT, ACCOUNT_B], ...opts });
+    await React.act(async () => { useStore.setState({ hoverQuickActions: true, hoverActionSet: ['markRead', 'star', 'delete', 'move'] }); });
+    CALLS = [];
+  };
+
+  test('mark read sends only the row account\'s copies', async () => {
+    const row = conversation(1);
+    await start([row]);
+    await hoverClick(row.id, 'contextMenu.markRead');
+    assert.deepEqual(idsSentTo(/bulk-read/), ['a-new-1', 'a-old-1']);
+  });
+
+  test('star sends only the row account\'s copies', async () => {
+    const row = conversation(2);
+    await start([row]);
+    await hoverClick(row.id, 'contextMenu.star');
+    const starred = CALLS.map(c => c.path.match(/messages\/([^/]+)\/star$/)?.[1]).filter(Boolean).sort();
+    assert.deepEqual(starred, ['a-new-2', 'a-old-2']);
+  });
+
+  test('delete from the keyboard sends only the row account\'s copies', async () => {
+    const row = conversation(3);
+    await start([row]);
+    await React.act(async () => { useStore.getState().setSelectedMessage(row.id); });
+    await React.act(async () => { shortcutBus.emit('delete'); });
+    await settle();
+    assert.deepEqual(await flushDeletes(), ['a-new-3', 'a-old-3']);
+  });
+
+  test('deleting selected conversation rows sends only each row account\'s copies', async () => {
+    const one = conversation(4);
+    const two = conversation(5);
+    await start([one, two]);
+    await React.act(async () => { useStore.getState().setSelectedMessage(one.id); });
+    const header = container.querySelector(`[data-msgid="${two.id}"] [draggable]`);
+    await React.act(async () => {
+      header.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true, cancelable: true, ctrlKey: true }));
+    });
+    await React.act(async () => { shortcutBus.emit('delete'); });
+    await settle();
+    assert.deepEqual(await flushDeletes(), ['a-new-4', 'a-new-5', 'a-old-4', 'a-old-5']);
+  });
+
+  test('an expanded conversation shows the other account\'s copy as the server left it', async () => {
+    const row = conversation(6);
+    await start([row]);
+    const toggle = container.querySelector(`[data-msgid="${row.id}"] button[aria-expanded]`);
+    await React.act(async () => { toggle.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true })); });
+    await settle();
+    await hoverClick(row.id, 'contextMenu.markRead');
+    await hoverClick(row.id, 'contextMenu.star');
+    const cached = id => useStore.getState().threadMessages['thr-6'].find(m => m.id === id);
+    assert.equal(cached('a-old-6').is_read, true, 'the row account\'s copies show as read');
+    assert.equal(cached('a-old-6').is_starred, true, 'and as starred');
+    assert.equal(cached('b-new-6').is_read, false, 'the copy the server left unread is not shown as read');
+    assert.equal(cached('b-new-6').is_starred, false, 'nor as starred');
+  });
+
+  test('in the unified inbox a conversation row still marks every account\'s copy read', async () => {
+    const row = conversation(7, { unified: true });
+    await start([row], { accountId: null });
+    await hoverClick(row.id, 'contextMenu.markRead');
+    assert.deepEqual(idsSentTo(/bulk-read/), ['a-new-7', 'a-old-7', 'b-new-7']);
+  });
+
+  test('in the unified inbox marking a row read still shows every cached copy read', async () => {
+    // A sent reply refreshes the cached conversation across every enabled account (ComposeModal),
+    // so it can hold a copy from an account left out of the unified inbox, which the unified
+    // action never fetches. Left unread, that copy would turn the row unread again on the next echo.
+    const row = conversation(8, { unified: true });
+    await start([row], { accountId: null });
+    const served = ROUTES['/mail/thread?id=thr-8&folder=INBOX&unified=true'][1].messages;
+    const leftOut = { ...served[1], id: 'c-new-8', account_id: 'acct-3' };
+    await React.act(async () => { useStore.getState().setThreadMessages('thr-8', [...served, leftOut]); });
+    await hoverClick(row.id, 'contextMenu.markRead');
+    const unread = useStore.getState().threadMessages['thr-8'].filter(m => !m.is_read).map(m => m.id);
+    assert.deepEqual(unread, [], 'every cached copy shows as read');
+    // The WebSocket echo of the mark-read, for a copy that is not the row.
+    await React.act(async () => { useStore.getState().updateMessage('a-old-8', { is_read: true }); });
+    const after = useStore.getState().messages.find(m => m.id === row.id);
+    assert.equal(after.unread_count, 0, 'and the row stays read');
+  });
+
+  test('in the unified inbox starring a row still shows every cached copy starred', async () => {
+    // The unified row stars every unified account's copy on the server, so the cached conversation
+    // shows them all starred, the other account's included.
+    const row = conversation(12, { unified: true });
+    await start([row], { accountId: null });
+    const served = ROUTES['/mail/thread?id=thr-12&folder=INBOX&unified=true'][1].messages;
+    await React.act(async () => { useStore.getState().setThreadMessages('thr-12', served); });
+    await hoverClick(row.id, 'contextMenu.star');
+    const starred = CALLS.map(c => c.path.match(/messages\/([^/]+)\/star$/)?.[1]).filter(Boolean).sort();
+    assert.deepEqual(starred, ['a-new-12', 'a-old-12', 'b-new-12'], 'every copy is starred on the server');
+    const unstarred = useStore.getState().threadMessages['thr-12'].filter(m => !m.is_starred).map(m => m.id);
+    assert.deepEqual(unstarred, [], 'and every cached copy shows as starred');
+  });
+
+  test('picking the other account\'s copy under the row ends what an earlier notification parked', async () => {
+    // A notification tap parks the copy it opens under __dl_<id>, and the entry outlives the
+    // open. Left in place, picking the same copy under acct-1's row later still counted as parked,
+    // and the reading pane acted for acct-2's conversation from acct-1's row.
+    const row = conversation(9);
+    await start([row]);
+    const copy = ROUTES['/mail/thread?id=thr-9&folder=INBOX'][1].messages[2];
+    await React.act(async () => { useStore.getState().setThreadMessages(`__dl_${copy.id}`, [copy]); });
+    const toggle = container.querySelector(`[data-msgid="${row.id}"] button[aria-expanded]`);
+    await React.act(async () => { toggle.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true })); });
+    await settle();
+    // The expanded block lists the cached conversation in order: older, newest, then the copy.
+    const subRows = container.querySelector(`[data-msgid="${row.id}"]`).lastElementChild.children;
+    await React.act(async () => { subRows[2].dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true })); });
+    await settle();
+    const { selectedMessageId, messages, threadMessages } = useStore.getState();
+    assert.equal(selectedMessageId, copy.id, 'the copy is selected');
+    const { parked } = resolveConversationSelection({ selectedMessageId, pool: messages, threadMessages });
+    assert.equal(parked, false, 'it stands for the row it was picked under');
+  });
+
+  // Every other pick of a row ends a leftover park the same way. While the row is listed the entry
+  // does nothing, but once a refresh drops the row (another account's message an undo put in this
+  // list), the entry alone would still count the open message as parked.
+  const park = message => React.act(async () => { useStore.getState().setThreadMessages(`__dl_${message.id}`, [message]); });
+  const stillParked = id => {
+    const { selectedMessageId, threadMessages } = useStore.getState();
+    assert.equal(selectedMessageId, id, `${id} is picked`);
+    return resolveConversationSelection({ selectedMessageId, pool: [], threadMessages }).parked;
+  };
+
+  test('opening a row\'s reply draft picks the row as a click does', async (t) => {
+    // The server here has no draft to open, which the reader is told; later tests expect no notices.
+    t.after(() => React.act(async () => { useStore.setState({ notifications: [], replyDrafts: {} }); }));
+    for (const [row, threadedView] of [[{ ...MESSAGE, id: 'b-row', account_id: 'acct-2' }, false], [conversation(14), true]]) {
+      await start([row], { threadedView });
+      await React.act(async () => { useStore.setState({ replyDrafts: { [row.id]: { exists: true } } }); });
+      await park(row);
+      const draftButton = container.querySelector(`[data-msgid="${row.id}"] [aria-label="Open reply draft"]`);
+      await React.act(async () => { draftButton.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true })); });
+      await settle();
+      assert.equal(stillParked(row.id), false, threadedView ? 'from a conversation row' : 'from a message row');
+    }
+  });
+
+  test('j, k and o pick a row as a click does', async () => {
+    const rows = [{ ...MESSAGE, id: 'b-j1', account_id: 'acct-2' }, { ...MESSAGE, id: 'b-j2', account_id: 'acct-2', uid: 2, message_id: '<j2@example.com>' }];
+    await start(rows, { threadedView: false });
+    await React.act(async () => { useStore.getState().setSelectedMessage(null); });
+    for (const [key, id] of [['openMessage', 'b-j1'], ['nextMessage', 'b-j2'], ['prevMessage', 'b-j1']]) {
+      await park(rows.find(r => r.id === id));
+      await React.act(async () => { shortcutBus.emit(key); });
+      assert.equal(stillParked(id), false, key);
+    }
+  });
+
+  test('in Drafts the move to the next row picks it from the list too', async () => {
+    // In Drafts a click opens the composer, so the list's row opener, behind the advance after a
+    // removal and a swipe, only selects the row.
+    const drafts = [{ ...MESSAGE, id: 'd-1', folder: 'Drafts' }, { ...MESSAGE, id: 'd-2', uid: 2, folder: 'Drafts', message_id: '<d2@example.com>' }];
+    await start(drafts, { threadedView: false, folder: 'Drafts' });
+    await React.act(async () => { useStore.getState().setSelectedMessage('d-1'); });
+    await park(drafts[1]);
+    await React.act(async () => { openAdjacentRow('next'); });
+    assert.equal(stillParked('d-2'), false);
+  });
+
+  test('in Drafts a draft that cannot open in the composer is picked from the list too', async (t) => {
+    // A click opens the composer. When the draft's Bcc cannot be read, or its body cannot be fetched
+    // at all, the draft is selected instead, and that is a pick from the list as much as the click.
+    t.mock.method(console, 'error', () => {});
+    const draft = { ...MESSAGE, id: 'd-9', folder: 'Drafts' };
+    const failures = {
+      'its Bcc cannot be read': { '/mail/messages/d-9/bcc': [502, { error: 'Bcc unreadable' }] },
+      'its body cannot be fetched': {
+        '/mail/messages/d-9/body?remoteImages=1': [500, { error: 'Body unavailable' }],
+        '/mail/messages/d-9/bcc': [200, { bcc: [] }],
+      },
+    };
+    t.after(() => React.act(async () => {
+      for (const routes of Object.values(failures)) for (const path of Object.keys(routes)) delete ROUTES[path];
+      useStore.setState({ notifications: [], selectedMessageId: null });
+    }));
+    for (const [when, routes] of Object.entries(failures)) {
+      Object.assign(ROUTES, routes);
+      await start([draft], { threadedView: false, folder: 'Drafts' });
+      await park(draft);
+      const row = container.querySelector('[data-msgid="d-9"]');
+      await React.act(async () => {
+        (row.querySelector('[draggable]') || row).dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true, cancelable: true }));
+      });
+      await settle();
+      assert.equal(stillParked('d-9'), false, when);
+      for (const path of Object.keys(routes)) delete ROUTES[path];
+    }
+  });
+
+  // A notification tap parks the copy it opens, and the reading pane acts for that copy's account
+  // even when the row's cached conversation holds it too. 'e' must not archive the row instead.
+  const archiveParked = async (row, parked) => {
+    const toggle = container.querySelector(`[data-msgid="${row.id}"] button[aria-expanded]`);
+    await React.act(async () => { toggle.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true })); });
+    await settle();
+    await React.act(async () => {
+      useStore.getState().setThreadMessages(`__dl_${parked.id}`, [parked]);
+      useStore.getState().setSelectedMessage(parked.id);
+    });
+    await React.act(async () => { shortcutBus.emit('archive'); });
+    await settle();
+  };
+
+  test('archive from the keyboard leaves the row alone when the opened copy is another account\'s, and says so', async (t) => {
+    t.after(() => React.act(async () => { useStore.setState({ notifications: [] }); }));
+    const row = conversation(10);
+    await start([row]);
+    await archiveParked(row, ROUTES['/mail/thread?id=thr-10&folder=INBOX'][1].messages[2]);
+    assert.ok(useStore.getState().messages.some(m => m.id === row.id), 'acct-1\'s row is not archived');
+    // A notice and nothing else: no undo toast, so nothing is pending.
+    assert.deepEqual(useStore.getState().notifications.map(n => n.title), ['message.archived.otherAccountMessage']);
+  });
+
+  test('archive from the keyboard still archives the row when the opened copy is the row account\'s', async () => {
+    const row = conversation(11);
+    await start([row]);
+    await archiveParked(row, ROUTES['/mail/thread?id=thr-11&folder=INBOX'][1].messages[0]);
+    assert.ok(!useStore.getState().messages.some(m => m.id === row.id), 'the row is archived');
+    // Taken back, so the archive does not commit after the file has finished.
+    const toast = useStore.getState().notifications.find(n => n.onUndo);
+    await React.act(async () => { toast.onUndo(); useStore.setState({ notifications: [] }); });
+    await settle();
+  });
+
+  test('in the unified inbox archive from the keyboard archives the row whichever account\'s copy is opened', async () => {
+    // A unified row stands for every unified account's copies, as the reading pane's Archive does there.
+    const row = conversation(13, { unified: true });
+    await start([row], { accountId: null });
+    await archiveParked(row, ROUTES['/mail/thread?id=thr-13&folder=INBOX&unified=true'][1].messages[2]);
+    assert.ok(!useStore.getState().messages.some(m => m.id === row.id), 'the row is archived');
+    assert.ok(!useStore.getState().notifications.some(n => n.title === 'message.archived.otherAccountMessage'), 'and nothing is refused');
+    const toast = useStore.getState().notifications.find(n => n.onUndo);
+    await React.act(async () => { toast.onUndo(); useStore.setState({ notifications: [] }); });
+    await settle();
+  });
+});
+
+// A delayed read-on-open still pending when the reader marks the message read or unread by hand
+// (#683). The list's timer was a bare setTimeout nothing else could cancel: a manual read was
+// counted twice when it ran out, and a manual unread was undone by it, on the server too.
+describe('MessageList — a manual read or unread cancels the delayed read-on-open (#683)', () => {
+  const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+  const readCalls = () => CALLS.filter(c => /bulk-read/.test(c.path)).map(c => c.body.read);
+  let prefs;
+  // Each test opens its own message: a read leaves the id in the module's 10 s read guard, which
+  // would show the next test's copy of the same id as read.
+  let seq = 0;
+  let id;
+  const open = async () => {
+    const row = container.querySelector(`[data-msgid="${id}"]`);
+    const target = row.querySelector('[draggable]') || row;
+    await React.act(async () => {
+      target.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true, cancelable: true }));
+    });
+  };
+  const start = async (opts = {}) => {
+    id = `delay-${++seq}`;
+    prefs = { markReadBehavior: useStore.getState().markReadBehavior, markReadDelay: useStore.getState().markReadDelay };
+    await mount({ rows: [{ ...MESSAGE, id, message_id: `<${id}@example.com>`, is_read: false }], threadedView: false, ...opts });
+    await React.act(async () => {
+      useStore.setState({ markReadBehavior: 'delay', markReadDelay: 1, unreadCounts: { byAccount: { 'acct-1': 1 }, total: 1 } });
+    });
+    CALLS = [];
+    await open();
+  };
+  const outlastDelay = () => React.act(async () => { await sleep(1300); });
+  const finish = async () => {
+    await React.act(async () => { useStore.setState({ ...prefs, selectedMessageId: null }); });
+  };
+
+  test('B: m marks it read once, not again when the delay runs out', async () => {
+    await start();
+    await React.act(async () => { shortcutBus.emit('toggleRead'); });
+    await outlastDelay();
+    assert.deepEqual(readCalls(), [true]);
+    assert.equal(useStore.getState().messages[0].is_read, true);
+    await finish();
+  });
+
+  test('A: m to read then m to unread stays unread after the delay', async () => {
+    await start();
+    await React.act(async () => { shortcutBus.emit('toggleRead'); });
+    await React.act(async () => { shortcutBus.emit('toggleRead'); });
+    await outlastDelay();
+    assert.deepEqual(readCalls(), [true, false]);
+    assert.equal(useStore.getState().messages[0].is_read, false);
+    await finish();
+  });
+
+  test('B: the context menu Mark as read sends one read, not two', async () => {
+    await start();
+    const row = container.querySelector(`[data-msgid="${id}"]`);
+    const target = row.querySelector('[draggable]') || row;
+    await React.act(async () => {
+      target.dispatchEvent(new dom.window.MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 10, clientY: 10 }));
+    });
+    const item = [...dom.window.document.querySelectorAll('div, button')]
+      .filter(el => el.textContent === 'contextMenu.markRead').pop();
+    assert.ok(item, 'the context menu offers Mark as read');
+    await React.act(async () => { item.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true })); await sleep(10); });
+    await outlastDelay();
+    assert.deepEqual(readCalls(), [true]);
+    await finish();
+  });
+
+  test('u after opening keeps it unread past the delay', async () => {
+    await start();
+    await React.act(async () => { shortcutBus.emit('markUnread'); });
+    await outlastDelay();
+    assert.deepEqual(readCalls(), []);
+    assert.equal(useStore.getState().messages[0].is_read, false);
+    await finish();
+  });
+
+  test('left alone, the delayed read still happens once', async () => {
+    await start();
+    await outlastDelay();
+    assert.deepEqual(readCalls(), [true]);
+    await finish();
+  });
+});
+
+// A refresh that arrives while the list is loading (#682): it used to be dropped, so mail whose
+// new_messages event landed during the first load stayed hidden until the next event.
+describe('MessageList — a refresh during a load runs when the load finishes (#682)', () => {
+  test('the held refresh fetches again and shows the new mail', async () => {
+    const M2 = { ...MESSAGE, id: 'msg-new', uid: 2, message_id: '<new@example.com>', subject: 'Arrived during load' };
+    await mount({ rows: [MESSAGE], threadedView: false });
+    const realFetch = globalThis.fetch;
+    let release;
+    const held = new Promise(r => { release = r; });
+    let listCalls = 0;
+    globalThis.fetch = async (url, opts) => {
+      if (String(url).includes('/mail/messages?')) {
+        listCalls += 1;
+        // The first load is held; the refresh after it sees the mail that arrived meanwhile.
+        if (listCalls === 1) { await held; SERVED = [MESSAGE]; }
+        else SERVED = [M2, MESSAGE];
+      }
+      return realFetch(url, opts);
+    };
+    try {
+      // Reload the list as a change of folder does, and hold it.
+      await React.act(async () => { useStore.getState().setSelectedFolder?.('INBOX'); useStore.setState(s => ({ messagesRefreshToken: s.messagesRefreshToken + 1 })); });
+      assert.equal(useStore.getState().loadingMessages, true, 'the load is in flight');
+      await React.act(async () => { window.dispatchEvent(new dom.window.CustomEvent('mailflow:refresh')); });
+      await React.act(async () => { release(); await new Promise(r => setTimeout(r, 20)); });
+      assert.ok(listCalls >= 2, `the held refresh ran after the load (list fetches: ${listCalls})`);
+      assert.ok(container.querySelector('[data-msgid="msg-new"]'), 'the new mail is listed');
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  });
+});
+
+// A refresh that arrives while a search is shown used to be dropped, and clearing the search did
+// not reload the folder, so it came back as it was before the search.
+describe('MessageList: a refresh during a search runs when the search is cleared', () => {
+  test('the folder shows mail that arrived while searching', async () => {
+    const M2 = { ...MESSAGE, id: 'msg-during-search', uid: 3, message_id: '<during@example.com>', subject: 'Arrived while searching' };
+    await mount({ rows: [MESSAGE], threadedView: false });
+    await React.act(async () => { useStore.setState({ searchQuery: 'invoice' }); await new Promise(r => setTimeout(r, 400)); });
+    SERVED = [M2, MESSAGE];
+    await React.act(async () => { window.dispatchEvent(new dom.window.CustomEvent('mailflow:refresh')); });
+    await React.act(async () => { useStore.setState({ searchQuery: '' }); await new Promise(r => setTimeout(r, 30)); });
+    assert.ok(container.querySelector('[data-msgid="msg-during-search"]'), 'the folder was reloaded');
+  });
+});
+
+// A read still in flight (from opening a message) and a manual read state set over it: its reply
+// or failure must not undo what the user chose, and a refresh in the meantime keeps the row as
+// the user left it.
+const { applyMarkRead } = await import('../utils/markRead.js');
+describe('MessageList: manual read state over a read in flight', () => {
+  const A = { ...MESSAGE, id: 'rf-a', uid: 31, message_id: '<rf-a@example.com>', subject: 'First in flight' };
+  const B = { ...MESSAGE, id: 'rf-b', uid: 32, message_id: '<rf-b@example.com>', subject: 'Second in flight' };
+  const settle = () => React.act(async () => { await new Promise(r => setTimeout(r, 30)); });
+  const row = id => useStore.getState().messages.find(m => m.id === id);
+  // bulk-read requests for exactly `ids` wait until the test answers them.
+  function holdBulkRead(ids) {
+    const realFetch = globalThis.fetch;
+    const held = [];
+    globalThis.fetch = (url, opts = {}) => {
+      const body = typeof opts.body === 'string' ? JSON.parse(opts.body) : null;
+      if (String(url).includes('/mail/messages/bulk-read') && JSON.stringify(body?.ids) === JSON.stringify(ids)) {
+        return new Promise(resolve => held.push(ok => resolve({ ok, status: ok ? 200 : 500, headers: { get: () => 'application/json' }, json: async () => (ok ? {} : { error: 'IMAP down' }), text: async () => '' })));
+      }
+      return realFetch(url, opts);
+    };
+    return { held, restore: () => { globalThis.fetch = realFetch; } };
+  }
+
+  test('bulk Mark as read: the open\'s read failing afterwards does not roll the row back to unread', async (t) => {
+    await mount({ rows: [A, B], threadedView: false });
+    const hold = holdBulkRead([A.id]);
+    t.mock.method(console, 'error', () => {});
+    try {
+      await React.act(async () => { applyMarkRead(row(A.id)); });
+      // Pick both rows, as a modifier-click does, with the open row as the anchor.
+      await React.act(async () => { useStore.getState().setSelectedMessage(A.id); });
+      const target = container.querySelector(`[data-msgid="${B.id}"] [draggable]`);
+      await React.act(async () => { target.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true, cancelable: true, ctrlKey: true })); });
+      const bulk = container.querySelector('[title="messageList.markReadSelected"]');
+      assert.ok(bulk, 'expected the bulk Mark as read button');
+      await React.act(async () => { bulk.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true })); });
+      await settle();
+      assert.equal(row(A.id).is_read, true);
+      assert.equal(row(B.id).is_read, true);
+      await React.act(async () => { hold.held[0](false); });
+      await settle();
+      assert.equal(row(A.id).is_read, true, 'the failed open read is not rolled back over the bulk read');
+    } finally {
+      hold.restore();
+      await React.act(async () => { useStore.getState().setSelectedMessage(null); });
+    }
+  });
+
+  test('a whole conversation marked read stays read, count and all, through a refresh before the server catches up', async () => {
+    const thread = { ...MESSAGE, id: 'rf-t', uid: 33, message_id: '<rf-t@example.com>', thread_id: 'thr-rf', message_count: 3, unread_count: 2 };
+    const older = { ...thread, id: 'rf-t-old', uid: 34, message_id: '<rf-t-old@example.com>', date: new Date(Date.now() - 3_600_000).toISOString() };
+    ROUTES['/mail/thread?id=thr-rf&folder=INBOX'] = [200, { messages: [older, thread].map(m => ({ ...m, is_draft: false })) }];
+    await mount({ rows: [thread], threadedView: true });
+    await React.act(async () => { useStore.setState({ hoverQuickActions: true, hoverActionSet: ['markRead', 'star', 'delete', 'move'] }); });
+    const hold = holdBulkRead([older.id, thread.id].sort());
+    const realHeld = hold.held;
+    try {
+      const header = container.querySelector(`[data-msgid="${thread.id}"] [draggable]`);
+      await React.act(async () => { header.dispatchEvent(new dom.window.MouseEvent('mouseover', { bubbles: true })); });
+      const button = container.querySelector(`[data-msgid="${thread.id}"] button[title="contextMenu.markRead"]`);
+      assert.ok(button, 'expected the row\'s Mark as read');
+      await React.act(async () => { button.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true })); });
+      await settle();
+      assert.deepEqual([row(thread.id).is_read, row(thread.id).unread_count], [true, 0]);
+      // A sync's refresh lands before the read has reached the server: it still says 2 unread.
+      await React.act(async () => { window.dispatchEvent(new CustomEvent('mailflow:refresh')); });
+      await settle();
+      assert.deepEqual([row(thread.id).is_read, row(thread.id).unread_count], [true, 0]);
+    } finally {
+      for (const answer of realHeld) answer(true);
+      hold.restore();
+      await settle();
+    }
+  });
+});
+
+const { bodyCache } = await import('../utils/bodyCache.js');
+
+// #677: a row's body loads while the mouse rests on it. A body request marked as a prefetch and
+// nothing else: prefetching must not mark the message read, nor ask for its remote images.
+describe('MessageList: a row\'s body loads while the mouse rests on it', () => {
+  const row = (id, extra = {}) => ({ ...MESSAGE, id, uid: id.length, message_id: `<${id}@example.com>`, subject: id, ...extra });
+  const PointerEvent = dom.window.PointerEvent || class extends dom.window.MouseEvent {
+    constructor(type, init = {}) { super(type, init); this.pointerType = init.pointerType; }
+  };
+  let x = 10;
+  const move = async (msgid, { pointerType = 'mouse', same = false } = {}) => {
+    const target = container.querySelector(`[data-msgid="${msgid}"]`).querySelector('[draggable]');
+    if (!same) x += 1;
+    await React.act(async () => {
+      target.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, pointerType, clientX: x, clientY: 20 }));
+    });
+  };
+  const list = () => container.querySelector('[data-msgid]').closest('[tabindex]');
+  const settle = ms => React.act(async () => { await new Promise(r => setTimeout(r, ms)); });
+  const bodyCalls = () => CALLS.filter(c => c.path.includes('/body')).map(c => `${c.method} ${c.path.replace(/^.*\/api/, '')}`);
+  // Every test uses an account of its own: the prefetch budget is kept per account.
+  let n = 0;
+  const mountRows = async (rows, acct = { ...ACCOUNT, id: `acct-hover-${++n}` }) => {
+    bodyCache.clear();
+    await mount({ rows: rows.map(r => ({ ...r, account_id: acct.id })), threadedView: false, accounts: [acct], accountId: acct.id });
+    useStore.setState({ folders: { [acct.id]: [{ path: 'INBOX', name: 'INBOX' }, { path: 'Drafts', name: 'Drafts', special_use: '\\Drafts' }] } });
+    CALLS = [];
+  };
+
+  test('fetches only the body, as a prefetch, marking nothing read and asking for no remote images', async () => {
+    await mountRows([MESSAGE, row('msg-hover')]);
+    await move('msg-hover');
+    await settle(450);
+    // The list's batched tag lookup for its rows is not part of the prefetch.
+    const calls = CALLS.filter(c => !c.path.includes('/api/tags/'));
+    assert.deepEqual(calls.map(c => `${c.method} ${c.path.replace(/^.*\/api/, '')}`), ['GET /mail/messages/msg-hover/body?prefetch=1']);
+    assert.equal(useStore.getState().selectedMessageId, null, 'nothing opened');
+    assert.equal(useStore.getState().messages.find(m => m.id === 'msg-hover').is_read, false);
+  });
+
+  test('not for a touch, nor for a row the pointer only passed over', async () => {
+    await mountRows([MESSAGE, row('msg-hover')]);
+    await move('msg-hover', { pointerType: 'touch' });
+    await settle(450);
+    assert.deepEqual(bodyCalls(), [], 'a touch is not a hover');
+    await move('msg-hover');
+    await settle(100);
+    // React derives its leave from pointerout toward nothing.
+    await React.act(async () => { list().dispatchEvent(new PointerEvent('pointerout', { bubbles: true, pointerType: 'mouse', relatedTarget: null })); });
+    await settle(450);
+    assert.deepEqual(bodyCalls(), [], 'left before the delay');
+  });
+
+  test('scrolling rows under a parked pointer does not count as resting on them', async () => {
+    await mountRows([MESSAGE, row('msg-a'), row('msg-b')]);
+    await move('msg-a');
+    await settle(100);
+    await React.act(async () => { list().dispatchEvent(new dom.window.Event('scroll')); });
+    // What a browser reports as the list scrolls under the pointer: the same place, another row.
+    await move('msg-b', { same: true });
+    await settle(450);
+    assert.deepEqual(bodyCalls(), [], 'neither the row it was on nor the one scrolled under it');
+    await move('msg-b');
+    await settle(450);
+    assert.deepEqual(bodyCalls(), ['GET /mail/messages/msg-b/body?prefetch=1'], 'a real move counts again');
+  });
+
+  test('skips a draft', async () => {
+    await mountRows([MESSAGE, row('msg-draft', { folder: 'Drafts' })]);
+    await move('msg-draft');
+    await settle(450);
+    assert.deepEqual(bodyCalls(), []);
+  });
+
+  test('never for Yahoo or PurelyMail, which the server never prefetches for', async () => {
+    for (const host of ['imap.mail.yahoo.com', 'imap.purelymail.com']) {
+      await mountRows([MESSAGE, row('msg-a')], { ...ACCOUNT, id: `acct-hover-${++n}`, imap_host: host });
+      await move('msg-a');
+      await settle(450);
+      assert.deepEqual(bodyCalls(), [], host);
+    }
+  });
+
+  test('a server that never prefetches for the account stops it for the session', async () => {
+    ROUTES = { '/mail/messages/msg-a/body?prefetch=1': [204, null, { 'X-Prefetch': 'never' }] };
+    try {
+      await mountRows([MESSAGE, row('msg-a'), row('msg-b')]);
+      await move('msg-a');
+      await settle(450);
+      await move('msg-b');
+      await settle(450);
+      assert.deepEqual(bodyCalls(), ['GET /mail/messages/msg-a/body?prefetch=1']);
+    } finally {
+      ROUTES = {};
+    }
+  });
+
+  test('a throttle pause outlasts the list being mounted again', async () => {
+    const acct = { ...ACCOUNT, id: `acct-hover-${++n}` };
+    ROUTES = { '/mail/messages/msg-a/body?prefetch=1': [503, { error: 'busy', busy: true }] };
+    try {
+      await mountRows([MESSAGE, row('msg-a'), row('msg-b')], acct);
+      await move('msg-a');
+      await settle(450);
+      await mountRows([MESSAGE, row('msg-a'), row('msg-b')], acct); // unmounts and mounts afresh
+      await move('msg-b');
+      await settle(450);
+      assert.deepEqual(bodyCalls(), [], 'still paused');
+    } finally {
+      ROUTES = {};
+    }
+  });
+
+  test('the pauses are forgotten when the app locks or the user changes', async () => {
+    for (const reset of [{ isLocked: true }, { user: { id: `someone-${n}` } }]) {
+      const acct = { ...ACCOUNT, id: `acct-hover-${++n}` };
+      ROUTES = { '/mail/messages/msg-a/body?prefetch=1': [503, { error: 'busy', busy: true }] };
+      try {
+        await mountRows([MESSAGE, row('msg-a'), row('msg-b')], acct);
+        await move('msg-a');
+        await settle(450);
+        await React.act(async () => { useStore.setState(reset); useStore.setState({ isLocked: false }); });
+        CALLS = [];
+        await move('msg-b');
+        await settle(450);
+        assert.deepEqual(bodyCalls(), ['GET /mail/messages/msg-b/body?prefetch=1'], JSON.stringify(reset));
+      } finally {
+        ROUTES = {};
+      }
+    }
+  });
+
+  test('a 503 pauses prefetching for that account', async () => {
+    ROUTES = { '/mail/messages/msg-a/body?prefetch=1': [503, { error: 'busy', busy: true }] };
+    try {
+      await mountRows([MESSAGE, row('msg-a'), row('msg-b')]);
+      await move('msg-a');
+      await settle(450);
+      await move('msg-b');
+      await settle(450);
+      assert.deepEqual(bodyCalls(), ['GET /mail/messages/msg-a/body?prefetch=1']);
+    } finally {
+      ROUTES = {};
+    }
+  });
+});
+
+
+test('mobile sent swipe replies to external To using the delivery alias without a body fetch', async () => {
+  const width = window.innerWidth;
+  const openCompose = useStore.getState().openCompose;
+  let draft;
+  window.innerWidth = 375;
+  try {
+    const account = { ...ACCOUNT, email_address: 'owner@example.test', aliases: [{ id: 'delivered', email: 'alias@example.test' }] };
+    const to = [{ email: 'external@example.test' }];
+    const cc = [{ email: 'extra@example.test' }];
+    useStore.setState({ swipeActions: { left: 'reply', right: 'replyAll' }, openCompose: p => { draft = p; } });
+    for (const threadedView of [false, true]) {
+      const target = threadedView ? [{ email: 'reply@example.test' }] : to;
+      await mount({ rows: [{ ...MESSAGE, from_email: account.email_address, reply_from_email: threadedView ? 'sender@example.test' : account.email_address, reply_from_name: 'Latest', reply_to: threadedView ? target : [{ email: account.email_address }], to_addresses: threadedView ? [{ email: account.email_address }] : to, cc_addresses: cc, delivery_addresses: ['alias@example.test'], thread_id: 'synthetic-thread', message_count: threadedView ? 2 : 1 }], accounts: [account], threadedView });
+      for (const replyAll of [false, true]) {
+        draft = null;
+        CALLS = [];
+        const row = container.querySelector('[data-msgid="msg-1"] .no-callout');
+        assert.ok(row);
+        await React.act(async () => {
+          for (const [type, x] of [['touchstart', 200], ['touchmove', replyAll ? 300 : 100], ['touchend', 100]]) {
+            const event = new window.Event(type, { bubbles: true, cancelable: true });
+            Object.defineProperty(event, 'touches', { value: [{ clientX: x, clientY: 100 }] });
+            row.dispatchEvent(event);
+          }
+        });
+        assert.ok(draft, 'swipe opens compose');
+        assert.deepEqual(draft.to, target);
+        assert.deepEqual(draft.cc, replyAll ? cc : []);
+        assert.deepEqual(draft.originalFrom, target);
+        assert.deepEqual(draft.allRecipients, cc);
+        assert.equal(draft.aliasId, 'delivered');
+        assert.equal(draft.threadId, 'synthetic-thread');
+        assert.equal(CALLS.some(c => c.path.includes('/body')), false);
+      }
+    }
+  } finally {
+    window.innerWidth = width;
+    await React.act(async () => { root.unmount(); root = null; useStore.setState({ composing: false, composeData: null, openCompose, swipeActions: { left: 'archive', right: 'markRead' } }); });
+  }
+});
+
+// #701: a delete reaches the server only when its undo window closes, so a count the server
+// reports in the meantime still includes the message. It must not put it back on the badge.
+describe('MessageList — the badge after deleting the last unread message (#701)', () => {
+  const counts = (n, revision) => ({ byAccount: { 'acct-1': n }, snapshots: { 'acct-1': { revision, known: true, stale: false, observedAt: new Date().toISOString() } } });
+
+  test('a count observed before the delete was sent does not bring the badge back to 1', async (t) => {
+    const row = { ...MESSAGE, id: 'last-unread-701', uid: 701, message_id: '<last-701@example.com>' };
+    await mount({ rows: [row], threadedView: false });
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    t.after(async () => {
+      // Cancel the delete still waiting out its undo window rather than send it.
+      useStore.getState().notifications.find(n => typeof n.onUndo === 'function')?.onUndo();
+      await React.act(async () => { useStore.setState({ notifications: [], selectedMessageId: null }); });
+    });
+    useStore.getState().setUnreadCounts(counts(1, '7010'));
+    await React.act(async () => { useStore.getState().setSelectedMessage(row.id); });
+    await React.act(async () => { shortcutBus.emit('delete'); await new Promise(r => setTimeout(r, 30)); });
+    assert.equal(useStore.getState().unreadCounts.byAccount['acct-1'], 0);
+    // Past the settle floor of a change sent at the keypress, before this one is even sent.
+    t.mock.timers.tick(8000);
+    useStore.getState().setUnreadCounts(counts(1, '7011'));
+    assert.equal(useStore.getState().unreadCounts.byAccount['acct-1'], 0);
+  });
+});
+
+describe('MessageList — sorting a folder (#528, #196)', () => {
+  const listParams = () => CALLS.filter(c => c.path.includes('/mail/messages?'))
+    .map(c => Object.fromEntries(new URL(c.path, 'https://mail.example.invalid').searchParams));
+  const sortButton = () => [...container.querySelectorAll('button[aria-haspopup="menu"]')]
+    .find(b => /^messageList\.sort/.test(b.getAttribute('aria-label') || ''));
+  const menuItem = (text) => [...container.querySelectorAll('[role="menu"] button')].find(b => b.textContent.trim() === text);
+  const click = async (el) => { await React.act(async () => { el.click(); await new Promise(r => setTimeout(r, 0)); }); };
+
+  // The test renders translation keys, not English.
+  test('picking Sender lists the folder A to Z, says so, and keeps it on refresh', async () => {
+    useStore.setState({ listSort: {} });
+    await mount({ rows: [MESSAGE], threadedView: false });
+    assert.equal(listParams().at(-1).sort, undefined, 'newest first sends no order');
+    assert.equal(sortButton().textContent.trim(), 'messageList.sort');
+
+    CALLS = [];
+    await click(sortButton());
+    assert.ok(container.querySelector('[role="menu"]'), 'the menu opens');
+    await click(menuItem('messageList.sortSender'));
+    assert.deepEqual(useStore.getState().listSort, { 'acct-1:INBOX': { sort: 'from', dir: 'asc', starredFirst: false } });
+    const loaded = listParams().at(-1);
+    assert.equal(loaded.sort, 'from');
+    assert.equal(loaded.dir, 'asc');
+    assert.equal(loaded.offset, '0', 'the list loads again from the top');
+    assert.equal(sortButton().textContent.trim(), 'messageList.sortSummary');
+    assert.equal(sortButton().getAttribute('aria-label'), 'messageList.sortedBy');
+
+    await click(menuItem('messageList.starredOnTop'));
+    assert.equal(listParams().at(-1).starredFirst, 'true');
+    assert.equal(sortButton().textContent.trim(), 'messageList.sortSummary · messageList.starredOnTop');
+
+    CALLS = [];
+    await React.act(async () => {
+      window.dispatchEvent(new dom.window.CustomEvent('mailflow:refresh'));
+      await new Promise(r => setTimeout(r, 20));
+    });
+    assert.equal(listParams().at(-1).sort, 'from', 'a refresh keeps the order');
+
+    await click(menuItem('messageList.sortReset'));
+    assert.deepEqual(useStore.getState().listSort, {});
+    assert.equal(listParams().at(-1).sort, undefined);
+    assert.equal(container.querySelector('[role="menu"]'), null, 'the menu closes after a reset');
+  });
+
+  test('each folder keeps its own order', async () => {
+    useStore.setState({ listSort: { 'acct-1:Archive': { sort: 'subject', dir: 'desc', starredFirst: false } } });
+    await mount({ rows: [MESSAGE], threadedView: false });
+    assert.equal(listParams().at(-1).sort, undefined);
+    CALLS = [];
+    await mount({ rows: [{ ...MESSAGE, folder: 'Archive' }], threadedView: false, folder: 'Archive' });
+    assert.equal(listParams().at(-1).sort, 'subject');
+    assert.equal(listParams().at(-1).dir, 'desc');
+    useStore.setState({ listSort: {} });
+  });
+
+  test('Escape closes the menu', async () => {
+    useStore.setState({ listSort: {} });
+    await mount({ rows: [MESSAGE], threadedView: false });
+    await click(sortButton());
+    await React.act(async () => {
+      dom.window.document.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    });
+    assert.equal(container.querySelector('[role="menu"]'), null);
+  });
+
+  test('no sort in the Snoozed view', async () => {
+    await mount({ rows: [], threadedView: false, folder: 'Snoozed', accountId: null });
+    assert.equal(sortButton(), undefined);
+  });
+});
+
+// #597: category tabs say how many messages each holds, with unread apart; an empty tab says
+// that category is empty, not the Inbox; the counts follow list changes.
+describe('MessageList — category totals (#597)', () => {
+  const COUNTS = '/mail/category-counts?accountId=acct-1';
+  const tab = (cat) => [...container.querySelectorAll('button')]
+    .find(b => b.textContent.startsWith(`messageList.categories.${cat}`));
+  const mountCategories = async ({ rows = [MESSAGE], category = 'primary', counts }) => {
+    ROUTES = { [COUNTS]: [200, counts] };
+    useStore.setState({ categorizationEnabled: true, activeGtdTab: null });
+    await mount({ rows, threadedView: false });
+    await React.act(async () => { await new Promise(r => setTimeout(r, 0)); });
+    // The selected category is the list's own state: pick it as a reader does.
+    if (category !== 'primary') {
+      await React.act(async () => { tab(category).click(); await new Promise(r => setTimeout(r, 0)); });
+    }
+  };
+
+  test('a tab shows its total and, apart, its unread', async () => {
+    await mountCategories({ counts: { counts: { primary: 1, automated: 0 }, totals: { primary: 3, automated: 2 } } });
+    assert.equal(tab('primary').textContent, 'messageList.categories.primary31');
+    assert.equal(tab('automated').textContent, 'messageList.categories.automated2', 'all read: total, no unread badge');
+    assert.equal(tab('social').textContent, 'messageList.categories.social0');
+    assert.equal(tab('automated').getAttribute('title'), 'messageList.categoryCountTitle');
+  });
+
+  test('an empty tab names its category, and says whether others have mail', async () => {
+    await mountCategories({ rows: [], category: 'social', counts: { counts: { primary: 1 }, totals: { primary: 3 } } });
+    assert.match(container.textContent, /messageList\.emptyCategory(?!Others|None)/);
+    assert.match(container.textContent, /messageList\.emptyCategoryOthers/);
+    assert.doesNotMatch(container.textContent, /Inbox is empty/);
+    await mountCategories({ rows: [], category: 'social', counts: { counts: {}, totals: {} } });
+    assert.match(container.textContent, /messageList\.emptyCategoryNone/);
+  });
+
+  test('the counts load again after the list changes', async () => {
+    await mountCategories({ counts: { counts: { primary: 1 }, totals: { primary: 3 } } });
+    ROUTES = { [COUNTS]: [200, { counts: { primary: 0 }, totals: { primary: 2 } }] };
+    await React.act(async () => {
+      window.dispatchEvent(new dom.window.CustomEvent('mailflow:refresh'));
+      await new Promise(r => setTimeout(r, 500));
+    });
+    assert.equal(tab('primary').textContent, 'messageList.categories.primary2');
+  });
+
+  test('the header count is the filtered count when only this account categorizes', async () => {
+    ROUTES = { [COUNTS]: [200, { counts: {}, totals: { primary: 1 } }] };
+    useStore.setState({ categorizationEnabled: false, activeGtdTab: null });
+    await mount({ rows: [MESSAGE], threadedView: false, accounts: [{ ...ACCOUNT, categorization_enabled: true }] });
+    await React.act(async () => { await new Promise(r => setTimeout(r, 0)); });
+    assert.ok([...container.querySelectorAll('span[title="Cached results matching this filter"]')].length > 0);
+    useStore.setState({ categorizationEnabled: false });
+    ROUTES = {};
+  });
+});
+
+describe('MessageList: the next page', () => {
+  test('a page still loading when the folder changes is not added to the new folder', async () => {
+    const plain = globalThis.fetch;
+    const ARCHIVED = { ...MESSAGE, id: 'msg-arch', folder: 'Archive', subject: 'Archived subject' };
+    const LATE = { ...MESSAGE, id: 'msg-late', subject: 'Second inbox page' };
+    let releasePage;
+    globalThis.fetch = async (url, opts) => {
+      const path = String(url);
+      if (path.includes('/mail/messages?') && /offset=1(&|$)/.test(path)) {
+        await new Promise(r => { releasePage = r; });
+        return { ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => ({ messages: [LATE], total: 2 }), text: async () => '' };
+      }
+      if (path.includes('/mail/messages?')) {
+        const archive = path.includes('folder=Archive');
+        const body = archive ? { messages: [ARCHIVED], total: 1 } : { messages: [MESSAGE], total: 2 };
+        return { ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => body, text: async () => '' };
+      }
+      return plain(url, opts);
+    };
+    // One row per page, so the first page is full: a short page is the end of the list (#743).
+    const pageSize = useStore.getState().pageSize;
+    useStore.setState({ pageSize: 1 });
+    try {
+      await mount({ rows: [MESSAGE], threadedView: false });
+      const more = [...container.querySelectorAll('button')].find(b => b.textContent === 'messageList.loadMore');
+      assert.ok(more, 'the inbox offers a next page');
+      await React.act(async () => { more.click(); await new Promise(r => setTimeout(r, 0)); });
+      assert.ok(releasePage, 'the next page was requested');
+      await React.act(async () => {
+        useStore.setState({ selectedFolder: 'Archive' });
+        await new Promise(r => setTimeout(r, 0));
+      });
+      assert.ok(container.querySelector('[data-msgid="msg-arch"]'), 'the archive is listed');
+      await React.act(async () => { releasePage(); await new Promise(r => setTimeout(r, 0)); });
+      assert.equal(container.querySelector('[data-msgid="msg-late"]'), null, 'the inbox page stays out of the archive');
+      assert.deepEqual(useStore.getState().messages.map(m => m.id), ['msg-arch']);
+    } finally {
+      globalThis.fetch = plain;
+      useStore.setState({ pageSize });
+    }
+  });
+});
+
+describe('MessageList: a manual sync', () => {
+  // The sync runs after the request answers, and only the socket says when it is done. Without it
+  // (a phone back from the background, still reconnecting) the list stayed as it was.
+  const syncButton = () => container.querySelector('button[title="messageList.syncAccount"]');
+  const refreshesDuring = async (t, during) => {
+    let refreshes = 0;
+    const count = () => { refreshes += 1; };
+    window.addEventListener('mailflow:refresh', count);
+    try {
+      await mount({ rows: [MESSAGE], threadedView: false });
+      t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 });
+      await React.act(async () => { syncButton().click(); });
+      await React.act(async () => { await Promise.resolve(); });
+      await during(() => refreshes);
+    } finally {
+      window.removeEventListener('mailflow:refresh', count);
+      t.mock.timers.reset();
+    }
+  };
+
+  test('reloads the list when the socket does not say the sync finished', async (t) => {
+    await refreshesDuring(t, async (refreshes) => {
+      assert.ok(syncButton().disabled, 'the sync is running');
+      await React.act(async () => { t.mock.timers.tick(5000); });
+      assert.equal(refreshes(), 1);
+      await React.act(async () => { t.mock.timers.tick(10000); });
+      assert.equal(refreshes(), 2);
+      assert.equal(syncButton().disabled, false, 'and the spinner stops');
+    });
+  });
+
+  test('leaves it to the socket when it answers', async (t) => {
+    await refreshesDuring(t, async (refreshes) => {
+      await React.act(async () => { window.dispatchEvent(new CustomEvent('mailflow:sync_done')); });
+      await React.act(async () => { t.mock.timers.tick(15000); });
+      assert.equal(refreshes(), 0);
+    });
+  });
+});
+
+describe('MessageList — the selection bar\'s More menu marks spam', () => {
+  // On a phone a long press selects instead of opening the context menu, so the selection bar
+  // is where spam has to be reachable. Selection here uses ctrl-click; the bar is the same.
+  const ACCOUNT_B = { ...ACCOUNT, id: 'acct-2', email_address: 'b@example.com', name: 'B' };
+  const M_B = { ...MESSAGE, id: 'msg-b', account_id: 'acct-2', uid: 2, message_id: '<mb@example.com>', subject: 'From B' };
+  const JUNK = { path: 'Junk', name: 'Junk', special_use: '\\Junk' };
+
+  const select = async (ids) => {
+    for (const id of ids) {
+      const row = container.querySelector(`[data-msgid="${id}"]`);
+      await React.act(async () => {
+        (row.querySelector('[draggable]') || row).dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true, cancelable: true, ctrlKey: true }));
+      });
+    }
+  };
+  const openMore = async () => {
+    const more = container.querySelector('[title="message.more"]');
+    assert.ok(more, 'expected the More button on the selection bar');
+    await React.act(async () => { more.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true })); });
+    await React.act(async () => {});
+    return container.querySelector('[role="menuitem"]');
+  };
+
+  test('loads missing folder lists, then marks mail from two accounts as spam with each badge adjusted', async (t) => {
+    t.after(async () => {
+      // Cancel the move still waiting out its undo window rather than send it.
+      useStore.getState().notifications.find(n => typeof n.onUndo === 'function')?.onUndo();
+      await React.act(async () => { useStore.setState({ notifications: [] }); });
+    });
+    ROUTES = {
+      '/accounts/acct-1/folders': [200, [{ path: 'INBOX', name: 'INBOX' }, JUNK]],
+      '/accounts/acct-2/folders': [200, [{ path: 'INBOX', name: 'INBOX' }, { path: 'Spam', name: 'Spam' }]],
+    };
+    CALLS = [];
+    await mount({ rows: [MESSAGE, M_B], threadedView: false, accountId: null, accounts: [ACCOUNT, ACCOUNT_B] });
+    // Earlier tests can leave a pending count window open on acct-1.
+    useStore.setState({ folders: {}, pendingCounts: {}, serverUnreadCounts: { total: 0, byAccount: {}, snapshots: {} } });
+    await React.act(async () => {
+      const seen = { revision: '7500', known: true, stale: false, observedAt: new Date().toISOString() };
+      useStore.getState().setUnreadCounts({ byAccount: { 'acct-1': 3, 'acct-2': 2 }, snapshots: { 'acct-1': seen, 'acct-2': seen } });
+    });
+    await select(['msg-1', 'msg-b']);
+    const item = await openMore();
+    assert.ok(CALLS.some(c => c.path.endsWith('/accounts/acct-1/folders')), 'loads acct-1 folders');
+    assert.ok(CALLS.some(c => c.path.endsWith('/accounts/acct-2/folders')), 'loads acct-2 folders');
+    assert.equal(item.textContent.trim(), 'contextMenu.markAsSpam');
+    assert.equal(item.disabled, false);
+    await React.act(async () => { item.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true })); });
+    assert.deepEqual(useStore.getState().messages.map(m => m.id), [], 'both rows leave the list');
+    const { byAccount } = useStore.getState().unreadCounts;
+    assert.equal(byAccount['acct-1'], 2);
+    assert.equal(byAccount['acct-2'], 1);
+    assert.equal(container.querySelector('[title="message.more"]'), null, 'the selection is cleared');
+  });
+
+  test('in the spam folder it offers Not spam', async () => {
+    ROUTES = {};
+    const inJunk = { ...MESSAGE, folder: 'Junk' };
+    await mount({ rows: [inJunk], threadedView: false, folder: 'Junk' });
+    useStore.setState({ folders: { 'acct-1': [{ path: 'INBOX', name: 'INBOX' }, JUNK] } });
+    await select(['msg-1']);
+    const item = await openMore();
+    assert.equal(item.textContent.trim(), 'contextMenu.markAsHam');
+    assert.equal(item.disabled, false);
+  });
+
+  test('an account with no spam folder shows the item disabled', async () => {
+    ROUTES = {};
+    await mount({ rows: [MESSAGE], threadedView: false });
+    await select(['msg-1']);
+    const item = await openMore();
+    assert.equal(item.textContent.trim(), 'contextMenu.markAsSpam');
+    assert.equal(item.disabled, true);
+  });
+});
+
+describe('MessageList — a cold launch', () => {
+  test('shows the loading rows, not an empty folder, until the accounts are in', async () => {
+    await mount({ rows: [] });
+    await React.act(async () => root.unmount());
+    root = null;
+    useStore.setState({ accountsReady: false, messages: [], loadingMessages: false });
+    await React.act(async () => {
+      root = createRoot(container);
+      root.render(React.createElement(MessageList));
+    });
+    assert.ok(container.querySelector('.skeleton-line'), 'loading rows while the accounts load');
+    assert.ok(!container.textContent.includes('messageList.emptyInbox'), 'not "no messages"');
+    assert.ok(!container.textContent.includes('messageList.noAccounts'), 'not "no accounts"');
+
+    await React.act(async () => { useStore.setState({ accountsReady: true }); });
+    await React.act(async () => { await new Promise(r => setTimeout(r, 20)); });
+    assert.ok(!container.querySelector('.skeleton-line'), 'the loading rows go once the list is in');
+  });
+});
+
+// The selection bar's select-all box (#741): it says which rows it takes (this page, or the rows
+// loaded so far), shows a mixed state when only some of them are selected, and judges both by
+// the rows on screen, since a page change keeps rows selected on another page.
+describe('MessageList — select-all box scope and mixed state (#741)', () => {
+  const M2 = { ...MESSAGE, id: 'msg-b', uid: 2, message_id: '<m2@example.com>', subject: 'Second' };
+  const M3 = { ...MESSAGE, id: 'msg-c', uid: 3, message_id: '<m3@example.com>', subject: 'Third' };
+  const box = () => container.querySelector('input[type="checkbox"][aria-label]');
+  const ctrlClick = async (msgid) => {
+    const row = container.querySelector(`[data-msgid="${msgid}"]`);
+    const target = row.querySelector('[draggable]') || row;
+    await React.act(async () => {
+      target.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true, cancelable: true, ctrlKey: true }));
+    });
+  };
+  const clickBox = async () => { await React.act(async () => { box().click(); }); };
+
+  test('some rows selected shows mixed; clicking selects every loaded row, then clears', async () => {
+    await mount({ rows: [MESSAGE, M2, M3], threadedView: false });
+    await ctrlClick('msg-b');
+    assert.ok(box(), 'the selection bar shows its select-all box');
+    assert.equal(box().checked, false);
+    assert.equal(box().indeterminate, true, 'one of three selected is mixed');
+    assert.equal(box().getAttribute('aria-label'), 'messageList.selectLoaded', 'infinite scroll names the loaded rows');
+
+    await clickBox();
+    assert.equal(box().checked, true);
+    assert.equal(box().indeterminate, false);
+    assert.equal(box().getAttribute('aria-label'), 'messageList.deselectAll');
+
+    await clickBox();
+    assert.equal(box(), null, 'clearing the selection closes the bar');
+  });
+
+  test('paginated mode names the page', async (t) => {
+    useStore.setState({ scrollMode: 'paginated' });
+    t.after(() => React.act(async () => { useStore.setState({ scrollMode: 'infinite' }); }));
+    await mount({ rows: [MESSAGE, M2], threadedView: false });
+    await ctrlClick('msg-1');
+    assert.equal(box().getAttribute('aria-label'), 'messageList.selectPage');
+    assert.equal(box().indeterminate, true);
+  });
+
+  test('rows selected elsewhere do not make the rows on screen look selected', async () => {
+    await mount({ rows: [MESSAGE, M2, M3], threadedView: false });
+    await ctrlClick('msg-b');
+    await clickBox();
+    assert.equal(box().checked, true);
+    // Another page's rows, with the three still selected: the counts match, the rows do not.
+    const others = ['p2-a', 'p2-b', 'p2-c'].map((id, i) => ({ ...MESSAGE, id, uid: 20 + i, message_id: `<${id}@example.com>` }));
+    await React.act(async () => { useStore.setState({ messages: others }); });
+    assert.equal(box().checked, false, 'none of the rows on screen is selected');
+    assert.equal(box().indeterminate, false);
+    await ctrlClick('p2-a');
+    assert.equal(box().indeterminate, true, 'one of the three on screen is mixed');
+  });
+});
+
+// #743: the total is the folder counter, which can say more mail exists than can be listed. A page
+// that came back short used to leave Load more up, returning nothing every time it was pressed
+// or the list was scrolled to the bottom.
+describe('MessageList — a short page ends Load more (#743)', () => {
+  test('8 rows under a counter of 60: no Load more, the end is shown', async (t) => {
+    SERVED_TOTAL = 60;
+    t.after(() => { SERVED_TOTAL = null; });
+    const rows = Array.from({ length: 8 }, (_, i) => ({ ...MESSAGE, id: `short-${i}`, uid: 100 + i, message_id: `<short-${i}@example.com>` }));
+    await mount({ rows, threadedView: false });
+    await React.act(async () => { await new Promise(r => setTimeout(r, 20)); });
+    assert.equal(useStore.getState().hasMoreMessages, false);
+    const text = container.textContent;
+    assert.doesNotMatch(text, /messageList\.loadMore/);
+    assert.match(text, /messageList\.noMoreMessages/);
+  });
+});
+
+// #748: a resync after the app resumes waits for the list on screen to reload
+// (utils/listRefreshClaims.js), and hears when it could not.
+describe('MessageList: a resync waits for the list to reload', () => {
+  const NEW = { ...MESSAGE, id: 'msg-resumed', uid: 7, message_id: '<resumed@example.com>', subject: 'Arrived while asleep' };
+  const listFetches = () => CALLS.filter(c => c.path.includes('/mail/messages?')).length;
+
+  test('resolves once the reload has landed, with the new mail on screen', async () => {
+    const { refreshListAndWait } = await import('../utils/listRefreshClaims.js');
+    await mount({ rows: [MESSAGE], threadedView: false });
+    SERVED = [NEW, MESSAGE];
+    let listedWhenDone = null;
+    await React.act(async () => {
+      await refreshListAndWait(window).then(() => {
+        listedWhenDone = useStore.getState().messages.some(m => m.id === 'msg-resumed');
+      });
+    });
+    assert.equal(listedWhenDone, true, 'the reload is in the list when the wait ends');
+    assert.ok(container.querySelector('[data-msgid="msg-resumed"]'), 'and on screen');
+  });
+
+  test('a reload held behind a load in flight is the one it waits for', async () => {
+    const { refreshListAndWait } = await import('../utils/listRefreshClaims.js');
+    await mount({ rows: [MESSAGE], threadedView: false });
+    const realFetch = globalThis.fetch;
+    let release;
+    const held = new Promise(r => { release = r; });
+    let calls = 0;
+    globalThis.fetch = async (url, opts) => {
+      if (String(url).includes('/mail/messages?')) {
+        calls += 1;
+        if (calls === 1) { await held; SERVED = [MESSAGE]; } else SERVED = [NEW, MESSAGE];
+      }
+      return realFetch(url, opts);
+    };
+    try {
+      await React.act(async () => { useStore.setState(s => ({ messagesRefreshToken: s.messagesRefreshToken + 1 })); });
+      let settled = false;
+      let wait;
+      await React.act(async () => { wait = refreshListAndWait(window).then(() => { settled = true; }); });
+      await React.act(async () => { await new Promise(r => setTimeout(r, 20)); });
+      assert.equal(settled, false, 'not done while the load it waits behind is in flight');
+      // Released, then awaited in its own act: the held reload is started by an effect, which act
+      // would hold back until a scope that is itself waiting on it ended.
+      await React.act(async () => { release(); await new Promise(r => setTimeout(r, 50)); });
+      await React.act(async () => { await wait; });
+      assert.equal(settled, true);
+      assert.ok(container.querySelector('[data-msgid="msg-resumed"]'), 'and the held reload has landed');
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  });
+
+  test('rejects when the reload fails, leaving the list as it was', async () => {
+    const { refreshListAndWait } = await import('../utils/listRefreshClaims.js');
+    await mount({ rows: [MESSAGE], threadedView: false });
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = async (url, opts) => {
+      if (String(url).includes('/mail/messages?')) throw new TypeError('Failed to fetch');
+      return realFetch(url, opts);
+    };
+    try {
+      let outcome = 'pending';
+      await React.act(async () => {
+        await refreshListAndWait(window).then(() => { outcome = 'done'; }, () => { outcome = 'failed'; });
+      });
+      assert.equal(outcome, 'failed');
+      assert.ok(container.querySelector('[data-msgid="msg-1"]'), 'the rows on screen stay');
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  });
+
+  test('a list showing search results has nothing to wait for', async () => {
+    const { refreshListAndWait } = await import('../utils/listRefreshClaims.js');
+    await mount({ rows: [MESSAGE], threadedView: false });
+    await React.act(async () => { useStore.setState({ searchQuery: 'invoice' }); await new Promise(r => setTimeout(r, 400)); });
+    const before = listFetches();
+    let done = false;
+    await React.act(async () => { await refreshListAndWait(window).then(() => { done = true; }); });
+    assert.equal(done, true);
+    assert.equal(listFetches(), before, 'and nothing was fetched for it');
+    await React.act(async () => { useStore.setState({ searchQuery: '' }); await new Promise(r => setTimeout(r, 30)); });
+  });
+
+  test('with no list mounted it resolves at once', async () => {
+    const { refreshListAndWait } = await import('../utils/listRefreshClaims.js');
+    await React.act(async () => { root?.unmount(); });
+    root = null;
+    let done = false;
+    await refreshListAndWait(window).then(() => { done = true; });
+    assert.equal(done, true);
+  });
+});
+describe('MessageList — a conversation listed twice', () => {
+  // Two rows of one conversation share a React key (thread_id). When the list then reorders,
+  // React keeps only one of them in its key map and never removes the other's DOM, so that row
+  // stayed on screen through every mailbox the reader opened afterwards, until a reload.
+  const ACCOUNT_B = { ...ACCOUNT, id: 'acct-2', email_address: 'b@example.com', name: 'B' };
+  const at = hoursAgo => new Date(Date.now() - hoursAgo * 3_600_000).toISOString();
+  const row = (id, thread_id, hoursAgo, extra = {}) => ({
+    ...MESSAGE, id, thread_id, message_id: `<${id}@example.com>`, subject: `Subject ${id}`,
+    date: at(hoursAgo), message_count: 1, unread_count: 1, ...extra,
+  });
+  const settle = () => React.act(async () => { await new Promise(r => setTimeout(r, 30)); });
+  const refresh = async rows => {
+    SERVED = rows;
+    await React.act(async () => { window.dispatchEvent(new dom.window.CustomEvent('mailflow:refresh')); });
+    await settle();
+  };
+  const listedIds = () => [...container.querySelectorAll('[data-msgid]')].map(el => el.getAttribute('data-msgid'));
+
+  test('renders one row for it, and none is left behind in the next mailbox', async () => {
+    const other = row('other', 'thr-other', 5);
+    const stale = row('tb-1', 'thr-tb', 120);
+    const fresh = row('tb-2', 'thr-tb', 1, { message_count: 2, unread_count: 1 });
+    await mount({ rows: [fresh, other], threadedView: true, accounts: [ACCOUNT, ACCOUNT_B] });
+    // The stale row of the conversation, as an Undo or a failed request puts it back.
+    await React.act(async () => { useStore.setState({ messages: [fresh, other, stale] }); });
+    assert.deepEqual(listedIds(), ['tb-2', 'other'], 'one row for the conversation, the newer one');
+
+    // New mail on top reorders the list.
+    await refresh([row('new', 'thr-new', 0), fresh, other]);
+    assert.deepEqual(listedIds(), ['new', 'tb-2', 'other']);
+
+    SERVED = [];
+    await React.act(async () => { useStore.getState().setSelectedAccount('acct-2', 'INBOX'); });
+    await settle();
+    assert.deepEqual(listedIds(), [], 'no row of the last mailbox stays on screen');
+  });
+});
+
+describe('MessageList — the conversation open under the unread filter', () => {
+  // With the unread filter on, the server lists a conversation under its newest unread message. Once
+  // the reader opens it and that message is read, a refresh lists the conversation under the next
+  // unread one, and the list put the open row back beside it: the conversation was listed twice, on
+  // top of the list rather than where it belongs.
+  const at = hoursAgo => new Date(Date.now() - hoursAgo * 3_600_000).toISOString();
+  const row = (id, thread_id, hoursAgo, extra = {}) => ({
+    ...MESSAGE, id, thread_id, message_id: `<${id}@example.com>`, subject: `Subject ${id}`,
+    date: at(hoursAgo), message_count: 1, unread_count: 1, ...extra,
+  });
+  const settle = () => React.act(async () => { await new Promise(r => setTimeout(r, 30)); });
+  const refresh = async rows => {
+    SERVED = rows;
+    await React.act(async () => { window.dispatchEvent(new dom.window.CustomEvent('mailflow:refresh')); });
+    await settle();
+  };
+  const listedIds = () => [...container.querySelectorAll('[data-msgid]')].map(el => el.getAttribute('data-msgid'));
+  const storedIds = () => useStore.getState().messages.map(m => m.id);
+  const openUnreadOnly = async rows => {
+    await mount({ rows, threadedView: true });
+    await React.act(async () => { container.querySelector('button[title="messageList.unreadOnly"]').click(); });
+    await settle();
+  };
+  const read = async id => {
+    await React.act(async () => {
+      useStore.getState().setSelectedMessage(id);
+      useStore.getState().updateMessage(id, { is_read: true, unread_count: 0 });
+    });
+  };
+
+  test('stays one row, the one being read, where the server lists the conversation', async () => {
+    const opened = row('c-5', 'thr-c', 2, { message_count: 5, unread_count: 5 });
+    const next = row('c-4', 'thr-c', 3, { message_count: 5, unread_count: 4 });
+    const other = row('p', 'thr-p', 30);
+    await openUnreadOnly([opened, other]);
+    await read('c-5');
+
+    // New mail on top is what refreshes the list while the reader is in the conversation.
+    await refresh([row('new', 'thr-new', 0), next, other]);
+    assert.deepEqual(storedIds(), ['new', 'c-5', 'p'], 'the open row takes its conversation\'s place');
+    assert.deepEqual(listedIds(), ['new', 'c-5', 'p']);
+    assert.equal(useStore.getState().selectedMessageId, 'c-5');
+  });
+
+  test('a newer message in the conversation takes the row', async () => {
+    const opened = row('c-5', 'thr-c', 2, { message_count: 5, unread_count: 5 });
+    const other = row('p', 'thr-p', 30);
+    await openUnreadOnly([opened, other]);
+    await read('c-5');
+
+    await refresh([row('c-6', 'thr-c', 0, { message_count: 6, unread_count: 5 }), other]);
+    assert.deepEqual(storedIds(), ['c-6', 'p']);
+    assert.deepEqual(listedIds(), ['c-6', 'p']);
+  });
+
+  test('a conversation the server no longer lists stays on top while it is read', async () => {
+    const opened = row('c-5', 'thr-c', 2, { message_count: 5, unread_count: 1 });
+    const other = row('p', 'thr-p', 30);
+    await openUnreadOnly([opened, other]);
+    await read('c-5');
+
+    await refresh([other]);
+    assert.deepEqual(storedIds(), ['c-5', 'p']);
+  });
+});
+
+describe('MessageList — opening a conversation reads all of it', () => {
+  // A conversation row is drawn unread while any message in it is (unread_count). Opening it marked
+  // the row's own message read on the server, nothing else, while the row showed 0 unread: the next
+  // refresh (the Sent copy of a reply arriving, typically) drew it unread again. With the reader's
+  // reply as the row's own message, already read, opening it marked nothing at all.
+  const settle = () => React.act(async () => { await new Promise(r => setTimeout(r, 30)); });
+  const readIds = () => CALLS.filter(c => /bulk-read/.test(c.path) && c.body.read).flatMap(c => c.body.ids).sort();
+  const at = hoursAgo => new Date(Date.now() - hoursAgo * 3_600_000).toISOString();
+  const openConversation = async (row, thread) => {
+    ROUTES[`/mail/thread?id=${row.thread_id}&folder=INBOX`] = [200, { messages: thread.map(m => ({ ...m, is_draft: false })) }];
+    await mount({ rows: [row], threadedView: true });
+    CALLS = [];
+    await React.act(async () => {
+      container.querySelector(`[data-msgid="${row.id}"] [draggable]`)
+        .dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true, cancelable: true }));
+    });
+    await settle();
+  };
+  const conversation = (tag, replyRead) => {
+    const base = { ...MESSAGE, thread_id: `thr-${tag}` };
+    const older = { ...base, id: `${tag}-1`, uid: 71, message_id: `<${tag}-1@example.com>`, date: at(3) };
+    const middle = { ...base, id: `${tag}-2`, uid: 72, message_id: `<${tag}-2@example.com>`, date: at(2) };
+    const read = { ...base, id: `${tag}-3`, uid: 73, message_id: `<${tag}-3@example.com>`, date: at(1.5), is_read: true };
+    const newest = { ...base, id: `${tag}-4`, uid: 74, message_id: `<${tag}-4@example.com>`, date: at(1), folder: replyRead ? 'Sent' : 'INBOX', is_read: replyRead };
+    const row = { ...newest, message_count: 4, unread_count: replyRead ? 2 : 3 };
+    return { row, thread: [older, middle, read, newest] };
+  };
+
+  test('the newest message unread: every unread message in it is read', async () => {
+    const { row, thread } = conversation('ca', false);
+    await openConversation(row, thread);
+    assert.deepEqual(readIds(), ['ca-1', 'ca-2', 'ca-4']);
+    assert.equal(useStore.getState().messages[0].unread_count, 0);
+    await React.act(async () => { useStore.getState().setSelectedMessage(null); });
+  });
+
+  test('the newest message is the reader\'s own reply: the unread ones before it are read', async () => {
+    const { row, thread } = conversation('cb', true);
+    await openConversation(row, thread);
+    assert.deepEqual(readIds(), ['cb-1', 'cb-2']);
+    assert.equal(useStore.getState().messages[0].unread_count, 0);
+    await React.act(async () => { useStore.getState().setSelectedMessage(null); });
+  });
+});
+
+// #840: Snooze as a swipe action opens the row's Snooze picker; a time snoozes it, dismissing the
+// picker leaves it where it was.
+test('a swipe set to Snooze opens the picker, and only a chosen time snoozes the row', async () => {
+  const width = window.innerWidth;
+  window.innerWidth = 375;
+  const swipe = async (dir) => {
+    const row = container.querySelector('[data-msgid="msg-1"] .no-callout');
+    assert.ok(row, 'the row is listed');
+    await React.act(async () => {
+      for (const [type, x] of [['touchstart', 200], ['touchmove', dir === 'left' ? 100 : 300], ['touchend', 100]]) {
+        const event = new window.Event(type, { bubbles: true, cancelable: true });
+        Object.defineProperty(event, 'touches', { value: [{ clientX: x, clientY: 100 }] });
+        row.dispatchEvent(event);
+      }
+    });
+  };
+  // The innermost element reading exactly `text` (an option holds its icon beside the label).
+  const byText = text => [...container.ownerDocument.querySelectorAll('div, span, button')].filter(el => el.textContent.trim() === text).at(-1);
+  try {
+    useStore.setState({ swipeActions: { left: 'snooze', right: 'markRead' } });
+    await mount({ rows: [{ ...MESSAGE }], threadedView: false });
+    CALLS = [];
+    await swipe('left');
+    assert.ok(byText('contextMenu.snooze.threeHours'), 'the Snooze picker opens');
+    // Dismissed: the scrim behind the menu closes it, and nothing is snoozed.
+    const scrim = [...container.ownerDocument.querySelectorAll('div[aria-hidden]')].find(el => el.style.zIndex === '3999');
+    await React.act(async () => { scrim.click(); });
+    assert.equal(byText('contextMenu.snooze.threeHours'), undefined, 'the picker closed');
+    assert.ok(container.querySelector('[data-msgid="msg-1"]'), 'the row stays');
+    assert.equal(CALLS.some(c => c.path.includes('/snooze')), false);
+
+    await swipe('left');
+    await React.act(async () => { byText('contextMenu.snooze.threeHours').click(); });
+    const snoozed = CALLS.find(c => c.method === 'POST' && c.path === '/api/mail/messages/msg-1/snooze');
+    assert.ok(snoozed, 'a chosen time snoozes the message');
+    assert.ok(Date.parse(snoozed.body.until) > Date.now() + 2.9 * 3600_000);
+    assert.equal(useStore.getState().messages.some(m => m.id === 'msg-1'), false, 'and takes it out of the list');
+  } finally {
+    window.innerWidth = width;
+    await React.act(async () => { root.unmount(); root = null; useStore.setState({ swipeActions: { left: 'archive', right: 'markRead' }, notifications: [] }); });
+  }
+});
+
+// #793: the spam shortcut. With rows selected it is the selection bar's Mark as spam; with none it
+// is left to the pane showing the open message (markSpamOpen). Unmounting sends a pending action at
+// once, so the tests read what reached the server without waiting out the undo window.
+describe('MessageList — the spam shortcut (#793)', () => {
+  // Each test its own ids: a message reported as spam stays held out of the list for a while.
+  let S1, S2, S3;
+  let run = 0;
+  beforeEach(() => {
+    run++;
+    [S1, S2, S3] = [1, 2, 3].map(n => ({ ...MESSAGE, id: `sp${run}-${n}`, uid: 30 + run * 3 + n, message_id: `<sp${run}-${n}@example.com>`, subject: `Spam test ${n}` }));
+  });
+  const FOLDERS = [{ path: 'INBOX', name: 'INBOX' }, { path: 'Junk', name: 'Junk', special_use: '\\Junk' }];
+  const CHECK = 'svg[stroke-width="3"] polyline[points="20 6 9 17 4 12"]';
+  const select = async (...ids) => {
+    await React.act(async () => { useStore.getState().setSelectedMessage(ids[0]); });
+    for (const id of ids.slice(1)) {
+      const row = container.querySelector(`[data-msgid="${id}"]`);
+      await React.act(async () => {
+        (row.querySelector('[draggable]') || row).dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true, cancelable: true, ctrlKey: true }));
+      });
+    }
+    const checked = [...container.querySelectorAll('[data-msgid]')].filter(r => r.querySelector(CHECK)).map(r => r.getAttribute('data-msgid'));
+    assert.deepEqual(checked.sort(), [...ids].sort(), 'precondition: the rows are selected');
+  };
+  const rowIds = () => [...container.querySelectorAll('[data-msgid]')].map(r => r.getAttribute('data-msgid'));
+  const spamSent = () => CALLS.filter(c => c.method === 'POST' && /\/mail\/messages\/[^/]+\/spam$/.test(c.path)).map(c => c.path.split('/messages/')[1]).sort();
+  // What the page does when it is hidden: sends whatever is still in its undo window.
+  async function flush() {
+    await React.act(async () => { await flushUndoables(); await new Promise(r => setTimeout(r, 30)); });
+    await React.act(async () => root.unmount());
+    root = null;
+    await React.act(async () => { await new Promise(r => setTimeout(r, 30)); useStore.setState({ selectedMessageId: null, notifications: [] }); });
+  }
+  let opened;
+  const onOpen = () => { opened++; };
+  beforeEach(() => { opened = 0; shortcutBus.on('markSpamOpen', onOpen); });
+  afterEach(() => { shortcutBus.off('markSpamOpen', onOpen); ROUTES = {}; });
+
+  test('with rows selected, reports exactly those, as the selection bar does', async () => {
+    await mount({ rows: [S1, S2, S3], threadedView: false });
+    await React.act(async () => { useStore.setState({ folders: { 'acct-1': FOLDERS }, notifications: [] }); });
+    await select(S1.id, S3.id);
+    CALLS = [];
+    await React.act(async () => { shortcutBus.emit('markSpam'); });
+    assert.deepEqual(rowIds(), [S2.id], 'the reported rows leave the list');
+    assert.ok(useStore.getState().notifications.some(n => typeof n.onUndo === 'function'), 'with an undo');
+    assert.equal(opened, 0, 'the open message is not reported as well');
+    await flush();
+    assert.deepEqual(spamSent(), [`${S1.id}/spam`, `${S3.id}/spam`]);
+  });
+
+  test('loads a folder list it does not have yet, then reports the selection', async () => {
+    ROUTES['/accounts/acct-1/folders'] = [200, FOLDERS];
+    await mount({ rows: [S1, S2, S3], threadedView: false });
+    await React.act(async () => { useStore.setState({ folders: {}, notifications: [] }); });
+    await select(S1.id, S2.id);
+    CALLS = [];
+    await React.act(async () => { shortcutBus.emit('markSpam'); await new Promise(r => setTimeout(r, 30)); });
+    assert.deepEqual(rowIds(), [S3.id]);
+    await flush();
+    assert.deepEqual(spamSent(), [`${S1.id}/spam`, `${S2.id}/spam`]);
+  });
+
+  test('a selection already in Junk is left alone: the key never means Not spam', async () => {
+    const inJunk = [S1, S3].map(m => ({ ...m, folder: 'Junk' }));
+    await mount({ rows: inJunk, threadedView: false, folder: 'Junk' });
+    await React.act(async () => { useStore.setState({ folders: { 'acct-1': FOLDERS }, notifications: [] }); });
+    await select(S1.id, S3.id);
+    CALLS = [];
+    await React.act(async () => { shortcutBus.emit('markSpam'); await new Promise(r => setTimeout(r, 30)); });
+    assert.deepEqual(rowIds().sort(), [S1.id, S3.id]);
+    assert.equal(opened, 0);
+    await flush();
+    assert.deepEqual(CALLS.filter(c => /\/(spam|ham)$/.test(c.path)), []);
+  });
+
+  test('with nothing selected, the pane showing the open message takes it', async () => {
+    await mount({ rows: [S1, S2], threadedView: false });
+    await React.act(async () => { useStore.setState({ folders: { 'acct-1': FOLDERS }, notifications: [] }); useStore.getState().setSelectedMessage(S1.id); });
+    CALLS = [];
+    await React.act(async () => { shortcutBus.emit('markSpam'); });
+    assert.equal(opened, 1);
+    assert.deepEqual(rowIds(), [S1.id, S2.id], 'the list itself takes nothing');
+    await flush();
+    assert.deepEqual(spamSent(), []);
+  });
+});
+
+// #866: Escape in the search box gives the keyboard back to the app, keeping the search.
+describe('MessageList — Escape in the search box', () => {
+  const A = { ...MESSAGE, id: 'esc-1', uid: 71, message_id: '<esc1@example.com>' };
+  const B = { ...MESSAGE, id: 'esc-2', uid: 72, message_id: '<esc2@example.com>' };
+  const searchBox = () => container.querySelector('input[placeholder="messageList.search"]');
+  const escapeIn = el => React.act(async () => {
+    el.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+  });
+  const checked = () => [...container.querySelectorAll('[data-msgid]')].filter(r => r.querySelector('svg[stroke-width="3"] polyline[points="20 6 9 17 4 12"]')).length;
+
+  test('leaves the field and keeps the query', async () => {
+    await mount({ rows: [A, B], threadedView: false });
+    const search = searchBox();
+    await React.act(async () => { search.focus(); useStore.getState().setSearchQuery('from:ann'); });
+    assert.equal(document.activeElement, search);
+    await escapeIn(search);
+    assert.notEqual(document.activeElement, search, 'the field is left');
+    assert.equal(useStore.getState().searchQuery, 'from:ann', 'the search stays');
+    await React.act(async () => { useStore.getState().setSearchQuery(''); root.unmount(); root = null; });
+  });
+
+  test('leaves a selection alone, which Escape in the list clears', async () => {
+    await mount({ rows: [A, B], threadedView: false });
+    await React.act(async () => { useStore.getState().setSelectedMessage(A.id); });
+    const rowB = container.querySelector(`[data-msgid="${B.id}"]`);
+    await React.act(async () => {
+      (rowB.querySelector('[draggable]') || rowB).dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true, cancelable: true, ctrlKey: true }));
+    });
+    assert.equal(checked(), 2, 'precondition: two rows selected');
+    const search = searchBox();
+    await React.act(async () => { search.focus(); });
+    await escapeIn(search);
+    assert.notEqual(document.activeElement, search);
+    assert.equal(checked(), 2, 'the selection stays');
+    await escapeIn(document.body);
+    assert.equal(checked(), 0, 'and the next Escape clears it, as before');
+    await React.act(async () => { root.unmount(); root = null; });
+  });
+});
+
+// #849: the move shortcut. With rows selected it opens the selection bar's Move picker; with none
+// it is left to the pane showing the open message (moveToFolderOpen).
+describe('MessageList — the move shortcut (#849)', () => {
+  const R1 = { ...MESSAGE, id: 'mv-1', uid: 81, message_id: '<mv1@example.com>' };
+  const R2 = { ...MESSAGE, id: 'mv-2', uid: 82, message_id: '<mv2@example.com>' };
+  const filter = () => container.querySelector('input[placeholder="contextMenu.folders.search"]');
+  let opened = 0;
+  const onOpen = () => { opened++; };
+  beforeEach(() => { opened = 0; shortcutBus.on('moveToFolderOpen', onOpen); });
+  afterEach(async () => {
+    shortcutBus.off('moveToFolderOpen', onOpen);
+    ROUTES = {};
+    if (root) { await React.act(async () => root.unmount()); root = null; }
+  });
+
+  test('with rows selected, opens the selection bar\'s Move picker, once', async () => {
+    ROUTES['/accounts/acct-1/folders'] = [200, [{ path: 'INBOX', name: 'INBOX' }, { path: 'Projects', name: 'Projects' }]];
+    await mount({ rows: [R1, R2], threadedView: false });
+    await React.act(async () => { useStore.getState().setSelectedMessage(R1.id); });
+    const row = container.querySelector(`[data-msgid="${R2.id}"]`);
+    await React.act(async () => {
+      (row.querySelector('[draggable]') || row).dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true, cancelable: true, ctrlKey: true }));
+    });
+    assert.equal(filter(), null);
+    await React.act(async () => { shortcutBus.emit('moveToFolder'); await new Promise(r => setTimeout(r, 30)); });
+    assert.ok(filter(), 'the picker is open');
+    await React.act(async () => { shortcutBus.emit('moveToFolder'); await new Promise(r => setTimeout(r, 30)); });
+    assert.ok(filter(), 'pressed again it stays open');
+    assert.equal(opened, 0);
+  });
+
+  test('with nothing selected, the pane takes it', async () => {
+    await mount({ rows: [R1, R2], threadedView: false });
+    await React.act(async () => { useStore.getState().setSelectedMessage(R1.id); shortcutBus.emit('moveToFolder'); });
+    assert.equal(opened, 1);
+    assert.equal(filter(), null);
+  });
+});
+
+describe('MessageList — stars in a conversation (#903)', () => {
+  // The row stands for the conversation: it shows a star when any of its messages is starred
+  // (others_starred, from the server), not only when its newest is. Expanded, each message shows
+  // its own. Each test uses its own thread id: the thread guards are module state.
+  const conversation = (n, { olderStarred = false, newestStarred = false, sentStarred = false } = {}) => {
+    const t0 = Date.now() - n * 60_000;
+    const older = { ...MESSAGE, id: `s-old-${n}`, uid: 300 + n, message_id: `<s-old-${n}@example.com>`, thread_id: `thr-903-${n}`, date: new Date(t0 - 3_600_000).toISOString(), is_starred: olderStarred };
+    const sent = { ...MESSAGE, id: `s-sent-${n}`, uid: 500 + n, folder: 'Sent', message_id: `<s-sent-${n}@example.com>`, thread_id: `thr-903-${n}`, date: new Date(t0 - 1_800_000).toISOString(), is_starred: sentStarred };
+    const newest = { ...MESSAGE, id: `s-new-${n}`, uid: 400 + n, message_id: `<s-new-${n}@example.com>`, thread_id: `thr-903-${n}`, date: new Date(t0).toISOString(), is_starred: newestStarred };
+    ROUTES[`/mail/thread?id=thr-903-${n}&folder=INBOX`] = [200, { messages: [older, sent, newest].map(m => ({ ...m, is_draft: false })) }];
+    return { ...newest, message_count: 3, unread_count: 3, others_starred: olderStarred };
+  };
+  const settle = () => React.act(async () => { await new Promise(r => setTimeout(r, 30)); });
+  const click = async (el) => {
+    await React.act(async () => { el.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true })); });
+    await settle();
+  };
+  const rowStar = id => container.querySelector(`[data-msgid="${id}"] [data-testid="thread-row-star"]`);
+  const childStars = id => [...container.querySelectorAll(`[data-msgid="${id}"] [data-testid="thread-message-star"]`)];
+  const expand = async (id) => {
+    await click(container.querySelector(`[data-msgid="${id}"] button[aria-expanded]`));
+  };
+  const starCalls = () => CALLS
+    .map(c => ({ id: c.path.match(/messages\/([^/]+)\/star$/)?.[1], starred: c.body?.starred }))
+    .filter(c => c.id)
+    .sort((a, b) => a.id.localeCompare(b.id));
+  const start = async (rows) => {
+    await mount({ rows, threadedView: true });
+    await React.act(async () => { useStore.setState({ hoverQuickActions: true, hoverActionSet: ['markRead', 'star', 'delete', 'move'] }); });
+    CALLS = [];
+  };
+
+  test('a row shows a star when an older message of it is starred, not only its newest', async () => {
+    const starredOlder = conversation(1, { olderStarred: true });
+    const none = conversation(2);
+    await start([starredOlder, none]);
+    assert.ok(rowStar(starredOlder.id), 'the row of a conversation with a starred older message shows a star');
+    assert.equal(rowStar(none.id), null, 'a conversation with nothing starred shows none');
+  });
+
+  test('its star unstars the whole conversation, rather than starring it again', async () => {
+    const row = conversation(3, { olderStarred: true });
+    await start([row]);
+    await click(rowStar(row.id));
+    assert.deepEqual(starCalls(), [
+      { id: 's-new-3', starred: false }, { id: 's-old-3', starred: false }, { id: 's-sent-3', starred: false },
+    ]);
+    assert.equal(rowStar(row.id), null, 'the star is gone');
+    const listed = useStore.getState().messages.find(m => m.id === row.id);
+    assert.equal(listed.others_starred, false);
+  });
+
+  test('the hover and menu say Unstar for such a row', async () => {
+    const row = conversation(4, { olderStarred: true });
+    await start([row]);
+    const header = container.querySelector(`[data-msgid="${row.id}"] [draggable]`);
+    await React.act(async () => { header.dispatchEvent(new dom.window.MouseEvent('mouseover', { bubbles: true })); });
+    assert.ok(container.querySelector(`[data-msgid="${row.id}"] button[title="contextMenu.unstar"]`));
+    assert.equal(container.querySelector(`[data-msgid="${row.id}"] button[title="contextMenu.star"]`), null);
+  });
+
+  test('expanded, each starred message shows its star, and its star unstars that message alone', async () => {
+    const row = conversation(5, { olderStarred: true });
+    await start([row]);
+    await expand(row.id);
+    const stars = childStars(row.id);
+    assert.equal(stars.length, 1, 'only the starred message has a star');
+    await click(stars[0]);
+    assert.deepEqual(starCalls(), [{ id: 's-old-5', starred: false }]);
+    assert.equal(childStars(row.id).length, 0);
+    assert.equal(rowStar(row.id), null, 'nothing in the conversation is starred any more, so the row loses its star');
+  });
+
+  test('a message starred elsewhere (the reading pane, another device) stars its row', async () => {
+    const row = conversation(6);
+    await start([row]);
+    await expand(row.id);
+    assert.equal(rowStar(row.id), null);
+    await React.act(async () => { useStore.getState().updateMessage('s-old-6', { is_starred: true }); });
+    assert.ok(rowStar(row.id), 'starred in the Inbox: the row shows it');
+    assert.equal(childStars(row.id).length, 1);
+    await React.act(async () => { useStore.getState().updateMessage('s-old-6', { is_starred: false }); });
+    assert.equal(rowStar(row.id), null, 'and unstarred, it no longer does');
+  });
+
+  test('a reply starred in Sent does not star the Inbox row, as after a reload', async () => {
+    const row = conversation(7);
+    await start([row]);
+    await expand(row.id);
+    await React.act(async () => { useStore.getState().updateMessage('s-sent-7', { is_starred: true }); });
+    assert.equal(rowStar(row.id), null);
+    assert.equal(childStars(row.id).length, 1, 'the expanded list still shows the reply as starred');
+  });
+
+  test('a read change of one message leaves the row\'s star as it was', async () => {
+    const row = conversation(8, { olderStarred: true });
+    await start([row]);
+    await expand(row.id);
+    await React.act(async () => { useStore.getState().updateMessage('s-old-8', { is_read: true }); });
+    assert.ok(rowStar(row.id));
+  });
+});
+

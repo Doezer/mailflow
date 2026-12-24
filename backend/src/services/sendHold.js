@@ -1,5 +1,5 @@
 import { randomUUID } from 'crypto';
-import { redisClient } from './redis.js';
+import { kv } from './kvStore.js';
 
 // Sends held back for a few seconds so the user can undo them. The hold lives on the server,
 // not in the browser: closing the tab during the window still sends.
@@ -8,17 +8,19 @@ import { redisClient } from './redis.js';
 // things keep that from being silent:
 // - A graceful shutdown (SIGTERM, which every update and restart sends) delivers held sends
 //   before the process exits (flushHeldSends).
-// - Each send's state is mirrored to Redis. After a crash, a client asking about a send that was
+// - Each send's state is mirrored to the database (kvStore.js). After a crash, a client asking about a send that was
 //   still held is told it was 'lost', so it reopens the message instead of assuming it went.
 
 const STATUS_TTL_S = 3600;
 const jobs = new Map(); // id -> { userId, run, onCancel, state, timer, promise }
+// Set once a graceful shutdown has begun (beginHeldSendShutdown).
+let shuttingDown = false;
 
 const statusKey = (userId, id) => `send_hold:${userId}:${id}`;
 
 async function writeStatus(userId, id, status) {
   try {
-    await redisClient.set(statusKey(userId, id), JSON.stringify(status), { EX: STATUS_TTL_S });
+    await kv.set(statusKey(userId, id), JSON.stringify(status), { EX: STATUS_TTL_S });
   } catch (err) {
     console.warn('[sendHold] could not record status:', err.message);
   }
@@ -35,9 +37,18 @@ export async function holdSend({ userId, delayMs, run, onCancel }) {
   // Recorded before the timer exists, so a crash at any later point reads as 'pending'.
   await writeStatus(userId, id, { status: 'pending', sendAt });
   const job = { userId, run, onCancel, state: 'pending', timer: null, promise: null };
-  job.timer = setTimeout(() => { start(id); }, delayMs);
   jobs.set(id, job);
+  // A send request already in flight when the shutdown began: its hold would outlive the process,
+  // so it is delivered at once, as the held sends were, and the shutdown waits for it
+  // (flushHeldSends, run again before the exit). Its Undo then finds it already sending.
+  if (shuttingDown) start(id);
+  else job.timer = setTimeout(() => { start(id); }, delayMs);
   return { id, sendAt };
+}
+
+// From here on a new held send is delivered at once rather than held (see holdSend).
+export function beginHeldSendShutdown() {
+  shuttingDown = true;
 }
 
 function start(id) {
@@ -55,6 +66,8 @@ function start(id) {
       await writeStatus(job.userId, id, {
         status: 'failed',
         error: err?.publicMessage || 'Failed to send message. Please try again.',
+        // A failure the composer says in the user's language (outgoingMail.js publicSendCode).
+        ...(err?.publicCode ? { code: err.publicCode } : {}),
       });
     } finally {
       jobs.delete(id);
@@ -84,7 +97,7 @@ export async function getSendStatus(userId, id) {
   if (job && job.userId === userId) return { status: job.state };
   let stored;
   try {
-    const raw = await redisClient.get(statusKey(userId, id));
+    const raw = await kv.get(statusKey(userId, id));
     stored = raw ? JSON.parse(raw) : null;
   } catch {
     return { status: 'unknown' };

@@ -9,6 +9,7 @@ import express from 'express';
 import routes from './draft.js';
 import { query } from '../services/db.js';
 import { savedDraftToComposeData } from '../../../frontend/src/utils/openSavedDraft.js';
+import { remoteImageRefs } from '../services/emailSanitizer.js';
 
 const ID = '11111111-1111-4111-8111-111111111111';
 const ACCOUNT = { id: '22222222-2222-4222-8222-222222222222', enabled: true, include_in_unified_inbox: true, folder_mappings: { drafts: 'Custom' } };
@@ -36,6 +37,7 @@ beforeEach(() => {
     if (sql.includes('FROM folders')) return { rows: [{ account_id: ACCOUNT.id, path: 'Custom', special_use: null }, { account_id: ACCOUNT.id, path: 'ServerDrafts', special_use: '\\Drafts' }] };
     if (sql.includes('draft_candidates')) return { rows: [candidate] };
     if (sql.includes('FROM messages')) return { rows: [{ ...selected, account: ACCOUNT }] };
+    if (sql.includes('UPDATE messages')) return { rows: [] };
     throw new Error(`Unexpected query: ${sql}`);
   });
   imapManager.findReplyDrafts.mockResolvedValue([candidate]);
@@ -101,6 +103,44 @@ describe('GET /messages/:id/reply-draft', () => {
     expect(imapManager.confirmReplyDraft).toHaveBeenCalledWith(ACCOUNT, candidate);
   });
 
+  it('stores the opened draft and serves its remote images through the proxy, never from their senders', async () => {
+    const stored = [];
+    const base = query.getMockImplementation();
+    query.mockImplementation(async (sql, params) => {
+      if (sql.includes('UPDATE messages')) { stored.push(params); return { rows: [] }; }
+      return base(sql, params);
+    });
+    imapManager.fetchMessageBody.mockResolvedValue({ text: 'reply', attachments: [], cidsComplete: true,
+      html: '<p>Reply</p><div data-mailflow-signature="1"><img src="https://me.example/sig.png"></div><blockquote><img src="https://img.example/logo.png?x=1&amp;y=2"><div style="background:url(https://img.example/bg.png)">Quoted</div></blockquote>' });
+    const payload = await (await lookup(ID, '?open=true')).json();
+
+    expect(stored).toHaveLength(1);
+    const [storedHtml, , , storedId] = stored[0];
+    expect(storedId).toBe(candidate.id);
+    expect(payload.body.html).not.toMatch(/(?:src="|url\()https?:/);
+    const proxied = [...payload.body.html.matchAll(/\/api\/mail\/messages\/([0-9a-f-]{36})\/image\?u=([^"')&]+)/g)];
+    expect(proxied).toHaveLength(3);
+    // Each reference is one the image proxy serves for this draft: it is in the stored body.
+    const refs = remoteImageRefs(storedHtml);
+    for (const [, id, encoded] of proxied) {
+      expect(id).toBe(candidate.id);
+      expect(refs.has(decodeURIComponent(encoded))).toBe(true);
+    }
+    expect(savedDraftToComposeData(payload.draft, payload.body).signature).toContain(`/api/mail/messages/${candidate.id}/image?u=`);
+  });
+
+  it('still opens the draft when storing its body fails', async () => {
+    const base = query.getMockImplementation();
+    query.mockImplementation(async (sql, params) => {
+      if (sql.includes('UPDATE messages')) throw new Error('db down');
+      return base(sql, params);
+    });
+    imapManager.fetchMessageBody.mockResolvedValue({ text: 'reply', attachments: [], html: '<p>Reply</p>' });
+    const response = await lookup(ID, '?open=true');
+    expect(response.status).toBe(200);
+    expect((await response.json()).body.html).toContain('Reply');
+  });
+
   it('sanitizes raw HTML before signature extraction and preserves text and attachments', async () => {
     const attachments = [{ part: '2', filename: 'note.txt', size: 3 }];
     imapManager.findReplyDrafts.mockResolvedValue([{ ...candidate, has_attachments: true, attachments_complete: true }]);
@@ -159,7 +199,10 @@ describe('cached row reply indicators', () => {
     });
     const response = await indicators({ ids: page.map(row => row.id), threaded: size !== 10000 });
     expect(response.status).toBe(200);
-    expect(Object.values((await response.json()).indicators)).toEqual(page.map(() => ({ exists: true, accountId: ACCOUNT.id })));
+    // The draft replies to row 0. A conversation row shows it; with conversations off (the 10000
+    // case) a row is one message, and only the one the draft replies to shows it (#794).
+    expect(Object.values((await response.json()).indicators)).toEqual(page.map((_, i) => (size !== 10000 || i === 0
+      ? { exists: true, accountId: ACCOUNT.id } : { exists: false })));
     expect(reads).toBeLessThanOrEqual(size * 6);
     expect(graphQueries).toBe(1);
     expect(imapManager.findReplyDrafts).not.toHaveBeenCalled();
@@ -283,4 +326,34 @@ it('returns a negative live lookup without querying a graph when no unified thre
   expect(response.status).toBe(200);
   expect(await response.json()).toEqual({ draft: null });
   expect(imapManager.findReplyDrafts).not.toHaveBeenCalled();
+});
+
+// #794: the reading pane with conversations off shows a draft only on the message it replies to.
+describe('a single message and a draft to another message of its chain (#794)', () => {
+  const LATER = '44444444-4444-4444-8444-444444444444';
+  const later = { ...selected, id: LATER, message_id: '<later@example.test>', in_reply_to: selected.message_id,
+    thread_references: selected.message_id, date: '2026-09-25T10:00:00Z' };
+  beforeEach(() => {
+    const baseline = query.getMockImplementation();
+    query.mockImplementation(async (sql, params) => {
+      if (sql.includes('row_members')) return { rows: [{ ...selected, lookup_key: selected.thread_key }, { ...later, lookup_key: selected.thread_key }] };
+      if (sql.includes('FROM messages WHERE account_id')) return { rows: [selected, later] };
+      if (sql.includes('m.id = ANY($1::uuid[])')) return { rows: [selected, later].filter(row => params[0].includes(row.id)) };
+      return baseline(sql, params);
+    });
+  });
+
+  it('finds the draft from the message it replies to', async () => {
+    expect((await (await lookup(ID, '?threaded=false')).json()).draft?.id).toBe(candidate.id);
+  });
+
+  it('does not show it on a later reply of the chain, which a conversation row still does', async () => {
+    expect((await (await lookup(LATER, '?threaded=false')).json()).draft).toBeNull();
+    expect((await (await lookup(LATER, '?threaded=true')).json()).draft?.id).toBe(candidate.id);
+  });
+
+  it('marks the rows the same way', async () => {
+    const flat = (await (await indicators({ ids: [ID, LATER], threaded: false })).json()).indicators;
+    expect(flat).toEqual({ [ID]: { exists: true, accountId: ACCOUNT.id }, [LATER]: { exists: false } });
+  });
 });

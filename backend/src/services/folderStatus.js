@@ -22,17 +22,22 @@ export function folderStaleMs(selectableFolders) {
 }
 export const STATUS_QUERY = { messages: true, unseen: true, uidNext: true, uidValidity: true, highestModseq: true };
 
+// UIDNEXT is optional: 163.com's Coremail leaves it out of every STATUS reply and out of SELECT
+// too (#927). Requiring it failed every folder of such an account on every cycle. When it is
+// sent it still has to be a real UID.
 export function validFolderStatus(s) {
   return !!s && Number.isSafeInteger(s.messages) && s.messages >= 0 &&
     Number.isSafeInteger(s.unseen) && s.unseen >= 0 && s.unseen <= s.messages &&
-    Number.isSafeInteger(s.uidNext) && s.uidNext > 0 &&
+    (s.uidNext == null || (Number.isSafeInteger(s.uidNext) && s.uidNext > 0)) &&
     /^(?:[1-9][0-9]*)$/.test(String(s.uidValidity));
 }
 
 export function folderNeedsSync(row, s, now = Date.now()) {
   if (!row.status_synced_at) return true;
   if (String(row.status_synced_uid_validity) !== String(s.uidValidity)) return true;
-  if (Number(row.status_synced_uid_next) !== s.uidNext) return true;
+  // Without UIDNEXT an arrival still changes the message count below; one that coincides with an
+  // expunge waits for the periodic verification.
+  if (s.uidNext != null && Number(row.status_synced_uid_next) !== s.uidNext) return true;
   if (Number(row.cached_total) !== s.messages || Number(row.cached_unread) !== s.unseen) return true;
   if (s.highestModseq != null && String(row.status_synced_modseq) !== String(s.highestModseq)) return true;
   // UIDNEXT cannot detect expunges/flags, and equal counts cannot prove equal UID sets.
@@ -48,8 +53,8 @@ export async function observeFolder(client, accountId, path) {
     const status = await Promise.race([
       client.status(path, STATUS_QUERY),
       new Promise((_, reject) => { timer = setTimeout(() => {
-        // The close() stays even now that a secondaryOverPool provider hands us its ONE
-        // pooled session (#474 round 5): a session with an abandoned STATUS in flight
+        // The close() stays even now that the pass runs over a pooled session, the ONE
+        // session on Yahoo (#474 round 5, #787): a session with an abandoned STATUS in flight
         // must never be reused, and the pool's close handler evicts it, so accounting
         // self-heals. The cost is bounded to one close per cycle — the caller breaks its
         // folder loop on an unusable client — and the monitor's failure backoff spaces
@@ -67,7 +72,7 @@ export async function observeFolder(client, accountId, path) {
         status_attempted_at=NOW(), status_error=NULL
       WHERE account_id=$1 AND path=$2
         AND (status_attempt_revision IS NULL OR status_attempt_revision < $9)
-      RETURNING id`, [accountId, path, status.messages, status.unseen, status.uidNext,
+      RETURNING id`, [accountId, path, status.messages, status.unseen, status.uidNext ?? null,
       String(status.uidValidity), status.highestModseq == null ? null : String(status.highestModseq), sample.started_at, sample.revision]);
     return rows.length ? status : null;
   } catch (err) {
@@ -83,7 +88,7 @@ export async function checkpointFolderStatus(accountId, path, status) {
   // Only the completed ingestion/reconciliation callback calls this; STATUS itself never does.
   await query(`UPDATE folders SET status_synced_uid_next=$3, status_synced_uid_validity=$4,
     status_synced_modseq=$5, status_synced_at=NOW() WHERE account_id=$1 AND path=$2 AND uid_validity=$4`,
-  [accountId, path, status.uidNext, String(status.uidValidity),
+  [accountId, path, status.uidNext ?? null, String(status.uidValidity),
     status.highestModseq == null ? null : String(status.highestModseq)]);
 }
 
@@ -95,30 +100,68 @@ export class FolderStatusMonitor {
     this.running = new Map();
     this.nextCheck = new Map();
     this.failures = new Map();
+    this.forceAgain = new Set();
+    this.heldForce = new Map();
+    this.changedFolders = new Map();
+  }
+  // Folders a change just touched are checked in the next cycle ahead of the rotation: waiting
+  // their turn, a folder's badge kept the count from before the change for over a minute on an
+  // account with a dozen folders (#708). They come on top of the batch, so the rotation and the
+  // freshness allowance derived from it are unchanged.
+  noteChangedFolders(accountId, paths) {
+    const valid = (paths || []).filter(p => typeof p === 'string' && p);
+    if (!accountId || !valid.length) return;
+    if (!this.changedFolders.has(accountId)) this.changedFolders.set(accountId, new Set());
+    for (const p of valid) this.changedFolders.get(accountId).add(p);
   }
   refresh(account, { force = false } = {}) {
-    if (this.running.has(account.id)) return this.running.get(account.id);
+    if (this.running.has(account.id)) {
+      // The cycle in flight may have read STATUS before the change this refresh was asked for.
+      if (force) this.forceAgain.add(account.id);
+      return this.running.get(account.id);
+    }
     if (!force && Date.now() < (this.nextCheck.get(account.id) || 0)) return Promise.resolve();
     // Even mutation-driven refreshes have a minimum interval; no connection storm on bulk reads.
-    if (force && Date.now() < (this.nextCheck.get(account.id) || 0) - STATUS_INTERVAL_MS + 5000) return Promise.resolve();
-    const task = this._refresh(account).finally(() => this.running.delete(account.id));
+    // One asked for inside it is held until the interval is over rather than dropped: dropped,
+    // the change it was for went unobserved until the next periodic cycle, up to a minute, and
+    // the badge showed the count from before it (#701). A failing account keeps its backoff.
+    const earliest = (this.nextCheck.get(account.id) || 0) - STATUS_INTERVAL_MS + 5000;
+    if (force && Date.now() < earliest) {
+      if (!this.failures.get(account.id) && !this.heldForce.has(account.id)) {
+        this.heldForce.set(account.id, setTimeout(() => {
+          this.heldForce.delete(account.id);
+          this.refresh(account, { force: true }).catch(() => {});
+        }, earliest - Date.now()));
+      }
+      return Promise.resolve();
+    }
+    const task = this._refresh(account).finally(() => {
+      this.running.delete(account.id);
+      if (this.forceAgain.delete(account.id)) this.refresh(account, { force: true }).catch(() => {});
+    });
     this.running.set(account.id, task);
     return task;
   }
   async _refresh(account) {
     this.nextCheck.set(account.id, Date.now() + STATUS_INTERVAL_MS);
     let any = false, failed = false;
+    const pending = this.changedFolders.get(account.id);
+    const first = pending ? [...pending].slice(0, STATUS_FOLDER_BATCH) : [];
+    for (const p of first) pending.delete(p);
+    if (pending && !pending.size) this.changedFolders.delete(account.id);
     try {
       const { rows } = await query(`SELECT f.*,
         (SELECT count(*) FROM messages m WHERE m.account_id=f.account_id AND m.folder=f.path AND NOT m.is_deleted) AS cached_total,
         (SELECT count(*) FROM messages m WHERE m.account_id=f.account_id AND m.folder=f.path AND NOT m.is_deleted AND NOT m.is_read) AS cached_unread
         FROM folders f WHERE f.account_id=$1 AND NOT f.no_select
-        ORDER BY (f.path='INBOX') DESC, f.status_attempted_at ASC NULLS FIRST, f.path LIMIT $2`, [account.id, STATUS_FOLDER_BATCH]);
+        ORDER BY (f.path='INBOX') DESC, (f.path = ANY($3::text[])) DESC, f.status_attempted_at ASC NULLS FIRST, f.path
+        LIMIT $2`, [account.id, STATUS_FOLDER_BATCH + first.length, first]);
       if (!rows.length) return;
       const changed = [];
-      // On the fresh-login path this connection stays AUTHENTICATED (no selected mailbox, no
-      // interference with IDLE). A secondaryOverPool provider hands us a POOLED client
-      // instead, which may have a mailbox selected — STATUS tolerates that (#474 round 5).
+      // On the fresh-login path (freshStatusLogin) this connection stays AUTHENTICATED (no
+      // selected mailbox, no interference with IDLE). Every other provider hands us a POOLED
+      // client instead, which may have a mailbox selected — STATUS tolerates that (#474 round
+      // 5, #787).
       await this.withClient(account, async client => {
         for (const row of rows) {
           try {
@@ -152,6 +195,8 @@ export class FolderStatusMonitor {
       if (failed) throw new Error('One or more folder status checks failed');
       this.failures.delete(account.id);
     } catch (err) {
+      // A changed folder this cycle never reached is still owed its check.
+      this.noteChangedFolders(account.id, first);
       const failures = (this.failures.get(account.id) || 0) + 1;
       this.failures.set(account.id, failures);
       this.nextCheck.set(account.id, Date.now() + Math.min(600000, STATUS_INTERVAL_MS * 2 ** Math.min(failures - 1, 4)));

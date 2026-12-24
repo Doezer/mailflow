@@ -55,6 +55,25 @@ describe('createSmtpTransport', () => {
     expect(close).toHaveBeenCalledTimes(2);
   });
 
+  // #858: a server that greets a new connection only after a slow reverse-DNS lookup timed out at
+  // 10s, then sent fine on a retry once its cache was warm. Waiting is only cut short where another
+  // address can be tried.
+  it('waits longer on the last address, the only one for most servers', async () => {
+    const createTransport = vi.fn(() => ({ sendMail: vi.fn().mockResolvedValue({ accepted: ['a@b.c'] }), close: vi.fn() }));
+    const single = { host: '203.0.113.10', servername: 'smtp.example.com', addresses: ['203.0.113.10'] };
+    await createSmtpTransport(single, { port: 465, secure: true }, createTransport).sendMail({ to: 'a@b.c' });
+    expect(createTransport.mock.calls[0][0]).toMatchObject({ connectionTimeout: 30_000, greetingTimeout: 30_000 });
+  });
+
+  it('keeps the wait short on an address that can fail over, and long on the last one', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const timeout = Object.assign(new Error('Greeting never received'), { code: 'ETIMEDOUT', command: 'CONN' });
+    const sendMail = vi.fn().mockRejectedValueOnce(timeout).mockResolvedValueOnce({ accepted: ['a@b.c'] });
+    const createTransport = vi.fn(() => ({ sendMail, close: vi.fn() }));
+    await createSmtpTransport(resolved, { port: 587 }, createTransport).sendMail({ to: 'a@b.c' });
+    expect(createTransport.mock.calls.map(([o]) => o.greetingTimeout)).toEqual([10_000, 30_000]);
+  });
+
   it('identifies itself to the server with the instance hostname, not [127.0.0.1] (#492)', async () => {
     // nodemailer's EHLO default is os.hostname(), which in a container is a bare label,
     // and nodemailer then substitutes `[127.0.0.1]` — which Bluehost's spam router logged
@@ -167,6 +186,43 @@ async function startSmtpServerWithoutStarttls() {
     },
   };
 }
+
+describe('createSmtpTransport with real SMTP sessions', () => {
+  async function sendThroughPorts(ports) {
+    const { default: realNodemailer } = await vi.importActual('nodemailer');
+    const createTransport = vi.fn(options => realNodemailer.createTransport({
+      ...options,
+      host: '127.0.0.1',
+      port: ports[options.host],
+    }));
+    const transport = createSmtpTransport(resolved, { secure: false, ignoreTLS: true }, createTransport);
+    const outcome = await transport
+      .sendMail({ from: 'sender@example.com', to: 'user@example.com', text: 'Hello' })
+      .catch(err => err);
+    return { createTransport, outcome };
+  }
+
+  it('still moves on to the next address when the first refuses the connection', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const closed = createServer();
+    await new Promise(resolve => closed.listen(0, '127.0.0.1', resolve));
+    const closedPort = closed.address().port;
+    await new Promise(resolve => closed.close(resolve));
+    const healthy = await startSmtpServerWithoutStarttls();
+    try {
+      const { createTransport, outcome } = await sendThroughPorts({
+        '203.0.113.10': closedPort,
+        '203.0.113.11': healthy.port,
+      });
+
+      expect(outcome.accepted).toEqual(['user@example.com']);
+      expect(healthy.commands).toContain('DATA');
+      expect(createTransport).toHaveBeenCalledTimes(2);
+    } finally {
+      await healthy.close();
+    }
+  });
+});
 
 describe('createAccountSmtpTransport', () => {
   beforeEach(() => {
@@ -316,6 +372,16 @@ describe('createAccountSmtpTransport', () => {
 
     expect(refreshGoogleToken).not.toHaveBeenCalled();
     expect(result.account.oauth_access_token).toBe('valid-token');
+  });
+
+  it('marks a host the connection policy refuses, so a scheduled send does not retry it', async () => {
+    getConnectionPolicy.mockResolvedValue({ allowPrivateHosts: false, allowInsecureTls: false });
+    resolveForConnection.mockRejectedValue(new Error('Host resolves to a private or reserved IP address'));
+    const err = await createAccountSmtpTransport({
+      smtp_host: 'mail.internal', smtp_port: 465, smtp_tls: 'SSL', auth_user: 'u', auth_pass: 'p',
+    }).catch(e => e);
+    expect(err.message).toBe('Host resolves to a private or reserved IP address');
+    expect(err.hostRefused).toBe(true);
   });
 
   it('returns a policy error instead of creating a plain-text transport', async () => {

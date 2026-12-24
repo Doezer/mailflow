@@ -1,8 +1,10 @@
 import { useCallback, useState, useEffect, useLayoutEffect, useRef, useMemo } from 'react';
+import { settingsEscapeAction } from '../utils/settingsEscape.js';
 import { useTranslation } from 'react-i18next';
 import { useStore } from '../store/index.js';
 import { getPluginMeta } from '../plugins/registry.js';
 import { PluginSlot } from '../plugins/PluginSlot.jsx';
+import TagsSettings from '../tags/TagsSettings.jsx';
 import { newAiAction, AI_ACTION_LIMITS } from '../aiActions.js';
 import { useMobile } from '../hooks/useMobile.js';
 import { api } from '../utils/api.js';
@@ -17,11 +19,14 @@ import {
   AI_CONNECTION_METHOD_OPTIONS,
   AI_PROVIDER_API_KEY,
   AI_PROVIDER_CHATGPT,
+  MAX_EXTRA_HEADERS,
   OPENAI_MODELS_URL,
   buildAiSavePayload,
   createCodexDevicePoller,
+  editExtraHeaderValue,
   isAiFormValid,
   normalizeAiForm,
+  renameExtraHeader,
   selectAiConnectionMethod,
 } from '../utils/aiConfig.js';
 import { THEMES, applyTheme, applyCustomCss } from '../themes.js';
@@ -32,15 +37,35 @@ import { usePushNotifications } from '../hooks/usePushNotifications.js';
 import SignatureEditor from './SignatureEditor.jsx';
 import DiagnosticsReportModal from './DiagnosticsReportModal.jsx';
 import { getEffectiveShortcuts, getGroupedActions, getShortcutConflicts, shortcutActionText, shortcutBindingFromEvent, SPECIAL_KEY_LABELS, parseModKey, modLabel } from '../utils/defaultShortcuts.js';
-import { isValidForwardAddress } from '../utils/ruleActions.js';
+import { isValidForwardAddress, labelNameErrorKey, MAX_LABEL_NAME_LENGTH } from '../utils/ruleActions.js';
 import { folderParentLabel } from '../utils/folderDisplay.js';
 import AdminUserEditor from './AdminUserEditor.jsx';
+import AccountErrorCallout from './AccountErrorCallout.jsx';
+import SignInAgainDialog from './SignInAgainDialog.jsx';
+import AddAccountChooser from './AddAccountChooser.jsx';
+import MicrosoftSignIn from './MicrosoftSignIn.jsx';
+import GoogleSignIn from './GoogleSignIn.jsx';
+import { describeAccountError } from '../utils/accountErrors.js';
+import { detectProvider } from '../utils/providerDetect.js';
 import { formatRelativeTime, daysSince } from '../utils/relativeTime.js';
+import { formatDateTime, formatDay, formatTime } from '../utils/formatDate.js';
 import { htmlLang } from '../utils/browserLanguage.js';
 import SpamSettings from './SpamSettings.jsx';
 import BackupSettings from './BackupSettings.jsx';
+import PasswordInput from './PasswordInput.jsx';
+import ApiTokensSection from './ApiTokensSection.jsx';
+import WebhookSettings, { AdminWebhookSettings } from './WebhookSettings.jsx';
+import ToggleRow from './SettingsToggleRow.jsx';
+import ConfirmOverlay from './ConfirmOverlay.jsx';
+import SieveFiltersTab from './SieveFiltersTab.jsx';
 
 // ─── Shared field component ───────────────────────────────────────────────────
+// The origin of an address an admin configured, or the text itself when it does not parse, so a
+// malformed APP_URL still shows as different from where the panel is open.
+function originOf(url) {
+  try { return new URL(url).origin; } catch { return url; }
+}
+
 function Field({ label, required, children }) {
   return (
     <div style={{ marginBottom: 14 }}>
@@ -62,6 +87,8 @@ const inputStyle = {
 const TOGGLE_OFF_BACKGROUND = 'var(--border)';
 
 // ─── Color picker ─────────────────────────────────────────────────────────────
+// Common mailbox icons (#376); any other emoji can be typed.
+const ACCOUNT_ICON_CHOICES = ['🏠', '💼', '🏢', '🎓', '🛒', '💰', '👨‍👩‍👧', '❤️', '🎮', '✈️', '📦', '🔒'];
 const COLORS = [
   '#6366f1','#8b5cf6','#ec4899','#ef4444',
   '#f97316','#eab308','#22c55e','#06b6d4','#3b82f6','#14b8a6',
@@ -76,23 +103,35 @@ const PRESETS = {
 };
 
 // ─── Account Form (Add or Edit) ───────────────────────────────────────────────
+const OAUTH_PROVIDERS = new Set(['microsoft', 'google']);
+// Google's page for creating an app password (needs 2-Step Verification on the account).
+const GOOGLE_APP_PASSWORDS_URL = 'https://myaccount.google.com/apppasswords';
+// What a sign-in owns on the account; saving other settings never sends these for it.
+// The mailbox to open (auth_user) stays editable: it is how a shared or delegated mailbox is
+// reached with one's own sign-in.
+const OAUTH_OWNED_FIELDS = ['imap_host', 'imap_port', 'imap_tls', 'imap_skip_tls_verify', 'smtp_host', 'smtp_port', 'smtp_tls', 'auth_pass', 'smtp_auth_user', 'smtp_auth_pass'];
 function isMicrosoftImapHost(host) {
   const h = (host || '').toLowerCase();
   return h.includes('.outlook.com') || h.includes('office365.com') || h.includes('.hotmail.com') || h.includes('.live.com');
 }
 
-function AccountForm({ initial, onSave, onCancel }) {
+// prefill (add only): { email, preset } from the Add account chooser.
+// onMicrosoftSignIn (add only): switch to "Sign in with Microsoft" when an Outlook.com host is typed.
+// onSignInAgain (edit only): "Sign in again" for an account connected through a sign-in.
+function AccountForm({ initial, onSave, onCancel, prefill, onMicrosoftSignIn, onGoogleSignIn, onSignInAgain }) {
   const { t } = useTranslation();
   const { categorizationEnabled } = useStore();
 
   const isEdit = !!initial?.id;
-  const [form, setForm] = useState(initial || {
-    name: '', email_address: '', color: '#6366f1', protocol: 'imap',
+  const signedInWith = isEdit && OAUTH_PROVIDERS.has(initial?.oauth_provider) ? initial.oauth_provider : null;
+  const [form, setForm] = useState(() => initial || {
+    name: '', email_address: prefill?.email || '', color: '#6366f1', protocol: 'imap',
     imap_host: '', imap_port: 993, imap_skip_tls_verify: false,
     smtp_host: '', smtp_port: 587, smtp_tls: 'STARTTLS',
     smtp_auth_user: '', smtp_auth_pass: '',
-    auth_user: '', auth_pass: '', categorization_enabled: false, antispam_enabled: false,
+    auth_user: prefill?.email || '', auth_pass: '', categorization_enabled: false, antispam_enabled: false,
     trusted_authserv_id: '',
+    ...(prefill?.preset && PRESETS[prefill.preset]?.imap_host ? { ...PRESETS[prefill.preset], label: undefined } : {}),
   });
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
@@ -102,8 +141,36 @@ function AccountForm({ initial, onSave, onCancel }) {
   const [detectedAuthservIds, setDetectedAuthservIds] = useState(null);
   const [showPass, setShowPass] = useState(false);
   const [showSmtpPass, setShowSmtpPass] = useState(false);
-  const [selectedPreset, setSelectedPreset] = useState(null);
+  const [selectedPreset, setSelectedPreset] = useState(prefill?.preset || null);
   const [mailPolicy, setMailPolicy] = useState({ allowPrivateHosts: false, allowInsecureTls: false, allowNonstandardPorts: false });
+  // Whether an Outlook.com address can be connected right away through Integrations, with the
+  // instance's own app or MailFlow's built-in one (#674). Asked only once one is typed, and
+  // only in a build that ships the built-in app; otherwise the note stays as it was.
+  const [msPersonalReady, setMsPersonalReady] = useState(false);
+  const [msWorkReady, setMsWorkReady] = useState(false);
+  const microsoftHost = isMicrosoftImapHost(form.imap_host);
+  // Which sign-in the Outlook host note offers: work or school for an address that is not a
+  // personal Microsoft one when work sign-in is set up, else personal.
+  const msSignInKind = detectProvider(form.email_address) !== 'microsoftPersonal' && msWorkReady ? 'work' : 'personal';
+  const msSignInOffered = msSignInKind === 'work' || msPersonalReady;
+  // Gmail and Google Workspace (imap.gmail.com, any address): sign in with Google when the
+  // instance's Google client is set up, else an app password, with where to make one.
+  const gmailHost = !isEdit && /^imap\.gmail\.com$/i.test((form.imap_host || '').trim());
+  const [googleSignInReady, setGoogleSignInReady] = useState(false);
+
+  useEffect(() => {
+    if (!microsoftHost && !gmailHost) return undefined;
+    let cancelled = false;
+    api.getIntegrationsStatus()
+      .then(d => {
+        if (cancelled) return;
+        setMsPersonalReady(!!d.microsoft?.builtinAppShipped && !!d.microsoft?.personalAccounts);
+        setMsWorkReady(!!d.microsoft?.workAccounts);
+        setGoogleSignInReady(!!d.google?.signIn);
+      })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, [microsoftHost, gmailHost]);
 
   useEffect(() => {
     api.admin.getSettings()
@@ -131,6 +198,13 @@ function AccountForm({ initial, onSave, onCancel }) {
   }, [isEdit, form.antispam_enabled, initial?.id]);
 
   const set = (key, val) => setForm(f => ({ ...f, [key]: val }));
+  // The login follows the address (which is what it usually is) until the user edits the
+  // login itself, so correcting a prefilled address does not leave the old one as the login.
+  const [authUserEdited, setAuthUserEdited] = useState(false);
+  const setEmail = (value) => setForm(f => ({
+    ...f, email_address: value,
+    ...(!isEdit && !authUserEdited && (!f.auth_user || f.auth_user === f.email_address) ? { auth_user: value } : {}),
+  }));
 
   const handlePreset = (key) => {
     const p = PRESETS[key];
@@ -139,7 +213,8 @@ function AccountForm({ initial, onSave, onCancel }) {
   };
 
   const handleSubmit = async () => {
-    if (!form.email_address || !form.auth_user || !form.imap_host) {
+    // The login and server of a signed-in account are hidden and not editable: not required.
+    if (!form.email_address || (!signedInWith && (!form.auth_user || !form.imap_host))) {
       setError(t('admin.accounts.errorRequired'));
       return;
     }
@@ -194,6 +269,37 @@ function AccountForm({ initial, onSave, onCancel }) {
         </div>
       </Field>
 
+      {/* Icon (#376): an emoji shown in place of the color dot, or none. */}
+      <Field label={t('admin.accounts.icon')}>
+        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+          {[null, ...ACCOUNT_ICON_CHOICES].map(choice => {
+            const active = (form.icon || null) === choice;
+            return (
+              <button key={choice ?? 'none'} type="button" onClick={() => set('icon', choice)}
+                aria-pressed={active} title={choice ? undefined : t('admin.accounts.iconNone')}
+                aria-label={choice ? undefined : t('admin.accounts.iconNone')}
+                style={{
+                  width: 30, height: 30, borderRadius: 7, padding: 0, fontSize: 16, lineHeight: 1,
+                  display: 'inline-flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer',
+                  border: `1px solid ${active ? 'var(--accent)' : 'var(--border)'}`,
+                  background: active ? 'var(--accent-dim)' : 'transparent',
+                }}>
+                {choice ?? <span style={{ width: 10, height: 10, borderRadius: '50%', background: form.color, display: 'inline-block' }} />}
+              </button>
+            );
+          })}
+          <input
+            aria-label={t('admin.accounts.iconCustom')}
+            placeholder={t('admin.accounts.iconCustom')}
+            value={form.icon && !ACCOUNT_ICON_CHOICES.includes(form.icon) ? form.icon : ''}
+            onChange={e => set('icon', e.target.value.trim() || null)}
+            maxLength={16}
+            style={{ ...inputStyle, width: 150, padding: '6px 10px' }}
+          />
+        </div>
+        <div style={{ fontSize: 11, color: 'var(--text-tertiary)', marginTop: 6 }}>{t('admin.accounts.iconHint')}</div>
+      </Field>
+
       <Field label={t('admin.accounts.displayName')} required>
         <input value={form.name || ''} onChange={e => set('name', e.target.value)}
           placeholder={t('admin.accounts.displayNamePh')} style={inputStyle}
@@ -210,13 +316,47 @@ function AccountForm({ initial, onSave, onCancel }) {
 
       {!isEdit && (
         <Field label={t('admin.accounts.email')} required>
-          <input value={form.email_address || ''} onChange={e => set('email_address', e.target.value)}
+          <input value={form.email_address || ''} onChange={e => setEmail(e.target.value)}
             placeholder={t('admin.accounts.emailPh')} style={inputStyle}
             onFocus={e => e.target.style.borderColor = 'var(--accent)'}
             onBlur={e => e.target.style.borderColor = 'var(--border)'} />
         </Field>
       )}
 
+      {/* A Microsoft or Google sign-in owns the server: shown, not editable (#674). */}
+      {signedInWith ? (
+        <div data-signed-in-with={signedInWith} style={{
+          margin: '16px 0 0', padding: '12px 14px', borderRadius: 8, background: 'var(--bg-tertiary)',
+          border: '1px solid var(--border-subtle)', display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap',
+        }}>
+          <div style={{ flex: '1 1 220px', minWidth: 0 }}>
+            <div style={{ fontSize: 13, fontWeight: 500, color: 'var(--text-primary)', overflowWrap: 'anywhere' }}>
+              {t(signedInWith === 'google' ? 'accountForm.signedInGoogle' : 'accountForm.signedInMicrosoft', { email: initial.email_address })}
+            </div>
+            <div style={{ fontSize: 12, color: 'var(--text-tertiary)', marginTop: 2, lineHeight: 1.5 }}>{t('accountForm.signedInNote')}</div>
+          </div>
+          {onSignInAgain && (
+            <button type="button" onClick={onSignInAgain} style={{
+              padding: '7px 14px', background: 'var(--bg-secondary)', border: '1px solid var(--border)', borderRadius: 7,
+              color: 'var(--text-primary)', fontSize: 13, fontWeight: 500, cursor: 'pointer',
+            }}>{t('accountErrors.action.signIn')}</button>
+          )}
+        </div>
+      ) : null}
+      {/* Microsoft only: a shared or delegated Microsoft 365 mailbox opens with one's own sign-in
+          as its address; Gmail has no such way. */}
+      {signedInWith === 'microsoft' && (
+        <div style={{ marginTop: 14 }}>
+          <Field label={t('accountForm.mailboxLabel')}>
+            <input value={form.auth_user || ''} onChange={e => set('auth_user', e.target.value)}
+              placeholder={initial.email_address} style={inputStyle}
+              onFocus={e => e.target.style.borderColor = 'var(--accent)'}
+              onBlur={e => e.target.style.borderColor = 'var(--border)'} />
+            <div style={{ fontSize: 11, color: 'var(--text-tertiary)', marginTop: 5, lineHeight: 1.5 }}>{t('accountForm.mailboxHelp')}</div>
+          </Field>
+        </div>
+      )}
+      {signedInWith ? null : (<>
       <div style={{ height: 1, background: 'var(--border-subtle)', margin: '16px 0' }} />
       <div style={{ fontSize: 11, color: 'var(--text-secondary)', marginBottom: 10, fontWeight: 600, letterSpacing: '0.05em', textTransform: 'uppercase' }}>
         {t('admin.accounts.imapSection')}
@@ -241,7 +381,7 @@ function AccountForm({ initial, onSave, onCancel }) {
       </div>
 
       <Field label={t('admin.accounts.authUser')} required>
-        <input value={form.auth_user || ''} onChange={e => set('auth_user', e.target.value)}
+        <input value={form.auth_user || ''} onChange={e => { setAuthUserEdited(true); set('auth_user', e.target.value); }}
           placeholder={t('admin.accounts.authUserPh')} style={inputStyle}
           onFocus={e => e.target.style.borderColor = 'var(--accent)'}
           onBlur={e => e.target.style.borderColor = 'var(--border)'} />
@@ -306,12 +446,45 @@ function AccountForm({ initial, onSave, onCancel }) {
           </svg>
           <div>
             <div style={{ fontWeight: 600, marginBottom: 3 }}>{t('admin.accounts.microsoftImapUnsupported')}</div>
-            <div style={{ color: 'var(--text-secondary)', lineHeight: 1.5 }}>{t('admin.accounts.microsoftImapNote')}</div>
+            <div style={{ color: 'var(--text-secondary)', lineHeight: 1.5 }}>
+              {!isEdit && msSignInOffered && onMicrosoftSignIn ? t('admin.accounts.microsoftImapNoteSignIn')
+                : msPersonalReady ? t('admin.accounts.microsoftImapNoteReady') : t('admin.accounts.microsoftImapNote')}
+            </div>
+            {!isEdit && msSignInOffered && onMicrosoftSignIn && (
+              <button type="button" onClick={() => onMicrosoftSignIn(msSignInKind)} style={{
+                marginTop: 10, padding: '7px 14px', background: 'var(--accent)', border: 'none', borderRadius: 7,
+                color: 'var(--accent-text)', fontSize: 13, fontWeight: 500, cursor: 'pointer',
+              }}>{t('msSignIn.titlePersonal')}</button>
+            )}
           </div>
         </div>
       )}
 
-      <div style={{ height: 1, background: 'var(--border-subtle)', margin: '4px 0 16px', marginTop: isMicrosoftImapHost(form.imap_host) ? 16 : '4px' }} />
+      {gmailHost && (
+        <div data-gmail-note style={{
+          padding: '10px 14px', marginTop: 10, borderRadius: 8, fontSize: 13, lineHeight: 1.5,
+          background: 'var(--bg-tertiary)', border: '1px solid var(--border-subtle)', color: 'var(--text-secondary)',
+        }}>
+          {googleSignInReady && onGoogleSignIn ? (
+            <>
+              <div>{t('googleSignIn.formNote')}</div>
+              <button type="button" onClick={onGoogleSignIn} style={{
+                marginTop: 10, padding: '7px 14px', background: 'var(--accent)', border: 'none', borderRadius: 7,
+                color: 'var(--accent-text)', fontSize: 13, fontWeight: 500, cursor: 'pointer',
+              }}>{t('googleSignIn.title')}</button>
+            </>
+          ) : (
+            <>
+              <div>{t('googleSignIn.appPasswordNote')}</div>
+              <a href={GOOGLE_APP_PASSWORDS_URL} target="_blank" rel="noreferrer" style={{ display: 'inline-block', marginTop: 6, color: 'var(--accent)', fontWeight: 500 }}>
+                {t('googleSignIn.createAppPassword')}
+              </a>
+            </>
+          )}
+        </div>
+      )}
+
+      <div style={{ height: 1, background: 'var(--border-subtle)', margin: '4px 0 16px', marginTop: isMicrosoftImapHost(form.imap_host) || gmailHost ? 16 : '4px' }} />
       <div style={{ fontSize: 11, color: 'var(--text-secondary)', marginBottom: 10, fontWeight: 600, letterSpacing: '0.05em', textTransform: 'uppercase' }}>
         {t('admin.accounts.smtpSection')}
       </div>
@@ -365,6 +538,7 @@ function AccountForm({ initial, onSave, onCancel }) {
           </button>
         </div>
       </Field>
+      </>)}
 
       <div style={{ height: 1, background: 'var(--border-subtle)', margin: '16px 0' }} />
       <div style={{ fontSize: 11, color: 'var(--text-secondary)', marginBottom: 10, fontWeight: 600, letterSpacing: '0.05em', textTransform: 'uppercase' }}>
@@ -432,6 +606,37 @@ function AccountForm({ initial, onSave, onCancel }) {
               <div style={{ fontSize: 13, color: 'var(--text-secondary)' }}>{t('admin.accounts.unifiedInboxEnabled')}</div>
               <div style={{ fontSize: 11, color: 'var(--text-tertiary)', marginTop: 2 }}>
                 {t('admin.accounts.unifiedInboxEnabledDesc')}
+              </div>
+            </div>
+          </div>
+
+          <div style={{ height: 1, background: 'var(--border-subtle)', margin: '16px 0' }} />
+          <div style={{ fontSize: 11, color: 'var(--text-secondary)', marginBottom: 10, fontWeight: 600, letterSpacing: '0.05em', textTransform: 'uppercase' }}>
+            {t('admin.accounts.notificationsSection')}
+          </div>
+          <div style={{ display: 'flex', alignItems: 'flex-start', gap: 10 }}>
+            <button
+              type="button"
+              aria-pressed={form.notifications_enabled !== false}
+              onClick={() => set('notifications_enabled', form.notifications_enabled === false)}
+              style={{
+                width: 36, height: 20, borderRadius: 10, border: 'none',
+                cursor: 'pointer', padding: 0,
+                background: form.notifications_enabled !== false ? 'var(--accent)' : TOGGLE_OFF_BACKGROUND,
+                position: 'relative', transition: 'background 0.2s', flexShrink: 0, marginTop: 1,
+              }}
+            >
+              <span style={{
+                position: 'absolute', top: 2,
+                left: form.notifications_enabled !== false ? 18 : 2,
+                width: 16, height: 16,
+                borderRadius: '50%', background: 'white', transition: 'left 0.2s',
+              }} />
+            </button>
+            <div>
+              <div style={{ fontSize: 13, color: 'var(--text-secondary)' }}>{t('admin.accounts.notificationsEnabled')}</div>
+              <div style={{ fontSize: 11, color: 'var(--text-tertiary)', marginTop: 2 }}>
+                {t('admin.accounts.notificationsEnabledDesc')}
               </div>
             </div>
           </div>
@@ -587,8 +792,60 @@ function AccountForm({ initial, onSave, onCancel }) {
 // ─── Accounts Tab ─────────────────────────────────────────────────────────────
 function AccountsTab() {
   const { t } = useTranslation();
-  const { accounts, setAccounts, updateAccount, setUnreadCounts, addNotification, backfillProgress } = useStore();
+  const { accounts, setAccounts, updateAccount, setUnreadCounts, addNotification, backfillProgress, user, setAdminTab, accountsIntent, setAccountsIntent } = useStore();
+  const isAdmin = !!user?.isAdmin;
   const [subview, setSubview] = useState('list'); // 'list' | 'add' | 'edit' | 'folders' | 'aliases'
+  const [signInTarget, setSignInTarget] = useState(null); // account being signed in again
+  const [focusedId, setFocusedId] = useState(null); // account row opened from the sidebar
+  const rowRefs = useRef({});
+  // Add account: the chooser, then the IMAP form or "Sign in with Microsoft" (#674).
+  const [addStep, setAddStep] = useState({ step: 'choose' }); // { step: 'choose' } | { step: 'form', preset, email } | { step: 'microsoft', mode }
+  const [msStatus, setMsStatus] = useState(null); // GET /api/integrations/status's microsoft entry
+  const [googleStatus, setGoogleStatus] = useState(null); // ...and its google entry
+  const startAdd = () => { setAddStep({ step: 'choose' }); setSubview('add'); };
+
+  useEffect(() => {
+    if (subview !== 'add') return undefined;
+    let cancelled = false;
+    setMsStatus(null);
+    api.getIntegrationsStatus()
+      .then(d => { if (!cancelled) { setMsStatus(d?.microsoft || {}); setGoogleStatus(d?.google || {}); } })
+      .catch(() => { if (!cancelled) { setMsStatus({}); setGoogleStatus({}); } });
+    return () => { cancelled = true; };
+  }, [subview]);
+
+  const chooseProvider = (choice, email) => {
+    if (choice === 'microsoftPersonal') setAddStep({ step: 'microsoft', mode: 'personal' });
+    else if (choice === 'microsoftWork') setAddStep({ step: 'microsoft', mode: 'work' });
+    // Gmail signs in on Google's page when the instance's Google client is set up; otherwise
+    // it is the app-password form.
+    else if (choice === 'gmail' && googleStatus?.signIn) setAddStep({ step: 'google' });
+    else setAddStep({ step: 'form', preset: choice === 'other' ? null : choice, email });
+  };
+  const reloadAccounts = () => api.getAccounts().then(setAccounts).catch(console.error);
+
+  // Opened from elsewhere: the empty inbox's Add account, or one account's row from the
+  // sidebar (and "Sign in again" if asked).
+  useEffect(() => {
+    if (!accountsIntent) return;
+    if (accountsIntent.action === 'add') {
+      setAccountsIntent(null);
+      startAdd();
+      return;
+    }
+    const target = accounts.find(a => a.id === accountsIntent.accountId);
+    setAccountsIntent(null);
+    if (!target) return;
+    setSubview('list');
+    setFocusedId(target.id);
+    if (accountsIntent.action === 'signIn') setSignInTarget(target);
+  }, [accountsIntent]); // eslint-disable-line react-hooks/exhaustive-deps -- acts once per intent
+  useEffect(() => {
+    if (!focusedId) return undefined;
+    rowRefs.current[focusedId]?.scrollIntoView?.({ block: 'nearest' });
+    const timer = setTimeout(() => setFocusedId(null), 2400);
+    return () => clearTimeout(timer);
+  }, [focusedId]);
   const [editTarget, setEditTarget] = useState(null);
   const [folderMappings, setFolderMappings] = useState({});
   const [availableFolders, setAvailableFolders] = useState([]);
@@ -610,10 +867,15 @@ function AccountsTab() {
   };
 
   const handleEdit = async (form) => {
-    const updates = { name: form.name, sender_name: form.sender_name || null, color: form.color, imap_host: form.imap_host, imap_port: form.imap_port, imap_skip_tls_verify: !!form.imap_skip_tls_verify, smtp_host: form.smtp_host, smtp_port: form.smtp_port, smtp_tls: form.smtp_tls, signature: form.signature || null, categorization_enabled: !!form.categorization_enabled, antispam_enabled: !!form.antispam_enabled, trusted_authserv_id: (form.trusted_authserv_id || '').trim() || null, include_in_unified_inbox: form.include_in_unified_inbox !== false };
-    Object.assign(updates, autoRecipientFields(form), { signature_enabled: form.signature_enabled !== false });
+    const updates = { name: form.name, sender_name: form.sender_name || null, color: form.color, icon: form.icon || null, imap_host: form.imap_host, imap_port: form.imap_port, imap_skip_tls_verify: !!form.imap_skip_tls_verify, smtp_host: form.smtp_host, smtp_port: form.smtp_port, smtp_tls: form.smtp_tls, signature: form.signature || null, categorization_enabled: !!form.categorization_enabled, antispam_enabled: !!form.antispam_enabled, trusted_authserv_id: (form.trusted_authserv_id || '').trim() || null, include_in_unified_inbox: form.include_in_unified_inbox !== false };
+    Object.assign(updates, autoRecipientFields(form), { signature_enabled: form.signature_enabled !== false, notifications_enabled: form.notifications_enabled !== false });
     if (form.auth_pass) updates.auth_pass = form.auth_pass;
-    if (form.auth_user) updates.auth_user = form.auth_user;
+    if (OAUTH_PROVIDERS.has(editTarget.oauth_provider)) {
+      // Sent only when it changed: a new login reconnects the account, and a cosmetic save
+      // (color, signature) must not. Left empty, it means the account's own address.
+      const mailbox = (form.auth_user || '').trim() || editTarget.email_address;
+      if (mailbox !== (editTarget.auth_user || editTarget.email_address)) updates.auth_user = mailbox;
+    } else if (form.auth_user) updates.auth_user = form.auth_user;
     // Separate SMTP credentials (optional). A username sends both (a blank password on
     // edit keeps the stored one); a blank username clears both back to the IMAP login.
     if (form.smtp_auth_user) {
@@ -623,6 +885,7 @@ function AccountsTab() {
       updates.smtp_auth_user = null;
       updates.smtp_auth_pass = null;
     }
+    if (OAUTH_PROVIDERS.has(editTarget.oauth_provider)) for (const field of OAUTH_OWNED_FIELDS) delete updates[field];
     const updated = await api.updateAccount(editTarget.id, updates);
     updateAccount(editTarget.id, updated);
     api.getUnreadCounts().then(setUnreadCounts).catch(console.error);
@@ -631,20 +894,30 @@ function AccountsTab() {
   };
 
   const handleDelete = (id) => {
+    // Its scheduled messages go with it (#543, design 1.1): the dialog opens at once, and says how
+    // many when the count arrives; without it (the request failed) it says the rest.
+    const body = t('admin.accounts.deleteBody');
     setConfirmDialog({
-      title: 'Remove account?',
-      message: 'All synced messages for this account will be deleted. This cannot be undone.',
-      confirmLabel: 'Remove',
+      accountId: id,
+      title: t('admin.accounts.deleteTitle'),
+      message: body,
+      confirmLabel: t('admin.accounts.deleteConfirm'),
       onConfirm: async () => {
         await api.deleteAccount(id);
         setAccounts(accounts.filter(a => a.id !== id));
       },
     });
+    api.scheduled.count(id).then((r) => {
+      const scheduled = Number(r?.count) || 0;
+      if (scheduled <= 0) return;
+      setConfirmDialog(d => (d?.accountId === id
+        ? { ...d, message: `${body} ${t('admin.accounts.deleteScheduled', { n: scheduled })}` } : d));
+    }, () => {});
   };
 
   const handleReconnect = async (id) => {
     await api.reconnectAccount(id);
-    updateAccount(id, { sync_error: null });
+    updateAccount(id, { sync_error: null, sync_error_code: null });
   };
 
   const handleReindex = async (id) => {
@@ -767,9 +1040,11 @@ function AccountsTab() {
   };
 
   if (subview === 'add') {
+    const toChooser = () => setAddStep({ step: 'choose' });
+    const toList = () => setSubview('list');
     return (
       <div>
-        <button onClick={() => setSubview('list')} style={{
+        <button onClick={addStep.step === 'choose' ? toList : toChooser} style={{
           display: 'flex', alignItems: 'center', gap: 6,
           background: 'none', border: 'none', color: 'var(--text-secondary)',
           cursor: 'pointer', fontSize: 13, padding: '0 0 16px 0',
@@ -777,12 +1052,31 @@ function AccountsTab() {
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
             <polyline points="15 18 9 12 15 6"/>
           </svg>
-          {t('sidebar.backToAccounts')}
+          {addStep.step === 'choose' ? t('sidebar.backToAccounts') : t('msSignIn.back')}
         </button>
-        <div style={{ fontSize: 15, fontWeight: 600, color: 'var(--text-primary)', marginBottom: 20 }}>
-          {t('admin.accounts.addTitle')}
-        </div>
-        <AccountForm onSave={handleAdd} onCancel={() => setSubview('list')} />
+        {addStep.step === 'choose' && (
+          <AddAccountChooser status={msStatus} googleStatus={googleStatus} isAdmin={isAdmin} onChoose={chooseProvider}
+            onOpenSettings={() => setAdminTab('mail-signin')} />
+        )}
+        {addStep.step === 'microsoft' && (
+          <MicrosoftSignIn mode={addStep.mode} status={msStatus}
+            onSignedIn={reloadAccounts}
+            onDone={() => { reloadAccounts(); toList(); }}
+            onCancel={toChooser} />
+        )}
+        {addStep.step === 'google' && (
+          <GoogleSignIn onSignedIn={reloadAccounts} onDone={() => { reloadAccounts(); toList(); }} onCancel={toChooser} />
+        )}
+        {addStep.step === 'form' && (
+          <>
+            <div style={{ fontSize: 15, fontWeight: 600, color: 'var(--text-primary)', marginBottom: 20 }}>
+              {t('admin.accounts.addTitle')}
+            </div>
+            <AccountForm key={`${addStep.preset}:${addStep.email}`} prefill={addStep} onSave={handleAdd} onCancel={toChooser}
+              onMicrosoftSignIn={(kind) => setAddStep({ step: 'microsoft', mode: kind === 'work' ? 'work' : 'personal' })}
+              onGoogleSignIn={() => setAddStep({ step: 'google' })} />
+          </>
+        )}
       </div>
     );
   }
@@ -806,7 +1100,12 @@ function AccountsTab() {
         <div style={{ fontSize: 12, color: 'var(--text-tertiary)', marginBottom: 20 }}>
           {editTarget.email_address}
         </div>
-        <AccountForm initial={editTarget} onSave={handleEdit} onCancel={() => { setSubview('list'); setEditTarget(null); }} />
+        <AccountForm initial={editTarget} onSave={handleEdit} onCancel={() => { setSubview('list'); setEditTarget(null); }}
+          onSignInAgain={() => setSignInTarget(editTarget)} />
+        {signInTarget && (
+          <SignInAgainDialog account={signInTarget} onClose={() => setSignInTarget(null)}
+            onSignedIn={() => api.getAccounts().then(setAccounts).catch(console.error)} />
+        )}
       </div>
     );
   }
@@ -1075,7 +1374,7 @@ function AccountsTab() {
         <div style={{ fontSize: 15, fontWeight: 600, color: 'var(--text-primary)' }}>
           {t('admin.accounts.title')}
         </div>
-        <button onClick={() => setSubview('add')} style={{
+        <button onClick={startAdd} style={{
           display: 'flex', alignItems: 'center', gap: 6,
           padding: '7px 12px', background: 'var(--accent)',
           border: 'none', borderRadius: 7, color: 'var(--accent-text)',
@@ -1090,14 +1389,19 @@ function AccountsTab() {
 
       {accounts.length === 0 && (
         <div style={{ textAlign: 'center', padding: '32px 0', color: 'var(--text-tertiary)', fontSize: 14 }}>
-          {t('admin.accounts.empty')}
+          <div>{t('admin.accounts.empty')}</div>
+          <button type="button" onClick={startAdd} style={{
+            marginTop: 14, padding: '8px 16px', background: 'var(--accent)', border: 'none', borderRadius: 8,
+            color: 'var(--accent-text)', fontSize: 13, fontWeight: 500, cursor: 'pointer',
+          }}>{t('admin.accounts.addButton')}</button>
         </div>
       )}
 
       {accounts.map(account => (
-        <div key={account.id} style={{
-          border: '1px solid var(--border-subtle)', borderRadius: 10,
+        <div key={account.id} ref={el => { rowRefs.current[account.id] = el; }} data-account-id={account.id} style={{
+          border: `1px solid ${focusedId === account.id ? 'var(--accent)' : 'var(--border-subtle)'}`, borderRadius: 10,
           background: 'var(--bg-tertiary)', marginBottom: 10, overflow: 'hidden',
+          transition: 'border-color 0.3s',
         }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 12, padding: '12px 14px', flexWrap: 'wrap' }}>
             <div style={{
@@ -1116,10 +1420,8 @@ function AccountsTab() {
               </div>
               <div style={{ fontSize: 11, marginTop: 3, display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                 {account.sync_error ? (
-                  <span style={{
-                    color: 'var(--red)',
-                    overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
-                  }}>⚠ {account.sync_error}</span>
+                  // The full error, and what to do about it, is in the callout below.
+                  <span style={{ color: 'var(--red)' }}>⚠ {t(describeAccountError(account).labelKey)}</span>
                 ) : (
                   <>
                     <span style={{ color: 'var(--green)' }}>● {t('admin.accounts.connected')}</span>
@@ -1132,7 +1434,7 @@ function AccountsTab() {
             </div>
             <div style={{ display: 'flex', gap: 6, flexShrink: 0, marginLeft: 'auto' }}>
               {account.sync_error && (
-                <IconBtn onClick={() => handleReconnect(account.id)} title={t('sidebar.accountMenu.reconnect')}>
+                <IconBtn onClick={() => handleReconnect(account.id)} title={t('sidebar.accountMenu.tryAgain')}>
                   <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
                     <polyline points="23 4 23 10 17 10"/>
                     <path d="M20.49 15a9 9 0 11-2.12-9.36L23 10"/>
@@ -1176,6 +1478,15 @@ function AccountsTab() {
             </div>
           </div>
 
+          <AccountErrorCallout
+            account={account}
+            isAdmin={isAdmin}
+            onRetry={() => handleReconnect(account.id).catch(err => addNotification({ type: 'error', title: t('accountErrors.action.retry'), body: err.message }))}
+            onSignIn={() => setSignInTarget(account)}
+            onEdit={() => { setEditTarget(account); setSubview('edit'); }}
+            onOpenIntegrations={() => setAdminTab('mail-signin')}
+          />
+
           {/* Connection details bar */}
           <div style={{
             padding: '8px 14px', borderTop: '1px solid var(--border-subtle)',
@@ -1185,7 +1496,7 @@ function AccountsTab() {
             {[
               ['IMAP', `${account.imap_host}:${account.imap_port}`],
               ['SMTP', `${account.smtp_host}:${account.smtp_port}`],
-              [t('admin.accounts.lastSync'), account.last_sync ? new Date(account.last_sync).toLocaleTimeString() : t('common.never')],
+              [t('admin.accounts.lastSync'), account.last_sync ? formatTime(account.last_sync) : t('common.never')],
             ].map(([label, val]) => (
               <div key={label} style={{ fontSize: 11 }}>
                 <span style={{ color: 'var(--text-tertiary)' }}>{label} </span>
@@ -1218,6 +1529,13 @@ function AccountsTab() {
         </div>
       ))}
       <ConfirmOverlay dialog={confirmDialog} onClose={() => setConfirmDialog(null)} />
+      {signInTarget && (
+        <SignInAgainDialog
+          account={signInTarget}
+          onClose={() => setSignInTarget(null)}
+          onSignedIn={() => api.getAccounts().then(setAccounts).catch(console.error)}
+        />
+      )}
     </div>
     </>
   );
@@ -1226,17 +1544,21 @@ function AccountsTab() {
 // ─── Themes Tab ───────────────────────────────────────────────────────────────
 function ThemesTab() {
   const { t } = useTranslation();
-  const { theme, setTheme } = useStore();
+  const { theme, setTheme, darkEmailBodies, setDarkEmailBodies, user } = useStore();
+  // Custom CSS is instance-wide and saved through the admin settings route, so only an admin
+  // can read or change it. Everyone else gets the admin's CSS applied through their preferences.
+  const isAdmin = !!user?.isAdmin;
   const [customCss, setCustomCss] = useState('');
   const [cssSaving, setCssSaving] = useState(false);
   const [cssSaved, setCssSaved] = useState(false);
   const [cssError, setCssError] = useState('');
 
   useEffect(() => {
+    if (!isAdmin) return;
     api.admin.getSettings()
       .then(d => setCustomCss(d.settings.custom_css || ''))
       .catch(() => {});
-  }, []);
+  }, [isAdmin]);
 
   const handleSelect = (key) => {
     setTheme(key);
@@ -1266,6 +1588,16 @@ function ThemesTab() {
       </div>
       <div style={{ fontSize: 13, color: 'var(--text-tertiary)', marginBottom: 20 }}>
         {t('admin.appearance.description')}
+      </div>
+
+      {/* Dark email bodies (#228): what is shown dark, and why the rest is not, is in utils/darkScheme.js. */}
+      <div style={{ marginBottom: 20 }}>
+        <ToggleRow
+          label={t('admin.appearance.darkEmailBodies')}
+          desc={t('admin.appearance.darkEmailBodiesDesc')}
+          checked={darkEmailBodies}
+          onChange={setDarkEmailBodies}
+        />
       </div>
 
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(200px, 1fr))', gap: 10 }}>
@@ -1319,7 +1651,7 @@ function ThemesTab() {
         ))}
       </div>
 
-      <div style={{ borderTop: '1px solid var(--border-subtle)', marginTop: 28, paddingTop: 28 }}>
+      {isAdmin && <div data-testid="custom-css-section" style={{ borderTop: '1px solid var(--border-subtle)', marginTop: 28, paddingTop: 28 }}>
         <div style={{ fontSize: 15, fontWeight: 600, color: 'var(--text-primary)', marginBottom: 4 }}>
           {t('admin.appearance.customCss')}
         </div>
@@ -1358,7 +1690,7 @@ function ThemesTab() {
             <span style={{ fontSize: 12, color: 'var(--red)' }}>{cssError}</span>
           )}
         </div>
-      </div>
+      </div>}
     </div>
   );
 }
@@ -1568,6 +1900,28 @@ function LayoutDiagram({ layoutConfig, active }) {
   const lw = isColumn ? 50 : Math.round(10 + (layoutConfig.listWidth / 460) * 32);
   const rw = 72 - lw; // reading pane width
 
+  if (layoutConfig.listFirst) {
+    // List first (#596): sidebar left, the list across the rest, no reading pane.
+    return (
+      <svg width="80" height="52" viewBox="0 0 80 52" xmlns="http://www.w3.org/2000/svg">
+        <rect x="0.5" y="0.5" width="79" height="51" rx="4" fill="var(--bg-secondary)" stroke={accent} strokeWidth={active ? 1.5 : 1}/>
+        <rect x="1" y="1" width={sw} height="50" rx="3" fill={bg1}/>
+        <rect x={sw + 2} y="1" width={63} height="50" fill={bg2}/>
+        <line x1={sw + 1} y1="1" x2={sw + 1} y2="51" stroke={accent} strokeWidth="0.8"/>
+        <rect x="3" y="8" width={sw - 4} height="1.5" rx="0.75" fill={accent} opacity="0.5"/>
+        <rect x="3" y="13" width={sw - 6} height="1.5" rx="0.75" fill={accent} opacity="0.3"/>
+        <rect x="3" y="18" width={sw - 5} height="1.5" rx="0.75" fill={accent} opacity="0.3"/>
+        {[5, 15, 25, 35].map((y, i) => (
+          <g key={y}>
+            <rect x={sw + 4} y={y} width={40 - i * 4} height="1.5" rx="0.75" fill={accent} opacity={0.6 - i * 0.1}/>
+            <rect x={sw + 4} y={y + 4} width={55 - i * 3} height="1" rx="0.5" fill={accent} opacity="0.25"/>
+            <line x1={sw + 2} y1={y + 8} x2="79" y2={y + 8} stroke={accent} strokeWidth="0.5" opacity="0.3"/>
+          </g>
+        ))}
+      </svg>
+    );
+  }
+
   if (isColumn) {
     // Vertical split: sidebar left, right side has list on top + reading pane below
     return (
@@ -1649,11 +2003,277 @@ function SwipeActionIcon({ action, size = 17 }) {
   return <svg {...common}><rect x="2" y="3" width="20" height="5" rx="1"/><path d="M4 8v11a1 1 0 001 1h14a1 1 0 001-1V8"/><polyline points="9 13 12 16 15 13"/><line x1="12" y1="11" x2="12" y2="16"/></svg>;
 }
 
+// ─── Shared setting controls ─────────────────────────────────────────────────
+// Layout and Behavior build every setting from these, so an option has one size and one look
+// wherever it appears.
+
+const choiceStyle = (active) => ({
+  background: active ? 'var(--bg-hover)' : 'var(--bg-tertiary)',
+  border: `2px solid ${active ? 'var(--accent)' : 'var(--border-subtle)'}`,
+  cursor: 'pointer', transition: 'all 0.15s', outline: 'none',
+});
+const hoverBorder = (active) => ({
+  onMouseEnter: e => { if (!active) e.currentTarget.style.borderColor = 'var(--border)'; },
+  onMouseLeave: e => { if (!active) e.currentTarget.style.borderColor = 'var(--border-subtle)'; },
+});
+const CHIP_HEIGHT = 34;
+const selectStyle = {
+  height: CHIP_HEIGHT, padding: '0 10px', borderRadius: 8,
+  background: 'var(--bg-tertiary)', border: '1px solid var(--border)',
+  color: 'var(--text-primary)', fontSize: 13, cursor: 'pointer', outline: 'none',
+};
+
+// A group of settings under a heading, set off from the group above it.
+function SettingGroup({ title, desc, first, children }) {
+  return (
+    <section style={first ? undefined : { marginTop: 28, paddingTop: 22, borderTop: '1px solid var(--border-subtle)' }}>
+      <div style={{ fontSize: 14, fontWeight: 600, color: 'var(--text-primary)', marginBottom: desc ? 4 : 16 }}>{title}</div>
+      {desc && <div style={{ fontSize: 12, color: 'var(--text-tertiary)', marginBottom: 16 }}>{desc}</div>}
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 22 }}>{children}</div>
+    </section>
+  );
+}
+
+// One setting in a group: its name, an optional line under it, then its control.
+function SettingRow({ label, desc, children }) {
+  return (
+    <div>
+      <div style={{ fontSize: 12, fontWeight: 500, color: 'var(--text-secondary)', marginBottom: desc ? 2 : 8 }}>{label}</div>
+      {desc && <div style={{ fontSize: 11, color: 'var(--text-tertiary)', marginBottom: 8 }}>{desc}</div>}
+      {children}
+    </div>
+  );
+}
+
+// Pick one of a few options, each with a line on what it does. Cards in a row share one height;
+// three or more stack on a phone, where side by side they would be too narrow to read.
+function ChoiceCards({ options, value, onChange }) {
+  const isMobile = useMobile();
+  const columns = isMobile && options.length > 2 ? 1 : options.length;
+  return (
+    <div style={{ display: 'grid', gridTemplateColumns: `repeat(${columns}, minmax(0, 1fr))`, gap: 8 }}>
+      {options.map(({ id, label, desc }) => {
+        const active = value === id;
+        return (
+          <button
+            key={String(id)}
+            type="button"
+            aria-pressed={active}
+            onClick={() => onChange(id)}
+            style={{
+              ...choiceStyle(active), padding: '10px 12px', textAlign: 'left', borderRadius: 8,
+              display: 'flex', flexDirection: 'column', justifyContent: 'flex-start',
+            }}
+            {...hoverBorder(active)}
+          >
+            <div style={{ fontSize: 12, fontWeight: 500, color: 'var(--text-primary)', marginBottom: 2 }}>{label}</div>
+            <div style={{ fontSize: 11, color: 'var(--text-tertiary)', lineHeight: 1.4 }}>{desc}</div>
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+// Short options (a number, an interval): one row of equal chips. With `wrap`, chips size to their
+// labels and wrap, for longer sets such as the hover actions.
+function ChoiceChips({ options, isActive, onSelect, wrap = false }) {
+  return (
+    <div style={wrap
+      ? { display: 'flex', flexWrap: 'wrap', gap: 6 }
+      : { display: 'grid', gridTemplateColumns: `repeat(${options.length}, minmax(0, 1fr))`, gap: 6 }}>
+      {options.map(({ value, label }) => {
+        const active = isActive(value);
+        return (
+          <button
+            key={String(value)}
+            type="button"
+            aria-pressed={active}
+            onClick={() => onSelect(value)}
+            style={{
+              ...choiceStyle(active), height: CHIP_HEIGHT, padding: '0 12px', borderRadius: 8,
+              fontSize: 13, fontWeight: 500, whiteSpace: 'nowrap',
+              color: active ? 'var(--accent)' : 'var(--text-secondary)',
+            }}
+            {...hoverBorder(active)}
+          >
+            {label}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+// ─── Appearance › Layout ─────────────────────────────────────────────────────
+// How things look: the pane arrangement and what the message list shows. How MailFlow acts
+// (reading, writing, sync) is under Behavior.
 function LayoutsTab() {
   const { t } = useTranslation();
   const isMobile = useMobile();
-  const { layout, setLayout, pageSize, setPageSize, scrollMode, setScrollMode, swipeActions, setSwipeAction, syncInterval, setSyncInterval, folderSyncInterval, setFolderSyncInterval, conversationMode, setConversationMode, autoOpenReplyDrafts, setAutoOpenReplyDrafts, plaintextEmail, setPlaintextEmail, hoverQuickActions, setHoverQuickActions, hoverActionSet, setHoverActionSet, showMobileAvatars, setShowMobileAvatars, gravatarAvatars, setGravatarAvatars, replyDefault, setReplyDefault, afterRemove, setAfterRemove, markReadBehavior, setMarkReadBehavior, markReadDelay, setMarkReadDelay, senderFavicons, senderFaviconsSaving, setSenderFavicons, showMessagePreviews, setShowMessagePreviews, accounts, defaultSender, setDefaultSender } = useStore();
+  const { layout, setLayout, pageSize, setPageSize, scrollMode, setScrollMode, conversationMode, setConversationMode, hoverQuickActions, setHoverQuickActions, hoverActionSet, setHoverActionSet, showMobileAvatars, setShowMobileAvatars, gravatarAvatars, setGravatarAvatars, senderFavicons, senderFaviconsSaving, setSenderFavicons, showMessagePreviews, setShowMessagePreviews } = useStore();
   const [senderFaviconsError, setSenderFaviconsError] = useState('');
+
+  const handleSelect = (key) => {
+    setLayout(key);
+    applyLayout(key);
+  };
+
+  return (
+    <div>
+      <SettingGroup first title={t('admin.appearance.layout')} desc={t('admin.appearance.layoutDescription')}>
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(220px, 1fr))', gap: 10 }}>
+          {Object.entries(LAYOUTS).map(([key, l]) => {
+            const isActive = layout === key;
+            return (
+              <button
+                key={key}
+                type="button"
+                aria-pressed={isActive}
+                onClick={() => handleSelect(key)}
+                style={{
+                  ...choiceStyle(isActive), borderRadius: 10, padding: '14px',
+                  textAlign: 'left', display: 'flex', alignItems: 'center', gap: 14,
+                }}
+                {...hoverBorder(isActive)}
+              >
+                <div style={{ flexShrink: 0 }}>
+                  <LayoutDiagram layoutKey={key} layoutConfig={l} active={isActive} />
+                </div>
+
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <div style={{
+                    display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8,
+                  }}>
+                    <div style={{ fontSize: 13, fontWeight: 500, color: 'var(--text-primary)' }}>
+                      {t(l.labelKey, l.label)}
+                    </div>
+                    {isActive && (
+                      <div style={{
+                        width: 18, height: 18, borderRadius: '50%', flexShrink: 0,
+                        background: 'var(--accent)', display: 'flex',
+                        alignItems: 'center', justifyContent: 'center',
+                      }}>
+                        <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="white" strokeWidth="3">
+                          <polyline points="20 6 9 17 4 12"/>
+                        </svg>
+                      </div>
+                    )}
+                  </div>
+                  <div style={{ fontSize: 11, color: 'var(--text-tertiary)', marginTop: 4, lineHeight: 1.4 }}>
+                    {t(l.descriptionKey, l.description)}
+                  </div>
+                </div>
+              </button>
+            );
+          })}
+        </div>
+      </SettingGroup>
+
+      <SettingGroup title={t('admin.messageList.title')}>
+        <SettingRow label={t('admin.messageList.threadingMode')}>
+          <ChoiceCards value={conversationMode} onChange={setConversationMode} options={[
+            { id: 'off',  label: t('admin.messageList.threadingOff'),  desc: t('admin.messageList.threadingOffDesc') },
+            { id: 'list', label: t('admin.messageList.threadingOn'),   desc: t('admin.messageList.threadingOnDesc') },
+            { id: 'pane', label: t('admin.messageList.threadingPane'), desc: t('admin.messageList.threadingPaneDesc') },
+          ]} />
+        </SettingRow>
+
+        <SettingRow label={t('admin.messageList.showMessagePreviews')}>
+          <ChoiceCards value={showMessagePreviews} onChange={setShowMessagePreviews} options={[
+            { id: false, label: t('admin.messageList.previewOff'), desc: t('admin.messageList.previewOffDesc') },
+            { id: true,  label: t('admin.messageList.previewOn'),  desc: t('admin.messageList.previewOnDesc') },
+          ]} />
+        </SettingRow>
+
+        <SettingRow label={t('admin.messageList.gravatarMode')}>
+          <ChoiceCards value={gravatarAvatars} onChange={setGravatarAvatars} options={[
+            { id: false, label: t('admin.messageList.gravatarOff'), desc: t('admin.messageList.gravatarOffDesc') },
+            { id: true,  label: t('admin.messageList.gravatarOn'),  desc: t('admin.messageList.gravatarOnDesc') },
+          ]} />
+        </SettingRow>
+
+        {isMobile && (
+          <SettingRow label={t('admin.messageList.mobileAvatarsMode')}>
+            <ChoiceCards value={showMobileAvatars} onChange={setShowMobileAvatars} options={[
+              { id: false, label: t('admin.messageList.mobileAvatarsOff'), desc: t('admin.messageList.mobileAvatarsOffDesc') },
+              { id: true,  label: t('admin.messageList.mobileAvatarsOn'),  desc: t('admin.messageList.mobileAvatarsOnDesc') },
+            ]} />
+          </SettingRow>
+        )}
+
+        <div>
+          <ToggleRow
+            label={t('admin.messageList.senderFavicons')}
+            desc={t('admin.messageList.senderFaviconsDesc')}
+            checked={senderFavicons}
+            disabled={senderFaviconsSaving}
+            onChange={async (next) => {
+              setSenderFaviconsError('');
+              try { await setSenderFavicons(next); }
+              catch { setSenderFaviconsError(t('admin.messageList.senderFaviconsSaveError')); }
+            }}
+          />
+          {senderFaviconsError && (
+            <div style={{ color: 'var(--red)', fontSize: 12, marginTop: 8 }}>
+              {senderFaviconsError}
+            </div>
+          )}
+        </div>
+
+        {/* A phone has no pointer to hover with. */}
+        {!isMobile && (
+          <SettingRow label={t('admin.messageList.hoverQuickActionsMode')}>
+            <ChoiceCards value={hoverQuickActions} onChange={setHoverQuickActions} options={[
+              { id: false, label: t('admin.messageList.hoverQuickActionsOff'), desc: t('admin.messageList.hoverQuickActionsOffDesc') },
+              { id: true,  label: t('admin.messageList.hoverQuickActionsOn'),  desc: t('admin.messageList.hoverQuickActionsOnDesc') },
+            ]} />
+            {/* #440: which actions the cluster shows. Membership only — order stays canonical. */}
+            {hoverQuickActions && (
+              <div style={{ marginTop: 10 }}>
+                <ChoiceChips
+                  wrap
+                  isActive={id => hoverActionSet.includes(id)}
+                  onSelect={id => setHoverActionSet(hoverActionSet.includes(id) ? hoverActionSet.filter(k => k !== id) : [...hoverActionSet, id])}
+                  options={[
+                    { value: 'markRead', label: t('admin.messageList.swipeMarkRead') },
+                    { value: 'star', label: t('admin.messageList.swipeStar') },
+                    { value: 'archive', label: t('admin.messageList.swipeArchive') },
+                    { value: 'snooze', label: t('contextMenu.snooze.label') },
+                    { value: 'delete', label: t('admin.messageList.swipeDelete') },
+                    { value: 'move', label: t('contextMenu.moveToFolder') },
+                  ]}
+                />
+              </div>
+            )}
+          </SettingRow>
+        )}
+
+        <SettingRow label={t('admin.messageList.scrollingMode')}>
+          <ChoiceCards value={scrollMode} onChange={setScrollMode} options={[
+            { id: 'infinite',  label: t('admin.messageList.infiniteScroll'), desc: t('admin.messageList.infiniteScrollDesc') },
+            { id: 'paginated', label: t('admin.messageList.paginated'),      desc: t('admin.messageList.paginatedDesc') },
+          ]} />
+        </SettingRow>
+
+        <SettingRow label={scrollMode === 'paginated' ? t('admin.messageList.perPagePaginated') : t('admin.messageList.perPageInfinite')}>
+          <ChoiceChips
+            isActive={n => pageSize === n}
+            onSelect={setPageSize}
+            options={[25, 50, 100, 200].map(n => ({ value: n, label: String(n) }))}
+          />
+        </SettingRow>
+      </SettingGroup>
+    </div>
+  );
+}
+
+// ─── Behavior ────────────────────────────────────────────────────────────────
+// How MailFlow acts: reading, writing, syncing, and opening mailto: links.
+function BehaviorTab() {
+  const { t } = useTranslation();
+  const isMobile = useMobile();
+  const { swipeActions, setSwipeAction, syncInterval, setSyncInterval, folderSyncInterval, setFolderSyncInterval, autoOpenReplyDrafts, setAutoOpenReplyDrafts, autosaveDrafts, setAutosaveDrafts, plaintextEmail, setPlaintextEmail, replyDefault, setReplyDefault, afterRemove, setAfterRemove, markReadBehavior, setMarkReadBehavior, markReadDelay, setMarkReadDelay, undoSendSeconds, setUndoSendSeconds, accounts, defaultSender, setDefaultSender } = useStore();
 
   // "Set MailFlow as your default email app": registerProtocolHandler is the
   // cross-browser path (works in Firefox and non-installed Chromium) and must be
@@ -1670,11 +2290,6 @@ function LayoutsTab() {
     }
   };
 
-  const handleSelect = (key) => {
-    setLayout(key);
-    applyLayout(key);
-  };
-
   const swipeOptions = [
     { id: 'star', label: t('admin.messageList.swipeStar'), desc: t('admin.messageList.swipeStarDesc') },
     { id: 'archive', label: t('admin.messageList.swipeArchive'), desc: t('admin.messageList.swipeArchiveDesc') },
@@ -1682,18 +2297,21 @@ function LayoutsTab() {
     { id: 'markRead', label: t('admin.messageList.swipeMarkRead'), desc: t('admin.messageList.swipeMarkReadDesc') },
     { id: 'reply', label: t('admin.messageList.swipeReply'), desc: t('admin.messageList.swipeReplyDesc') },
     { id: 'replyAll', label: t('admin.messageList.swipeReplyAll'), desc: t('admin.messageList.swipeReplyAllDesc') },
+    { id: 'snooze', label: t('admin.messageList.swipeSnooze'), desc: t('admin.messageList.swipeSnoozeDesc') },
     { id: 'disabled', label: t('admin.messageList.swipeDisabled'), desc: t('admin.messageList.swipeDisabledDesc') },
   ];
 
   const renderSwipePicker = (direction, title) => (
     <div>
-      <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginBottom: 8 }}>{title}</div>
+      <div style={{ fontSize: 11, color: 'var(--text-tertiary)', marginBottom: 6 }}>{title}</div>
       <div style={{ border: '1px solid var(--border-subtle)', borderRadius: 8, overflow: 'hidden' }}>
         {swipeOptions.map((option, i) => {
           const active = (swipeActions?.[direction] || (direction === 'left' ? 'archive' : 'markRead')) === option.id;
           return (
             <button
               key={option.id}
+              type="button"
+              aria-pressed={active}
               onClick={() => setSwipeAction(direction, option.id)}
               style={{
                 width: '100%', display: 'flex', alignItems: 'center', gap: 12,
@@ -1724,666 +2342,171 @@ function LayoutsTab() {
 
   return (
     <div>
-      <div style={{ fontSize: 15, fontWeight: 600, color: 'var(--text-primary)', marginBottom: 4 }}>
-        {t('admin.appearance.layout')}
-      </div>
-      <div style={{ fontSize: 13, color: 'var(--text-tertiary)', marginBottom: 20 }}>
-        {t('admin.appearance.layoutDescription')}
-      </div>
-
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(220px, 1fr))', gap: 10 }}>
-        {Object.entries(LAYOUTS).map(([key, l]) => {
-          const isActive = layout === key;
-          return (
-            <button
-              key={key}
-              onClick={() => handleSelect(key)}
-              style={{
-                background: isActive ? 'var(--bg-hover)' : 'var(--bg-tertiary)',
-                border: `2px solid ${isActive ? 'var(--accent)' : 'var(--border-subtle)'}`,
-                borderRadius: 10, padding: '14px', cursor: 'pointer',
-                textAlign: 'left', transition: 'all 0.15s', outline: 'none',
-                display: 'flex', alignItems: 'center', gap: 14,
-              }}
-              onMouseEnter={e => { if (!isActive) e.currentTarget.style.borderColor = 'var(--border)'; }}
-              onMouseLeave={e => { if (!isActive) e.currentTarget.style.borderColor = 'var(--border-subtle)'; }}
-            >
-              <div style={{ flexShrink: 0 }}>
-                <LayoutDiagram layoutKey={key} layoutConfig={l} active={isActive} />
-              </div>
-
-              <div style={{ flex: 1, minWidth: 0 }}>
-                <div style={{
-                  display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8,
-                }}>
-                  <div style={{ fontSize: 13, fontWeight: 500, color: 'var(--text-primary)' }}>
-                    {t(l.labelKey, l.label)}
-                  </div>
-                  {isActive && (
-                    <div style={{
-                      width: 18, height: 18, borderRadius: '50%', flexShrink: 0,
-                      background: 'var(--accent)', display: 'flex',
-                      alignItems: 'center', justifyContent: 'center',
-                    }}>
-                      <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="white" strokeWidth="3">
-                        <polyline points="20 6 9 17 4 12"/>
-                      </svg>
-                    </div>
-                  )}
-                </div>
-                <div style={{ fontSize: 11, color: 'var(--text-tertiary)', marginTop: 4, lineHeight: 1.4 }}>
-                  {t(l.descriptionKey, l.description)}
-                </div>
-              </div>
-            </button>
-          );
-        })}
-      </div>
-
-      {/* Message list behaviour */}
-      <div style={{ marginTop: 28, paddingTop: 22, borderTop: '1px solid var(--border-subtle)' }}>
-        <div style={{ fontSize: 13, fontWeight: 600, color: 'var(--text-primary)', marginBottom: 16 }}>
-          {t('admin.messageList.title')}
-        </div>
-
-        <div style={{ marginBottom: 18 }}>
-          <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginBottom: 8 }}>{t('admin.messageList.scrollingMode')}</div>
-          <div style={{ display: 'flex', gap: 8 }}>
-            {[
-              { id: 'infinite',   label: t('admin.messageList.infiniteScroll'), desc: t('admin.messageList.infiniteScrollDesc') },
-              { id: 'paginated',  label: t('admin.messageList.paginated'),       desc: t('admin.messageList.paginatedDesc') },
-            ].map(({ id, label, desc }) => {
-              const active = scrollMode === id;
-              return (
-                <button
-                  key={id}
-                  onClick={() => setScrollMode(id)}
-                  style={{
-                    flex: 1, padding: '10px 12px', textAlign: 'left',
-                    background: active ? 'var(--bg-hover)' : 'var(--bg-tertiary)',
-                    border: `2px solid ${active ? 'var(--accent)' : 'var(--border-subtle)'}`,
-                    borderRadius: 8, cursor: 'pointer', transition: 'all 0.15s', outline: 'none',
-                  }}
-                  onMouseEnter={e => { if (!active) e.currentTarget.style.borderColor = 'var(--border)'; }}
-                  onMouseLeave={e => { if (!active) e.currentTarget.style.borderColor = 'var(--border-subtle)'; }}
-                >
-                  <div style={{ fontSize: 12, fontWeight: 500, color: 'var(--text-primary)', marginBottom: 2 }}>{label}</div>
-                  <div style={{ fontSize: 11, color: 'var(--text-tertiary)' }}>{desc}</div>
-                </button>
-              );
-            })}
-          </div>
-        </div>
-
-        <div style={{ marginBottom: 18 }}>
-          <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginBottom: 8 }}>
-            {scrollMode === 'paginated' ? t('admin.messageList.perPagePaginated') : t('admin.messageList.perPageInfinite')}
-          </div>
-          <div style={{ display: 'flex', gap: 6 }}>
-            {[25, 50, 100, 200].map(n => {
-              const active = pageSize === n;
-              return (
-                <button
-                  key={n}
-                  onClick={() => setPageSize(n)}
-                  style={{
-                    flex: 1, padding: '7px 4px', fontSize: 13, fontWeight: 500,
-                    background: active ? 'var(--bg-hover)' : 'var(--bg-tertiary)',
-                    border: `2px solid ${active ? 'var(--accent)' : 'var(--border-subtle)'}`,
-                    borderRadius: 7, cursor: 'pointer', transition: 'all 0.15s', outline: 'none',
-                    color: active ? 'var(--accent)' : 'var(--text-secondary)',
-                  }}
-                  onMouseEnter={e => { if (!active) e.currentTarget.style.borderColor = 'var(--border)'; }}
-                  onMouseLeave={e => { if (!active) e.currentTarget.style.borderColor = 'var(--border-subtle)'; }}
-                >
-                  {n}
-                </button>
-              );
-            })}
-          </div>
-        </div>
-
-        {/* Hover quick actions */}
-        <div>
-          <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginBottom: 8 }}>
-            {t('admin.messageList.hoverQuickActionsMode')}
-          </div>
-          <div style={{ display: 'flex', gap: 8 }}>
-            {[
-              { id: false, label: t('admin.messageList.hoverQuickActionsOff'), desc: t('admin.messageList.hoverQuickActionsOffDesc') },
-              { id: true, label: t('admin.messageList.hoverQuickActionsOn'), desc: t('admin.messageList.hoverQuickActionsOnDesc') },
-            ].map(({ id, label, desc }) => {
-              const active = hoverQuickActions === id;
-              return (
-                <button
-                  key={String(id)}
-                  onClick={() => setHoverQuickActions(id)}
-                  style={{
-                    flex: 1, padding: '10px 12px', textAlign: 'left',
-                    background: active ? 'var(--bg-hover)' : 'var(--bg-tertiary)',
-                    border: `2px solid ${active ? 'var(--accent)' : 'var(--border-subtle)'}`,
-                    borderRadius: 8, cursor: 'pointer', transition: 'all 0.15s', outline: 'none',
-                  }}
-                  onMouseEnter={e => { if (!active) e.currentTarget.style.borderColor = 'var(--border)'; }}
-                  onMouseLeave={e => { if (!active) e.currentTarget.style.borderColor = 'var(--border-subtle)'; }}
-                >
-                  <div style={{ fontSize: 12, fontWeight: 500, color: 'var(--text-primary)', marginBottom: 2 }}>{label}</div>
-                  <div style={{ fontSize: 11, color: 'var(--text-tertiary)' }}>{desc}</div>
-                </button>
-              );
-            })}
-          </div>
-          {/* #440: which actions the cluster shows. Membership only — order stays canonical. */}
-          {hoverQuickActions && (
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 10 }}>
-              {[
-                { id: 'markRead', label: t('admin.messageList.swipeMarkRead') },
-                { id: 'star', label: t('admin.messageList.swipeStar') },
-                { id: 'archive', label: t('admin.messageList.swipeArchive') },
-                { id: 'snooze', label: t('contextMenu.snooze.label') },
-                { id: 'delete', label: t('admin.messageList.swipeDelete') },
-                { id: 'move', label: t('contextMenu.moveToFolder') },
-              ].map(({ id, label }) => {
-                const active = hoverActionSet.includes(id);
-                return (
-                  <button
-                    key={id}
-                    onClick={() => setHoverActionSet(active ? hoverActionSet.filter(k => k !== id) : [...hoverActionSet, id])}
-                    style={{
-                      padding: '6px 10px', fontSize: 12, borderRadius: 6, cursor: 'pointer',
-                      background: active ? 'var(--bg-hover)' : 'var(--bg-tertiary)',
-                      border: `2px solid ${active ? 'var(--accent)' : 'var(--border-subtle)'}`,
-                      color: 'var(--text-primary)', transition: 'all 0.15s', outline: 'none',
-                    }}
-                  >
-                    {label}
-                  </button>
-                );
-              })}
+      <SettingGroup first title={t('admin.behavior.reading')}>
+        <SettingRow label={t('admin.messageList.markReadBehavior')}>
+          <ChoiceCards value={markReadBehavior} onChange={setMarkReadBehavior} options={[
+            { id: 'immediate', label: t('admin.messageList.markReadImmediate'), desc: t('admin.messageList.markReadImmediateDesc') },
+            { id: 'delay',     label: t('admin.messageList.markReadDelay'),     desc: t('admin.messageList.markReadDelayDesc') },
+            { id: 'manual',    label: t('admin.messageList.markReadManual'),    desc: t('admin.messageList.markReadManualDesc') },
+          ]} />
+          {markReadBehavior === 'delay' && (
+            <div style={{ marginTop: 10, display: 'flex', alignItems: 'center', gap: 10 }}>
+              <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>{t('admin.messageList.markReadDelayLabel')}</span>
+              <select
+                value={markReadDelay}
+                onChange={e => setMarkReadDelay(parseInt(e.target.value))}
+                style={selectStyle}
+              >
+                {[1,2,3,5,10].map(s => (
+                  <option key={s} value={s}>{t('admin.messageList.markReadDelaySeconds', { count: s })}</option>
+                ))}
+              </select>
             </div>
           )}
-        </div>
+        </SettingRow>
 
-        <div style={{ marginTop: 22, paddingTop: 18, borderTop: '1px solid var(--border-subtle)' }}>
-          <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginBottom: 8 }}>
-            {t('admin.messageList.showMessagePreviews')}
-          </div>
-          <div style={{ display: 'flex', gap: 8 }}>
-            {[
-              { id: false, label: t('admin.messageList.previewOff'), desc: t('admin.messageList.previewOffDesc') },
-              { id: true, label: t('admin.messageList.previewOn'), desc: t('admin.messageList.previewOnDesc') },
-            ].map(({ id, label, desc }) => {
-              const active = showMessagePreviews === id;
-              return (
-                <button
-                  key={String(id)}
-                  onClick={() => setShowMessagePreviews(id)}
-                  style={{
-                    flex: 1, padding: '10px 12px', textAlign: 'left',
-                    background: active ? 'var(--bg-hover)' : 'var(--bg-tertiary)',
-                    border: `2px solid ${active ? 'var(--accent)' : 'var(--border-subtle)'}`,
-                    borderRadius: 8, cursor: 'pointer', transition: 'all 0.15s', outline: 'none',
-                  }}
-                  onMouseEnter={e => { if (!active) e.currentTarget.style.borderColor = 'var(--border)'; }}
-                  onMouseLeave={e => { if (!active) e.currentTarget.style.borderColor = 'var(--border-subtle)'; }}
-                >
-                  <div style={{ fontSize: 12, fontWeight: 500, color: 'var(--text-primary)', marginBottom: 2 }}>{label}</div>
-                  <div style={{ fontSize: 11, color: 'var(--text-tertiary)' }}>{desc}</div>
-                </button>
-              );
-            })}
-          </div>
-        </div>
-
-        <div style={{ marginTop: 22, paddingTop: 18, borderTop: '1px solid var(--border-subtle)' }}>
-          <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginBottom: 8 }}>
-            {t('admin.messageList.gravatarMode')}
-          </div>
-          <div style={{ display: 'flex', gap: 8 }}>
-            {[
-              { id: false, label: t('admin.messageList.gravatarOff'), desc: t('admin.messageList.gravatarOffDesc') },
-              { id: true, label: t('admin.messageList.gravatarOn'), desc: t('admin.messageList.gravatarOnDesc') },
-            ].map(({ id, label, desc }) => {
-              const active = gravatarAvatars === id;
-              return (
-                <button
-                  key={String(id)}
-                  onClick={() => setGravatarAvatars(id)}
-                  style={{
-                    flex: 1, padding: '10px 12px', textAlign: 'left',
-                    background: active ? 'var(--bg-hover)' : 'var(--bg-tertiary)',
-                    border: `2px solid ${active ? 'var(--accent)' : 'var(--border-subtle)'}`,
-                    borderRadius: 8, cursor: 'pointer', transition: 'all 0.15s', outline: 'none',
-                  }}
-                  onMouseEnter={e => { if (!active) e.currentTarget.style.borderColor = 'var(--border)'; }}
-                  onMouseLeave={e => { if (!active) e.currentTarget.style.borderColor = 'var(--border-subtle)'; }}
-                >
-                  <div style={{ fontSize: 12, fontWeight: 500, color: 'var(--text-primary)', marginBottom: 2 }}>{label}</div>
-                  <div style={{ fontSize: 11, color: 'var(--text-tertiary)' }}>{desc}</div>
-                </button>
-              );
-            })}
-          </div>
-        </div>
+        {/* What opens after the open message is deleted, archived or moved (#572) */}
+        <SettingRow label={t('admin.messageList.afterRemove')}>
+          <ChoiceCards value={afterRemove} onChange={setAfterRemove} options={[
+            { id: 'next',     label: t('admin.messageList.afterRemoveNext'),     desc: t('admin.messageList.afterRemoveNextDesc') },
+            { id: 'previous', label: t('admin.messageList.afterRemovePrevious'), desc: t('admin.messageList.afterRemovePreviousDesc') },
+            { id: 'list',     label: t('admin.messageList.afterRemoveList'),     desc: t('admin.messageList.afterRemoveListDesc') },
+          ]} />
+          <div style={{ marginTop: 8, fontSize: 11, color: 'var(--text-tertiary)' }}>{t('admin.messageList.afterRemoveMobile')}</div>
+        </SettingRow>
 
         {isMobile && (
-          <div style={{ marginTop: 22, paddingTop: 18, borderTop: '1px solid var(--border-subtle)' }}>
-            <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginBottom: 8 }}>
-              {t('admin.messageList.mobileAvatarsMode')}
-            </div>
-            <div style={{ display: 'flex', gap: 8 }}>
-              {[
-                { id: false, label: t('admin.messageList.mobileAvatarsOff'), desc: t('admin.messageList.mobileAvatarsOffDesc') },
-                { id: true, label: t('admin.messageList.mobileAvatarsOn'), desc: t('admin.messageList.mobileAvatarsOnDesc') },
-              ].map(({ id, label, desc }) => {
-                const active = showMobileAvatars === id;
-                return (
-                  <button
-                    key={String(id)}
-                    onClick={() => setShowMobileAvatars(id)}
-                    style={{
-                      flex: 1, padding: '10px 12px', textAlign: 'left',
-                      background: active ? 'var(--bg-hover)' : 'var(--bg-tertiary)',
-                      border: `2px solid ${active ? 'var(--accent)' : 'var(--border-subtle)'}`,
-                      borderRadius: 8, cursor: 'pointer', transition: 'all 0.15s', outline: 'none',
-                    }}
-                    onMouseEnter={e => { if (!active) e.currentTarget.style.borderColor = 'var(--border)'; }}
-                    onMouseLeave={e => { if (!active) e.currentTarget.style.borderColor = 'var(--border-subtle)'; }}
-                  >
-                    <div style={{ fontSize: 12, fontWeight: 500, color: 'var(--text-primary)', marginBottom: 2 }}>{label}</div>
-                    <div style={{ fontSize: 11, color: 'var(--text-tertiary)' }}>{desc}</div>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-        )}
-
-        <div style={{ marginTop: 18, paddingTop: 18, borderTop: '1px solid var(--border-subtle)' }}>
-          <div style={{
-            display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 16,
-            padding: '12px 14px', borderRadius: 8,
-            background: 'var(--bg-tertiary)', border: '1px solid var(--border-subtle)',
-          }}>
-            <div>
-              <div style={{ fontSize: 13, fontWeight: 500, color: 'var(--text-primary)' }}>
-                {t('admin.messageList.senderFavicons')}
-              </div>
-              <div style={{ fontSize: 12, color: 'var(--text-tertiary)', marginTop: 2 }}>
-                {t('admin.messageList.senderFaviconsDesc')}
-              </div>
-            </div>
-            <button
-              type="button"
-              role="switch"
-              aria-checked={senderFavicons}
-              aria-label={t('admin.messageList.senderFavicons')}
-              disabled={senderFaviconsSaving}
-              onClick={async () => {
-                setSenderFaviconsError('');
-                try { await setSenderFavicons(!senderFavicons); }
-                catch { setSenderFaviconsError(t('admin.messageList.senderFaviconsSaveError')); }
-              }}
-              style={{
-                width: 44, height: 24, borderRadius: 12,
-                background: senderFavicons ? 'var(--accent)' : 'var(--bg-elevated)',
-                border: `1px solid ${senderFavicons ? 'var(--accent)' : 'var(--border)'}`,
-                cursor: senderFaviconsSaving ? 'not-allowed' : 'pointer',
-                position: 'relative', transition: 'all 0.2s', flexShrink: 0,
-                opacity: senderFaviconsSaving ? 0.6 : 1,
-              }}
-            >
-              <span style={{
-                position: 'absolute', top: 3, left: senderFavicons ? 22 : 3,
-                width: 16, height: 16, borderRadius: '50%', background: 'white',
-                transition: 'left 0.2s', boxShadow: '0 1px 3px rgba(0,0,0,0.3)',
-              }} />
-            </button>
-          </div>
-          {senderFaviconsError && (
-            <div style={{ color: 'var(--red)', fontSize: 12, marginTop: 8 }}>
-              {senderFaviconsError}
-            </div>
-          )}
-        </div>
-
-        {isMobile && (
-          <div style={{ marginTop: 22, paddingTop: 18, borderTop: '1px solid var(--border-subtle)' }}>
-            <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginBottom: 8 }}>
-              {t('admin.messageList.swipeActions')}
-            </div>
+          <SettingRow label={t('admin.messageList.swipeActions')}>
             <div style={{ display: 'grid', gridTemplateColumns: '1fr', gap: 14 }}>
               {renderSwipePicker('left', t('admin.messageList.swipeLeft'))}
               {renderSwipePicker('right', t('admin.messageList.swipeRight'))}
             </div>
-          </div>
+          </SettingRow>
         )}
-      </div>
+      </SettingGroup>
 
-      {/* Sync interval */}
-      <div style={{ marginTop: 28, paddingTop: 22, borderTop: '1px solid var(--border-subtle)' }}>
-        <div style={{ fontSize: 13, fontWeight: 600, color: 'var(--text-primary)', marginBottom: 4 }}>
-          {t('admin.messageList.syncFrequency')}
-        </div>
-        <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginBottom: 12 }}>
-          {t('admin.messageList.syncFrequencyDesc')}
-        </div>
-        <div style={{ display: 'flex', gap: 6 }}>
-          {[
-            { value: 15,  label: '15s' },
-            { value: 30,  label: '30s' },
-            { value: 60,  label: '60s' },
-            { value: 120, label: '2 min' },
-          ].map(({ value, label }) => {
-            const active = syncInterval === value;
-            return (
-              <button
-                key={value}
-                onClick={() => setSyncInterval(value)}
-                style={{
-                  flex: 1, padding: '7px 4px', fontSize: 13, fontWeight: 500,
-                  background: active ? 'var(--bg-hover)' : 'var(--bg-tertiary)',
-                  border: `2px solid ${active ? 'var(--accent)' : 'var(--border-subtle)'}`,
-                  borderRadius: 7, cursor: 'pointer', transition: 'all 0.15s', outline: 'none',
-                  color: active ? 'var(--accent)' : 'var(--text-secondary)',
-                }}
-                onMouseEnter={e => { if (!active) e.currentTarget.style.borderColor = 'var(--border)'; }}
-                onMouseLeave={e => { if (!active) e.currentTarget.style.borderColor = 'var(--border-subtle)'; }}
-              >
-                {label}
-              </button>
-            );
-          })}
-        </div>
-      </div>
-
-      {/* Folder-structure sync interval */}
-      <div style={{ marginTop: 28, paddingTop: 22, borderTop: '1px solid var(--border-subtle)' }}>
-        <div style={{ fontSize: 13, fontWeight: 600, color: 'var(--text-primary)', marginBottom: 4 }}>
-          {t('admin.messageList.folderSyncFrequency')}
-        </div>
-        <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginBottom: 12 }}>
-          {t('admin.messageList.folderSyncFrequencyDesc')}
-        </div>
-        <div style={{ display: 'flex', gap: 6 }}>
-          {[
-            { value: 900,  label: '15 min' },
-            { value: 1800, label: '30 min' },
-            { value: 3600, label: '1 hour' },
-            { value: 0,    label: t('common.never') },
-          ].map(({ value, label }) => {
-            const active = folderSyncInterval === value;
-            return (
-              <button
-                key={value}
-                onClick={() => setFolderSyncInterval(value)}
-                style={{
-                  flex: 1, padding: '7px 4px', fontSize: 13, fontWeight: 500,
-                  background: active ? 'var(--bg-hover)' : 'var(--bg-tertiary)',
-                  border: `2px solid ${active ? 'var(--accent)' : 'var(--border-subtle)'}`,
-                  borderRadius: 7, cursor: 'pointer', transition: 'all 0.15s', outline: 'none',
-                  color: active ? 'var(--accent)' : 'var(--text-secondary)',
-                }}
-                onMouseEnter={e => { if (!active) e.currentTarget.style.borderColor = 'var(--border)'; }}
-                onMouseLeave={e => { if (!active) e.currentTarget.style.borderColor = 'var(--border-subtle)'; }}
-              >
-                {label}
-              </button>
-            );
-          })}
-        </div>
-      </div>
-
-      {/* Threading mode */}
-      <div style={{ marginTop: 28, paddingTop: 22, borderTop: '1px solid var(--border-subtle)' }}>
-        <div style={{ fontSize: 13, fontWeight: 600, color: 'var(--text-primary)', marginBottom: 4 }}>
-          {t('admin.messageList.threadingMode')}
-        </div>
-        <div style={{ display: 'flex', gap: 8 }}>
-          {[
-            { id: 'off',  label: t('admin.messageList.threadingOff'),  desc: t('admin.messageList.threadingOffDesc') },
-            { id: 'list', label: t('admin.messageList.threadingOn'),   desc: t('admin.messageList.threadingOnDesc') },
-            { id: 'pane', label: t('admin.messageList.threadingPane'), desc: t('admin.messageList.threadingPaneDesc') },
-          ].map(({ id, label, desc }) => {
-            const active = conversationMode === id;
-            return (
-              <button
-                key={id}
-                onClick={() => setConversationMode(id)}
-                style={{
-                  flex: 1, padding: '10px 12px', textAlign: 'left',
-                  background: active ? 'var(--bg-hover)' : 'var(--bg-tertiary)',
-                  border: `2px solid ${active ? 'var(--accent)' : 'var(--border-subtle)'}`,
-                  borderRadius: 8, cursor: 'pointer', transition: 'all 0.15s', outline: 'none',
-                }}
-                onMouseEnter={e => { if (!active) e.currentTarget.style.borderColor = 'var(--border)'; }}
-                onMouseLeave={e => { if (!active) e.currentTarget.style.borderColor = 'var(--border-subtle)'; }}
-              >
-                <div style={{ fontSize: 12, fontWeight: 500, color: 'var(--text-primary)', marginBottom: 2 }}>{label}</div>
-                <div style={{ fontSize: 11, color: 'var(--text-tertiary)' }}>{desc}</div>
-              </button>
-            );
-          })}
-        </div>
-      </div>
-
-      <label style={{ display: 'flex', gap: 10, marginTop: 22, alignItems: 'center', fontSize: 13 }}>
-        <input type="checkbox" checked={autoOpenReplyDrafts} onChange={event => setAutoOpenReplyDrafts(event.target.checked)} />
-        <span>{t('admin.messageList.autoOpenReplyDrafts', 'Automatically open saved replies when selecting inbox messages')}</span>
-      </label>
-
-      {/* Compose format */}
-      <div style={{ marginTop: 28, paddingTop: 22, borderTop: '1px solid var(--border-subtle)' }}>
-        <div style={{ fontSize: 13, fontWeight: 600, color: 'var(--text-primary)', marginBottom: 4 }}>
-          {t('admin.messageList.composeFormat')}
-        </div>
-        <div style={{ display: 'flex', gap: 8 }}>
-          {[
-            { id: false, label: t('admin.messageList.composeRichText'),  desc: t('admin.messageList.composeRichTextDesc') },
-            { id: true,  label: t('admin.messageList.composePlainText'), desc: t('admin.messageList.composePlainTextDesc') },
-          ].map(({ id, label, desc }) => {
-            const active = plaintextEmail === id;
-            return (
-              <button
-                key={String(id)}
-                onClick={() => setPlaintextEmail(id)}
-                style={{
-                  flex: 1, padding: '10px 12px', textAlign: 'left',
-                  background: active ? 'var(--bg-hover)' : 'var(--bg-tertiary)',
-                  border: `2px solid ${active ? 'var(--accent)' : 'var(--border-subtle)'}`,
-                  borderRadius: 8, cursor: 'pointer', transition: 'all 0.15s', outline: 'none',
-                }}
-                onMouseEnter={e => { if (!active) e.currentTarget.style.borderColor = 'var(--border)'; }}
-                onMouseLeave={e => { if (!active) e.currentTarget.style.borderColor = 'var(--border-subtle)'; }}
-              >
-                <div style={{ fontSize: 12, fontWeight: 500, color: 'var(--text-primary)', marginBottom: 2 }}>{label}</div>
-                <div style={{ fontSize: 11, color: 'var(--text-tertiary)' }}>{desc}</div>
-              </button>
-            );
-          })}
-        </div>
-      </div>
-
-      {/* Default sender (#417) */}
-      <div style={{ marginTop: 28, paddingTop: 22, borderTop: '1px solid var(--border-subtle)' }}>
-        <div style={{ fontSize: 13, fontWeight: 600, color: 'var(--text-primary)', marginBottom: 4 }}>
-          {t('admin.messageList.defaultSender')}
-        </div>
-        <div style={{ fontSize: 11, color: 'var(--text-tertiary)', marginBottom: 10 }}>
-          {t('admin.messageList.defaultSenderDesc')}
-        </div>
-        <select
-          // A default can outlive the account or alias it names. Showing '' rather than an
-          // unmatched value keeps the control honest: it reflects what the composer will
-          // actually do, which is fall back to last-used.
-          value={isValidFromValue(defaultSender, accounts) ? defaultSender : ''}
-          onChange={e => setDefaultSender(e.target.value)}
-          style={{
-            width: '100%', maxWidth: 420, padding: '8px 10px', borderRadius: 8,
-            background: 'var(--bg-tertiary)', border: '1px solid var(--border)',
-            color: 'var(--text-primary)', fontSize: 12, cursor: 'pointer', outline: 'none',
-          }}
-        >
-          <option value="">{t('admin.messageList.defaultSenderLastUsed')}</option>
-          {accounts.map(acc => [
-            <option key={acc.id} value={`account:${acc.id}`}>
-              {acc.sender_name ? `${acc.sender_name} <${acc.email_address}>` : acc.email_address}
-            </option>,
-            ...(acc.aliases || []).map(al => (
-              <option key={al.id} value={`alias:${al.id}:${acc.id}`}>
-                {`\u00a0\u00a0${al.name ? `${al.name} <${al.email}>` : al.email}`}
-              </option>
-            )),
-          ])}
-        </select>
-      </div>
-
-      {/* Default reply action */}
-      <div style={{ marginTop: 28, paddingTop: 22, borderTop: '1px solid var(--border-subtle)' }}>
-        <div style={{ fontSize: 13, fontWeight: 600, color: 'var(--text-primary)', marginBottom: 4 }}>
-          {t('admin.messageList.defaultReplyAction')}
-        </div>
-        <div style={{ display: 'flex', gap: 8 }}>
-          {[
+      <SettingGroup title={t('admin.behavior.writing')}>
+        <SettingRow label={t('admin.messageList.defaultReplyAction')}>
+          <ChoiceCards value={replyDefault} onChange={setReplyDefault} options={[
             { id: 'reply',    label: t('admin.messageList.defaultReply'),    desc: t('admin.messageList.defaultReplyDesc') },
             { id: 'replyAll', label: t('admin.messageList.defaultReplyAll'), desc: t('admin.messageList.defaultReplyAllDesc') },
-          ].map(({ id, label, desc }) => {
-            const active = replyDefault === id;
-            return (
-              <button
-                key={id}
-                onClick={() => setReplyDefault(id)}
-                style={{
-                  flex: 1, padding: '10px 12px', textAlign: 'left',
-                  background: active ? 'var(--bg-hover)' : 'var(--bg-tertiary)',
-                  border: `2px solid ${active ? 'var(--accent)' : 'var(--border-subtle)'}`,
-                  borderRadius: 8, cursor: 'pointer', transition: 'all 0.15s', outline: 'none',
-                }}
-                onMouseEnter={e => { if (!active) e.currentTarget.style.borderColor = 'var(--border)'; }}
-                onMouseLeave={e => { if (!active) e.currentTarget.style.borderColor = 'var(--border-subtle)'; }}
-              >
-                <div style={{ fontSize: 12, fontWeight: 500, color: 'var(--text-primary)', marginBottom: 2 }}>{label}</div>
-                <div style={{ fontSize: 11, color: 'var(--text-tertiary)' }}>{desc}</div>
-              </button>
-            );
-          })}
-        </div>
-      </div>
+          ]} />
+        </SettingRow>
 
-      {/* What opens after the open message is deleted, archived or moved (#572) */}
-      <div style={{ marginTop: 28, paddingTop: 22, borderTop: '1px solid var(--border-subtle)' }}>
-        <div style={{ fontSize: 13, fontWeight: 600, color: 'var(--text-primary)', marginBottom: 4 }}>
-          {t('admin.messageList.afterRemove')}
-        </div>
-        <div style={{ display: 'flex', gap: 8 }}>
-          {[
-            { id: 'next',     label: t('admin.messageList.afterRemoveNext'),     desc: t('admin.messageList.afterRemoveNextDesc') },
-            { id: 'previous', label: t('admin.messageList.afterRemovePrevious'), desc: t('admin.messageList.afterRemovePreviousDesc') },
-            { id: 'list',     label: t('admin.messageList.afterRemoveList'),     desc: t('admin.messageList.afterRemoveListDesc') },
-          ].map(({ id, label, desc }) => {
-            const active = afterRemove === id;
-            return (
-              <button
-                key={id}
-                onClick={() => setAfterRemove(id)}
-                aria-pressed={active}
-                style={{
-                  flex: 1, padding: '10px 12px', textAlign: 'left',
-                  background: active ? 'var(--bg-hover)' : 'var(--bg-tertiary)',
-                  border: `2px solid ${active ? 'var(--accent)' : 'var(--border-subtle)'}`,
-                  borderRadius: 8, cursor: 'pointer', transition: 'all 0.15s', outline: 'none',
-                }}
-                onMouseEnter={e => { if (!active) e.currentTarget.style.borderColor = 'var(--border)'; }}
-                onMouseLeave={e => { if (!active) e.currentTarget.style.borderColor = 'var(--border-subtle)'; }}
-              >
-                <div style={{ fontSize: 12, fontWeight: 500, color: 'var(--text-primary)', marginBottom: 2 }}>{label}</div>
-                <div style={{ fontSize: 11, color: 'var(--text-tertiary)' }}>{desc}</div>
-              </button>
-            );
-          })}
-        </div>
-        <div style={{ marginTop: 8, fontSize: 11, color: 'var(--text-tertiary)' }}>{t('admin.messageList.afterRemoveMobile')}</div>
-      </div>
+        <SettingRow label={t('admin.messageList.composeFormat')}>
+          <ChoiceCards value={plaintextEmail} onChange={setPlaintextEmail} options={[
+            { id: false, label: t('admin.messageList.composeRichText'),  desc: t('admin.messageList.composeRichTextDesc') },
+            { id: true,  label: t('admin.messageList.composePlainText'), desc: t('admin.messageList.composePlainTextDesc') },
+          ]} />
+        </SettingRow>
 
-      {/* Mark as read behaviour */}
-      <div style={{ marginTop: 28, paddingTop: 22, borderTop: '1px solid var(--border-subtle)' }}>
-        <div style={{ fontSize: 13, fontWeight: 600, color: 'var(--text-primary)', marginBottom: 4 }}>
-          {t('admin.messageList.markReadBehavior')}
-        </div>
-        <div style={{ display: 'flex', gap: 8 }}>
-          {[
-            { id: 'immediate', label: t('admin.messageList.markReadImmediate'), desc: t('admin.messageList.markReadImmediateDesc') },
-            { id: 'delay',     label: t('admin.messageList.markReadDelay'),     desc: t('admin.messageList.markReadDelayDesc') },
-            { id: 'manual',    label: t('admin.messageList.markReadManual'),    desc: t('admin.messageList.markReadManualDesc') },
-          ].map(({ id, label, desc }) => {
-            const active = markReadBehavior === id;
-            return (
-              <button
-                key={id}
-                onClick={() => setMarkReadBehavior(id)}
-                style={{
-                  flex: 1, padding: '10px 12px', textAlign: 'left',
-                  background: active ? 'var(--bg-hover)' : 'var(--bg-tertiary)',
-                  border: `2px solid ${active ? 'var(--accent)' : 'var(--border-subtle)'}`,
-                  borderRadius: 8, cursor: 'pointer', transition: 'all 0.15s', outline: 'none',
-                }}
-                onMouseEnter={e => { if (!active) e.currentTarget.style.borderColor = 'var(--border)'; }}
-                onMouseLeave={e => { if (!active) e.currentTarget.style.borderColor = 'var(--border-subtle)'; }}
-              >
-                <div style={{ fontSize: 12, fontWeight: 500, color: 'var(--text-primary)', marginBottom: 2 }}>{label}</div>
-                <div style={{ fontSize: 11, color: 'var(--text-tertiary)' }}>{desc}</div>
-              </button>
-            );
-          })}
-        </div>
-        {markReadBehavior === 'delay' && (
-          <div style={{ marginTop: 10, display: 'flex', alignItems: 'center', gap: 10 }}>
-            <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>{t('admin.messageList.markReadDelayLabel')}</span>
-            <select
-              value={markReadDelay}
-              onChange={e => setMarkReadDelay(parseInt(e.target.value))}
-              style={{
-                background: 'var(--bg-tertiary)', border: '1px solid var(--border)',
-                borderRadius: 6, padding: '4px 8px', color: 'var(--text-primary)',
-                fontSize: 12, outline: 'none', cursor: 'pointer',
-              }}
-            >
-              {[1,2,3,5,10].map(s => (
-                <option key={s} value={s}>{t('admin.messageList.markReadDelaySeconds', { count: s })}</option>
-              ))}
-            </select>
-          </div>
-        )}
-      </div>
+        {/* Undo Send delay (#769): Off sends straight away, with no Undo toast. */}
+        <SettingRow label={t('admin.messageList.undoSend')} desc={t('admin.messageList.undoSendDesc')}>
+          <ChoiceChips
+            isActive={v => undoSendSeconds === v}
+            onSelect={setUndoSendSeconds}
+            options={[
+              { value: 0,  label: t('admin.messageList.undoSendOff') },
+              { value: 5,  label: '5s' },
+              { value: 10, label: '10s' },
+              { value: 20, label: '20s' },
+              { value: 30, label: '30s' },
+            ]}
+          />
+        </SettingRow>
+
+        {/* Default sender (#417) */}
+        <SettingRow label={t('admin.messageList.defaultSender')} desc={t('admin.messageList.defaultSenderDesc')}>
+          <select
+            // A default can outlive the account or alias it names. Showing '' rather than an
+            // unmatched value keeps the control honest: it reflects what the composer will
+            // actually do, which is fall back to last-used.
+            value={isValidFromValue(defaultSender, accounts) ? defaultSender : ''}
+            onChange={e => setDefaultSender(e.target.value)}
+            style={{ ...selectStyle, width: '100%', maxWidth: 420 }}
+          >
+            <option value="">{t('admin.messageList.defaultSenderLastUsed')}</option>
+            {accounts.map(acc => [
+              <option key={acc.id} value={`account:${acc.id}`}>
+                {acc.sender_name ? `${acc.sender_name} <${acc.email_address}>` : acc.email_address}
+              </option>,
+              ...(acc.aliases || []).map(al => (
+                <option key={al.id} value={`alias:${al.id}:${acc.id}`}>
+                  {`\u00a0\u00a0${al.name ? `${al.name} <${al.email}>` : al.email}`}
+                </option>
+              )),
+            ])}
+          </select>
+        </SettingRow>
+
+        <ToggleRow
+          label={t('admin.messageList.autoOpenReplyDrafts', 'Automatically open saved replies when selecting inbox messages')}
+          checked={autoOpenReplyDrafts}
+          onChange={setAutoOpenReplyDrafts}
+        />
+
+        {/* #810: saved only on request when off; the composer's runAutosave reads it. */}
+        <ToggleRow
+          label={t('admin.messageList.autosaveDrafts')}
+          desc={t('admin.messageList.autosaveDraftsDesc')}
+          checked={autosaveDrafts}
+          onChange={setAutosaveDrafts}
+        />
+      </SettingGroup>
+
+      <SettingGroup title={t('admin.behavior.sync')}>
+        <SettingRow label={t('admin.messageList.syncFrequency')} desc={t('admin.messageList.syncFrequencyDesc')}>
+          <ChoiceChips
+            isActive={v => syncInterval === v}
+            onSelect={setSyncInterval}
+            options={[
+              { value: 15,  label: '15s' },
+              { value: 30,  label: '30s' },
+              { value: 60,  label: '60s' },
+              { value: 120, label: '2 min' },
+            ]}
+          />
+        </SettingRow>
+
+        <SettingRow label={t('admin.messageList.folderSyncFrequency')} desc={t('admin.messageList.folderSyncFrequencyDesc')}>
+          <ChoiceChips
+            isActive={v => folderSyncInterval === v}
+            onSelect={setFolderSyncInterval}
+            options={[
+              { value: 900,  label: '15 min' },
+              { value: 1800, label: '30 min' },
+              { value: 3600, label: '1 hour' },
+              { value: 0,    label: t('common.never') },
+            ]}
+          />
+        </SettingRow>
+      </SettingGroup>
 
       {typeof navigator !== 'undefined' && 'registerProtocolHandler' in navigator && (
-        <div style={{ marginTop: 28, paddingTop: 22, borderTop: '1px solid var(--border-subtle)' }}>
-          <div style={{ fontSize: 13, fontWeight: 600, color: 'var(--text-primary)', marginBottom: 4 }}>
-            {t('admin.messageList.defaultMailApp')}
+        <SettingGroup title={t('admin.messageList.defaultMailApp')} desc={t('admin.messageList.defaultMailAppDesc')}>
+          <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 12 }}>
+            <button
+              type="button"
+              onClick={registerMailtoHandler}
+              style={{
+                height: CHIP_HEIGHT, padding: '0 14px', background: 'var(--accent)', color: 'var(--accent-text)',
+                border: 'none', borderRadius: 8, cursor: 'pointer', fontSize: 13, fontWeight: 500,
+              }}
+            >
+              {t('admin.messageList.defaultMailAppBtn')}
+            </button>
+            {mailtoStatus === 'ok' && (
+              <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+                {t('admin.messageList.defaultMailAppOk')}
+              </span>
+            )}
+            {mailtoStatus === 'error' && (
+              <span style={{ fontSize: 12, color: 'var(--red)' }}>
+                {t('admin.messageList.defaultMailAppError')}
+              </span>
+            )}
           </div>
-          <div style={{ fontSize: 12, color: 'var(--text-tertiary)', marginBottom: 12 }}>
-            {t('admin.messageList.defaultMailAppDesc')}
-          </div>
-          <button
-            onClick={registerMailtoHandler}
-            style={{
-              padding: '8px 14px', background: 'var(--accent)', color: 'var(--accent-text)',
-              border: 'none', borderRadius: 8, cursor: 'pointer', fontSize: 13, fontWeight: 500,
-            }}
-          >
-            {t('admin.messageList.defaultMailAppBtn')}
-          </button>
-          {mailtoStatus === 'ok' && (
-            <span style={{ marginLeft: 12, fontSize: 12, color: 'var(--text-secondary)' }}>
-              {t('admin.messageList.defaultMailAppOk')}
-            </span>
-          )}
-          {mailtoStatus === 'error' && (
-            <span style={{ marginLeft: 12, fontSize: 12, color: 'var(--red)' }}>
-              {t('admin.messageList.defaultMailAppError')}
-            </span>
-          )}
-        </div>
+        </SettingGroup>
       )}
     </div>
   );
@@ -2474,7 +2597,7 @@ function CardDavCard() {
                 <div style={{ marginTop: 4 }}>
                   {t('admin.integrations.carddav.summary', { contacts: status.contactCount ?? 0, books: status.bookCount ?? 0 })}
                   {' · '}
-                  {t('admin.integrations.carddav.lastSync', { when: status.lastSyncAt ? new Date(status.lastSyncAt).toLocaleString() : t('common.never') })}
+                  {t('admin.integrations.carddav.lastSync', { when: status.lastSyncAt ? formatDateTime(status.lastSyncAt) : t('common.never') })}
                 </div>
                 {status.lastError && (
                   <div style={{ marginTop: 4, color: 'var(--red, #f87171)' }}>{t('admin.integrations.carddav.syncFailed', { error: status.lastError })}</div>
@@ -2537,29 +2660,7 @@ function CardDavCard() {
 
 function IntegrationsTab() {
   const { t } = useTranslation();
-  const { setAccounts, setTodoistConnected, user } = useStore();
-  const isAdmin = !!user?.isAdmin;
-  const [subTab, setSubTab] = useState('emailProviders');
-  const [configs, setConfigs] = useState({});
-  // Non-admins can't read the full config (admin-only), but need to know whether
-  // Microsoft OAuth is configured so the connect buttons enable. (#315)
-  const [msStatus, setMsStatus] = useState(null); // { configured } for non-admins
-  // Admins read config from the DB, but a provider can equally be configured via
-  // plain .env vars, which never appear in integration_config. Fetch the capability
-  // status for admins too so an env-only setup still enables the connect buttons.
-  const [googleStatus, setGoogleStatus] = useState(null);
-  const [loading, setLoading] = useState(true);
-  const [msForm, setMsForm] = useState({ clientId: '', clientSecret: '', tenantId: '', redirectUri: '' });
-  const [msExpanded, setMsExpanded] = useState(false);
-  const [googleForm, setGoogleForm] = useState({ clientId: '', clientSecret: '', redirectUri: '' });
-  const [googleExpanded, setGoogleExpanded] = useState(false);
-  const [connectingGoogle, setConnectingGoogle] = useState(false);
-  const [saving, setSaving] = useState(false);
-  const [saveMsg, setSaveMsg] = useState('');
-  const [connectingMs, setConnectingMs] = useState(false);
-  const [deviceFlow, setDeviceFlow] = useState(null); // { userCode, verificationUri, interval }
-  const [deviceStatus, setDeviceStatus] = useState(null); // 'pending'|'success'|'declined'|'expired'|'error'
-  const devicePollRef = useRef(null);
+  const { setTodoistConnected } = useStore();
 
   // Todoist state
   const [tdConnected, setTdConnected] = useState(false);
@@ -2571,44 +2672,6 @@ function IntegrationsTab() {
   const [tdError, setTdError] = useState('');
 
   useEffect(() => {
-    if (isAdmin) {
-      api.getIntegrations()
-        .then(data => {
-          setConfigs(data);
-          if (data.microsoft) {
-            setMsForm({
-              clientId: data.microsoft.clientId || '',
-              clientSecret: data.microsoft.clientSecret || '',
-              tenantId: data.microsoft.tenantId || '',
-              redirectUri: data.microsoft.redirectUri || '',
-            });
-            setMsExpanded(true);
-          }
-          if (data.google) {
-            setGoogleForm({
-              clientId: data.google.clientId || '',
-              clientSecret: data.google.clientSecret || '',
-              redirectUri: data.google.redirectUri || '',
-            });
-            setGoogleExpanded(true);
-          }
-        })
-        .catch(console.error)
-        .finally(() => setLoading(false));
-    }
-
-    // Capability status is cheap and non-sensitive, so fetch it for everyone.
-    // Admins need it to detect providers configured via .env rather than the UI.
-    api.getIntegrationsStatus()
-      .then(data => {
-        setMsStatus(data.microsoft || null);
-        setGoogleStatus(data.google || null);
-        if (data.microsoft?.configured) setMsExpanded(true);
-        if (data.google?.configured) setGoogleExpanded(true);
-      })
-      .catch(console.error)
-      .finally(() => { if (!isAdmin) setLoading(false); });
-
     api.todoist.status()
       .then(({ connected }) => {
         setTdConnected(connected);
@@ -2617,145 +2680,7 @@ function IntegrationsTab() {
       })
       .catch(console.error)
       .finally(() => setTdLoading(false));
-
-    // Listen for oauth_success / oauth_error messages from the OAuth popup tab.
-    // URL-param detection has been moved to MailApp so it works regardless of
-    // which tab/modal is currently open.
-    const handleMessage = (e) => {
-      if (e.origin !== window.location.origin) return;
-      if (e.data?.type === 'oauth_success' && e.data?.provider === 'microsoft') {
-        setSaveMsg(t('admin.integrations.microsoft.connectedNote'));
-        setConnectingMs(false);
-        // Reload both so the new account appears in the sidebar immediately.
-        // getIntegrations is admin-only; non-admins already have the capability status.
-        if (isAdmin) api.getIntegrations().then(setConfigs).catch(console.error);
-        api.getAccounts().then(setAccounts).catch(console.error);
-      } else if (e.data?.type === 'oauth_success' && e.data?.provider === 'google') {
-        setSaveMsg(t('admin.integrations.google.connectedNote'));
-        setConnectingGoogle(false);
-        if (isAdmin) api.getIntegrations().then(setConfigs).catch(console.error);
-        api.getAccounts().then(setAccounts).catch(console.error);
-      } else if (e.data?.type === 'oauth_error') {
-        setSaveMsg('Error: ' + e.data.error);
-        setConnectingMs(false);
-        setConnectingGoogle(false);
-      }
-    };
-    window.addEventListener('message', handleMessage);
-    return () => {
-      window.removeEventListener('message', handleMessage);
-      if (devicePollRef.current) clearInterval(devicePollRef.current);
-    };
-  }, []); // eslint-disable-line react-hooks/exhaustive-deps -- mount-only; re-running on t/setAccounts change would clear an in-progress device-code poll
-
-  const handleSaveMs = async () => {
-    if (!msForm.clientId || !msForm.tenantId) {
-      setSaveMsg('Client ID and Tenant ID are required');
-      return;
-    }
-    setSaving(true);
-    setSaveMsg('');
-    try {
-      await api.saveIntegration('microsoft', msForm);
-      // Update local state so "Connect account" button enables immediately
-      // without requiring a page reload.
-      setConfigs(prev => ({
-        ...prev,
-        microsoft: { clientId: msForm.clientId, tenantId: msForm.tenantId, redirectUri: msForm.redirectUri },
-      }));
-      setSaveMsg(t('admin.integrations.microsoft.savedNote'));
-    } catch (err) {
-      setSaveMsg('Error: ' + err.message);
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  const stopDeviceFlow = () => {
-    if (devicePollRef.current) { clearInterval(devicePollRef.current); devicePollRef.current = null; }
-    setDeviceFlow(null);
-    setDeviceStatus(null);
-  };
-
-  const handleStartDeviceFlow = async () => {
-    stopDeviceFlow();
-    setDeviceStatus('pending');
-    try {
-      const data = await api.startMsDeviceFlow();
-      setDeviceFlow(data);
-      const intervalMs = (data.interval || 5) * 1000;
-      devicePollRef.current = setInterval(async () => {
-        try {
-          const result = await api.pollMsDeviceFlow();
-          if (result.status === 'pending') return;
-          clearInterval(devicePollRef.current);
-          devicePollRef.current = null;
-          setDeviceStatus(result.status);
-          if (result.status === 'success') {
-            setSaveMsg(t('admin.integrations.microsoft.connectedNote'));
-            api.getAccounts().then(setAccounts).catch(console.error);
-            setTimeout(stopDeviceFlow, 3000);
-          }
-        } catch {
-          clearInterval(devicePollRef.current);
-          devicePollRef.current = null;
-          setDeviceStatus('error');
-        }
-      }, intervalMs);
-    } catch (err) {
-      setDeviceStatus('error');
-      setSaveMsg('Error: ' + err.message);
-    }
-  };
-
-  const handleConnectMs = () => {
-    setConnectingMs(true);
-    // Use a real anchor click so the browser treats it as a normal navigation
-    // window.open gets intercepted by some browser extensions (e.g. claude.ai in Zen)
-    const a = document.createElement('a');
-    a.href = '/oauth/microsoft';
-    a.target = '_blank';
-    a.rel = 'opener';
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    setTimeout(() => setConnectingMs(false), 5000);
-  };
-
-  const handleSaveGoogle = async () => {
-    if (!googleForm.clientId || !googleForm.clientSecret) {
-      setSaveMsg('Client ID and Client Secret are required');
-      return;
-    }
-    setSaving(true);
-    setSaveMsg('');
-    try {
-      await api.saveIntegration('google', googleForm);
-      setConfigs(prev => ({
-        ...prev,
-        google: { clientId: googleForm.clientId, redirectUri: googleForm.redirectUri },
-      }));
-      setGoogleStatus({ configured: true });
-      setSaveMsg(t('admin.integrations.google.savedNote'));
-    } catch (err) {
-      setSaveMsg('Error: ' + err.message);
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  const handleConnectGoogle = () => {
-    setConnectingGoogle(true);
-    // Real anchor click rather than window.open — see handleConnectMs.
-    const a = document.createElement('a');
-    a.href = '/oauth/google';
-    a.target = '_blank';
-    a.rel = 'opener';
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    setTimeout(() => setConnectingGoogle(false), 5000);
-  };
+  }, [setTodoistConnected]);
 
   const handleTdConnect = async () => {
     const trimmed = tdToken.trim();
@@ -2788,530 +2713,12 @@ function IntegrationsTab() {
     }
   };
 
-  // A provider counts as configured if it's in the DB config (UI-managed) OR the
-  // server reports it configured from .env. Checking only the former left the
-  // connect button disabled on env-only installs.
-  const msConfigured = (isAdmin && configs.microsoft?.clientId) || msStatus?.configured;
-  const googleConfigured = (isAdmin && configs.google?.clientId) || googleStatus?.configured;
-
-  const subTabStyle = (key) => ({
-    padding: '7px 14px',
-    background: 'none',
-    border: 'none',
-    borderBottom: `2px solid ${subTab === key ? 'var(--accent)' : 'transparent'}`,
-    marginBottom: -1,
-    color: subTab === key ? 'var(--accent)' : 'var(--text-secondary)',
-    cursor: 'pointer',
-    fontSize: 13,
-    fontWeight: subTab === key ? 600 : 400,
-    transition: 'color 0.1s',
-  });
-
   return (
     <div>
-      <div style={{ fontSize: 15, fontWeight: 600, color: 'var(--text-primary)', marginBottom: 4 }}>
+      <div style={{ fontSize: 15, fontWeight: 600, color: 'var(--text-primary)', marginBottom: 20 }}>
         {t('admin.integrations.title')}
       </div>
-
-      {/* Sub-tabs */}
-      <div style={{ display: 'flex', borderBottom: '1px solid var(--border-subtle)', marginBottom: 20 }}>
-        <button style={subTabStyle('emailProviders')} onClick={() => setSubTab('emailProviders')}>
-          {t('admin.integrations.tabEmailProviders')}
-        </button>
-        <button style={subTabStyle('apps')} onClick={() => setSubTab('apps')}>
-          {t('admin.integrations.tabApps')}
-        </button>
-      </div>
-
-      {subTab === 'emailProviders' && (
-        <div>
-          {loading && <div style={{ color: 'var(--text-tertiary)', fontSize: 13 }}>{t('admin.integrations.loading')}</div>}
-          {!loading && (
-            <div>
-              {/* Google / Gmail */}
-          <div style={{
-            border: '1px solid var(--border-subtle)', borderRadius: 12,
-            overflow: 'hidden', marginBottom: 12,
-          }}>
-            <div
-              onClick={() => setGoogleExpanded(!googleExpanded)}
-              style={{
-                padding: '14px 16px', display: 'flex', alignItems: 'center',
-                gap: 12, cursor: 'pointer', background: 'var(--bg-tertiary)',
-                transition: 'background 0.1s',
-              }}
-              onMouseEnter={e => e.currentTarget.style.background = 'var(--bg-hover)'}
-              onMouseLeave={e => e.currentTarget.style.background = 'var(--bg-tertiary)'}
-            >
-              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="var(--accent)" strokeWidth="2">
-                <rect x="2" y="4" width="20" height="16" rx="2"/>
-                <polyline points="2 7 12 14 22 7"/>
-              </svg>
-              <div style={{ flex: 1 }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                  <span style={{ fontSize: 14, fontWeight: 600, color: 'var(--text-primary)' }}>
-                    {t('admin.integrations.google.title')}
-                  </span>
-                </div>
-                <div style={{ fontSize: 12, color: 'var(--text-tertiary)', marginTop: 2 }}>
-                  {t('admin.integrations.google.description')}
-                </div>
-              </div>
-              {googleConfigured ? (
-                <span style={{
-                  fontSize: 11, padding: '3px 8px', borderRadius: 20,
-                  background: 'rgba(52,168,83,0.12)', color: 'var(--green)',
-                  border: '1px solid rgba(52,168,83,0.25)',
-                }}>
-                  {t('admin.integrations.google.configured')}
-                </span>
-              ) : (
-                <span style={{
-                  fontSize: 11, padding: '3px 8px', borderRadius: 20,
-                  background: 'var(--bg-elevated)', color: 'var(--text-tertiary)',
-                  border: '1px solid var(--border)',
-                }}>
-                  {t('admin.integrations.google.notConfigured')}
-                </span>
-              )}
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none"
-                stroke="var(--text-tertiary)" strokeWidth="2"
-                style={{ transform: googleExpanded ? 'rotate(180deg)' : 'none', transition: 'transform 0.15s' }}>
-                <polyline points="6 9 12 15 18 9"/>
-              </svg>
-            </div>
-
-            {googleExpanded && (
-              <div style={{ padding: '16px', borderTop: '1px solid var(--border-subtle)' }}>
-                {isAdmin && (<>
-                <div style={{
-                  padding: '12px 14px', borderRadius: 8, marginBottom: 16,
-                  background: 'rgba(124,106,247,0.06)',
-                  border: '1px solid rgba(124,106,247,0.15)',
-                  fontSize: 12, color: 'var(--text-secondary)', lineHeight: 1.7,
-                }}>
-                  <div style={{ fontWeight: 600, color: 'var(--accent)', marginBottom: 6 }}>
-                    {t('admin.integrations.google.setupTitle')}
-                  </div>
-                  <ol style={{ margin: 0, paddingLeft: 18 }}>
-                    <li>{t('admin.integrations.google.step1')}</li>
-                    <li>{t('admin.integrations.google.step2')}</li>
-                    <li>{t('admin.integrations.google.step3')}</li>
-                    <li>{t('admin.integrations.google.step4')}</li>
-                  </ol>
-                  <div style={{ marginTop: 8, color: 'var(--text-tertiary)' }}>
-                    {t('admin.integrations.google.scopeNote')}
-                  </div>
-                </div>
-
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12, marginBottom: 12 }}>
-                  <Field label={t('admin.integrations.google.clientId')} required>
-                    <input value={googleForm.clientId} onChange={e => setGoogleForm(f => ({ ...f, clientId: e.target.value }))}
-                      placeholder={t('admin.integrations.google.clientIdPh')}
-                      style={{ ...inputStyle, fontFamily: 'JetBrains Mono, monospace', fontSize: 12 }}
-                      onFocus={e => e.target.style.borderColor = 'var(--accent)'}
-                      onBlur={e => e.target.style.borderColor = 'var(--border)'} />
-                  </Field>
-                  <Field label={t('admin.integrations.google.clientSecret')} required>
-                    <input type="password" value={googleForm.clientSecret} onChange={e => setGoogleForm(f => ({ ...f, clientSecret: e.target.value }))}
-                      placeholder={t('admin.integrations.google.clientSecretPh')}
-                      style={{ ...inputStyle, fontFamily: 'JetBrains Mono, monospace', fontSize: 12 }}
-                      onFocus={e => e.target.style.borderColor = 'var(--accent)'}
-                      onBlur={e => e.target.style.borderColor = 'var(--border)'} />
-                  </Field>
-                </div>
-
-                <div style={{ marginBottom: 14 }}>
-                  <Field label={t('admin.integrations.google.redirectUri')} required>
-                    <input value={googleForm.redirectUri} onChange={e => setGoogleForm(f => ({ ...f, redirectUri: e.target.value }))}
-                      placeholder={`${window.location.protocol}//${window.location.host}/oauth/google/callback`}
-                      style={{ ...inputStyle, fontFamily: 'JetBrains Mono, monospace', fontSize: 12 }}
-                      onFocus={e => e.target.style.borderColor = 'var(--accent)'}
-                      onBlur={e => e.target.style.borderColor = 'var(--border)'} />
-                    <div style={{ fontSize: 11, color: 'var(--text-tertiary)', marginTop: 5 }}>
-                      {t('admin.integrations.google.redirectUriNote', { uri: `${window.location.protocol}//${window.location.host}/oauth/google/callback` })}
-                    </div>
-                  </Field>
-                </div>
-                </>)}
-
-                {!isAdmin && (
-                  <div style={{
-                    padding: '12px 14px', borderRadius: 8, marginBottom: 16,
-                    background: 'rgba(124,106,247,0.06)',
-                    border: '1px solid rgba(124,106,247,0.15)',
-                    fontSize: 12, color: 'var(--text-secondary)', lineHeight: 1.6,
-                  }}>
-                    {googleConfigured
-                      ? t('admin.integrations.google.userNoteConfigured')
-                      : t('admin.integrations.google.userNoteNotConfigured')}
-                  </div>
-                )}
-
-                <div style={{ display: 'flex', gap: 8 }}>
-                  {isAdmin && (
-                    <button onClick={handleSaveGoogle} disabled={saving} style={{
-                      padding: '9px 16px', background: 'var(--bg-elevated)',
-                      border: '1px solid var(--border)', borderRadius: 8,
-                      color: 'var(--text-primary)', cursor: saving ? 'not-allowed' : 'pointer',
-                      fontSize: 13, fontWeight: 500, opacity: saving ? 0.7 : 1,
-                    }}>
-                      {saving ? t('common.saving') : t('admin.integrations.google.save')}
-                    </button>
-                  )}
-
-                  <button
-                    onClick={handleConnectGoogle}
-                    disabled={!googleConfigured || connectingGoogle}
-                    title={!googleConfigured ? t('admin.integrations.google.save') : ''}
-                    style={{
-                      padding: '9px 16px', background: googleConfigured ? 'var(--accent)' : 'var(--bg-elevated)',
-                      border: `1px solid ${googleConfigured ? 'var(--accent)' : 'var(--border)'}`,
-                      borderRadius: 8, color: googleConfigured ? 'white' : 'var(--text-tertiary)',
-                      cursor: googleConfigured && !connectingGoogle ? 'pointer' : 'not-allowed',
-                      fontSize: 13, fontWeight: 500,
-                      opacity: !googleConfigured || connectingGoogle ? 0.6 : 1,
-                      display: 'flex', alignItems: 'center', gap: 6,
-                    }}
-                  >
-                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                      <rect x="2" y="4" width="20" height="16" rx="2"/>
-                      <polyline points="2 7 12 14 22 7"/>
-                    </svg>
-                    {connectingGoogle ? t('admin.integrations.google.redirecting') : t('admin.integrations.google.connect')}
-                  </button>
-
-                  {isAdmin && configs.google?.clientId && (
-                    <button onClick={async () => {
-                      await api.deleteIntegration('google');
-                      setConfigs(c => { const n = {...c}; delete n.google; return n; });
-                      setGoogleForm({ clientId: '', clientSecret: '', redirectUri: '' });
-                      setGoogleStatus({ configured: false });
-                      setSaveMsg('');
-                    }} style={{
-                      padding: '9px 12px', background: 'transparent',
-                      border: '1px solid transparent', borderRadius: 8,
-                      color: 'var(--text-tertiary)', cursor: 'pointer', fontSize: 13,
-                      marginLeft: 'auto',
-                    }}
-                    onMouseEnter={e => { e.currentTarget.style.color = 'var(--red)'; e.currentTarget.style.borderColor = 'rgba(248,113,113,0.3)'; }}
-                    onMouseLeave={e => { e.currentTarget.style.color = 'var(--text-tertiary)'; e.currentTarget.style.borderColor = 'transparent'; }}
-                    >
-                      {t('admin.integrations.google.remove')}
-                    </button>
-                  )}
-                </div>
-              </div>
-            )}
-          </div>
-
-              {/* Microsoft 365 */}
-          <div style={{
-            border: '1px solid var(--border-subtle)', borderRadius: 12,
-            overflow: 'hidden', marginBottom: 12,
-          }}>
-            {/* Header */}
-            <div
-              onClick={() => setMsExpanded(!msExpanded)}
-              style={{
-                padding: '14px 16px', display: 'flex', alignItems: 'center',
-                gap: 12, cursor: 'pointer', background: 'var(--bg-tertiary)',
-                transition: 'background 0.1s',
-              }}
-              onMouseEnter={e => e.currentTarget.style.background = 'var(--bg-hover)'}
-              onMouseLeave={e => e.currentTarget.style.background = 'var(--bg-tertiary)'}
-            >
-              {/* Microsoft icon */}
-              <svg width="20" height="20" viewBox="0 0 21 21" fill="none">
-                <rect x="1" y="1" width="9" height="9" fill="#f25022"/>
-                <rect x="11" y="1" width="9" height="9" fill="#7fba00"/>
-                <rect x="1" y="11" width="9" height="9" fill="#00a4ef"/>
-                <rect x="11" y="11" width="9" height="9" fill="#ffb900"/>
-              </svg>
-
-              <div style={{ flex: 1 }}>
-                <div style={{ fontSize: 14, fontWeight: 500, color: 'var(--text-primary)' }}>
-                  {t('admin.integrations.microsoft.title')}
-                </div>
-                <div style={{ fontSize: 12, color: 'var(--text-tertiary)', marginTop: 1 }}>
-                  {t('admin.integrations.microsoft.description')}
-                </div>
-              </div>
-
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                {msConfigured ? (
-                  <span style={{
-                    fontSize: 11, padding: '3px 8px', borderRadius: 20,
-                    background: 'rgba(74,222,128,0.1)', color: 'var(--green)',
-                    border: '1px solid rgba(74,222,128,0.2)', fontWeight: 500,
-                  }}>
-                    {t('admin.integrations.microsoft.configured')}
-                  </span>
-                ) : (
-                  <span style={{
-                    fontSize: 11, padding: '3px 8px', borderRadius: 20,
-                    background: 'var(--bg-elevated)', color: 'var(--text-tertiary)',
-                    border: '1px solid var(--border)',
-                  }}>
-                    {t('admin.integrations.microsoft.notConfigured')}
-                  </span>
-                )}
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none"
-                  stroke="var(--text-tertiary)" strokeWidth="2"
-                  style={{ transform: msExpanded ? 'rotate(180deg)' : 'none', transition: 'transform 0.15s' }}>
-                  <polyline points="6 9 12 15 18 9"/>
-                </svg>
-              </div>
-            </div>
-
-            {/* Expanded form */}
-            {msExpanded && (
-              <div style={{ padding: '16px', borderTop: '1px solid var(--border-subtle)' }}>
-                {/* Admin-only: setup instructions + credential form. Non-admins can't
-                    read or write the global config, so they see only the note + connect
-                    buttons below. (#315) */}
-                {isAdmin && (<>
-                {/* Setup instructions */}
-                <div style={{
-                  padding: '12px 14px', borderRadius: 8, marginBottom: 16,
-                  background: 'rgba(124,106,247,0.06)',
-                  border: '1px solid rgba(124,106,247,0.15)',
-                  fontSize: 12, color: 'var(--text-secondary)', lineHeight: 1.7,
-                }}>
-                  <div style={{ fontWeight: 600, color: 'var(--accent)', marginBottom: 6 }}>
-                    {t('admin.integrations.microsoft.setupTitle')}
-                  </div>
-                  <ol style={{ margin: 0, paddingLeft: 18 }}>
-                    <li>{t('admin.integrations.microsoft.step1')}</li>
-                    <li>{t('admin.integrations.microsoft.step2')}</li>
-                    <li>{t('admin.integrations.microsoft.step3')}</li>
-                    <li>{t('admin.integrations.microsoft.step4')}</li>
-                    <li>{t('admin.integrations.microsoft.step5')}</li>
-                    <li>{t('admin.integrations.microsoft.step6')}</li>
-                  </ol>
-                </div>
-
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12, marginBottom: 12 }}>
-                  <Field label={t('admin.integrations.microsoft.clientId')} required>
-                    <input value={msForm.clientId} onChange={e => setMsForm(f => ({ ...f, clientId: e.target.value }))}
-                      placeholder={t('admin.integrations.microsoft.clientIdPh')}
-                      style={{ ...inputStyle, fontFamily: 'JetBrains Mono, monospace', fontSize: 12 }}
-                      onFocus={e => e.target.style.borderColor = 'var(--accent)'}
-                      onBlur={e => e.target.style.borderColor = 'var(--border)'} />
-                  </Field>
-                  <Field label={t('admin.integrations.microsoft.tenantId')} required>
-                    <input value={msForm.tenantId} onChange={e => setMsForm(f => ({ ...f, tenantId: e.target.value }))}
-                      placeholder={t('admin.integrations.microsoft.tenantIdPh')}
-                      style={{ ...inputStyle, fontFamily: 'JetBrains Mono, monospace', fontSize: 12 }}
-                      onFocus={e => e.target.style.borderColor = 'var(--accent)'}
-                      onBlur={e => e.target.style.borderColor = 'var(--border)'} />
-                    <div style={{ fontSize: 11, color: 'var(--text-tertiary)', marginTop: 5 }}>
-                      {t('admin.integrations.microsoft.tenantIdNote')}
-                    </div>
-                  </Field>
-                </div>
-
-                <Field label={t('admin.integrations.microsoft.clientSecret')}>
-                  <input type="password" autoComplete="new-password" value={msForm.clientSecret}
-                    onChange={e => setMsForm(f => ({ ...f, clientSecret: e.target.value }))}
-                    placeholder={t('admin.integrations.microsoft.clientSecretPh')}
-                    style={inputStyle}
-                    onFocus={e => e.target.style.borderColor = 'var(--accent)'}
-                    onBlur={e => e.target.style.borderColor = 'var(--border)'} />
-                </Field>
-
-                <Field label={t('admin.integrations.microsoft.redirectUri')}>
-                  <input value={msForm.redirectUri}
-                    onChange={e => setMsForm(f => ({ ...f, redirectUri: e.target.value }))}
-                    placeholder={`http://${window.location.hostname}:8080/oauth/microsoft/callback`}
-                    style={inputStyle}
-                    onFocus={e => e.target.style.borderColor = 'var(--accent)'}
-                    onBlur={e => e.target.style.borderColor = 'var(--border)'} />
-                  <div style={{ fontSize: 11, color: 'var(--text-tertiary)', marginTop: 5 }}>
-                    {t('admin.integrations.microsoft.redirectUriNote', { uri: `${window.location.protocol}//${window.location.hostname}${window.location.port ? ':' + window.location.port : ''}/oauth/microsoft/callback` })}
-                  </div>
-                </Field>
-                </>)}
-
-                {/* Non-admin: no config form; just a short note about connecting */}
-                {!isAdmin && (
-                  <div style={{
-                    padding: '12px 14px', borderRadius: 8, marginBottom: 16,
-                    background: 'rgba(124,106,247,0.06)',
-                    border: '1px solid rgba(124,106,247,0.15)',
-                    fontSize: 12, color: 'var(--text-secondary)', lineHeight: 1.6,
-                  }}>
-                    {msConfigured
-                      ? t('admin.integrations.microsoft.userNoteConfigured')
-                      : t('admin.integrations.microsoft.userNoteNotConfigured')}
-                  </div>
-                )}
-
-                {saveMsg && (
-                  <div style={{
-                    padding: '10px 14px', borderRadius: 8, marginBottom: 12, fontSize: 13,
-                    background: saveMsg.startsWith('Error') ? 'rgba(248,113,113,0.1)' : 'rgba(74,222,128,0.1)',
-                    border: `1px solid ${saveMsg.startsWith('Error') ? 'rgba(248,113,113,0.3)' : 'rgba(74,222,128,0.2)'}`,
-                    color: saveMsg.startsWith('Error') ? 'var(--red)' : 'var(--green)',
-                  }}>
-                    {saveMsg}
-                  </div>
-                )}
-
-                <div style={{ display: 'flex', gap: 8 }}>
-                  {isAdmin && (
-                  <button onClick={handleSaveMs} disabled={saving} style={{
-                    padding: '9px 16px', background: 'var(--bg-elevated)',
-                    border: '1px solid var(--border)', borderRadius: 8,
-                    color: 'var(--text-primary)', cursor: saving ? 'not-allowed' : 'pointer',
-                    fontSize: 13, fontWeight: 500, opacity: saving ? 0.7 : 1,
-                  }}>
-                    {saving ? t('common.saving') : t('admin.integrations.microsoft.save')}
-                  </button>
-                  )}
-
-                  <button
-                    onClick={handleConnectMs}
-                    disabled={!msConfigured || connectingMs}
-                    title={!msConfigured ? t('admin.integrations.microsoft.save') : ''}
-                    style={{
-                      padding: '9px 16px', background: msConfigured ? 'var(--accent)' : 'var(--bg-elevated)',
-                      border: `1px solid ${msConfigured ? 'var(--accent)' : 'var(--border)'}`,
-                      borderRadius: 8, color: msConfigured ? 'white' : 'var(--text-tertiary)',
-                      cursor: msConfigured && !connectingMs ? 'pointer' : 'not-allowed',
-                      fontSize: 13, fontWeight: 500,
-                      opacity: !msConfigured || connectingMs ? 0.6 : 1,
-                      display: 'flex', alignItems: 'center', gap: 6,
-                    }}
-                  >
-                    <svg width="14" height="14" viewBox="0 0 21 21" fill="none">
-                      <rect x="1" y="1" width="9" height="9" fill="currentColor" opacity="0.9"/>
-                      <rect x="11" y="1" width="9" height="9" fill="currentColor" opacity="0.7"/>
-                      <rect x="1" y="11" width="9" height="9" fill="currentColor" opacity="0.7"/>
-                      <rect x="11" y="11" width="9" height="9" fill="currentColor" opacity="0.5"/>
-                    </svg>
-                    {connectingMs ? t('admin.integrations.microsoft.redirecting') : t('admin.integrations.microsoft.connect')}
-                  </button>
-
-                  {isAdmin && msConfigured && (
-                    <button onClick={async () => {
-                      stopDeviceFlow();
-                      await api.deleteIntegration('microsoft');
-                      setConfigs(c => { const n = {...c}; delete n.microsoft; return n; });
-                      setMsForm({ clientId: '', clientSecret: '', tenantId: '', redirectUri: '' });
-                      setSaveMsg('');
-                    }} style={{
-                      padding: '9px 12px', background: 'transparent',
-                      border: '1px solid transparent', borderRadius: 8,
-                      color: 'var(--text-tertiary)', cursor: 'pointer', fontSize: 13,
-                      marginLeft: 'auto',
-                    }}
-                    onMouseEnter={e => { e.currentTarget.style.color = 'var(--red)'; e.currentTarget.style.borderColor = 'rgba(248,113,113,0.3)'; }}
-                    onMouseLeave={e => { e.currentTarget.style.color = 'var(--text-tertiary)'; e.currentTarget.style.borderColor = 'transparent'; }}
-                    >
-                      {t('admin.integrations.microsoft.remove')}
-                    </button>
-                  )}
-                </div>
-
-                {/* Device code flow */}
-                <div style={{ marginTop: 16, paddingTop: 16, borderTop: '1px solid var(--border-subtle)' }}>
-                  <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--text-secondary)', marginBottom: 6 }}>
-                    {t('admin.integrations.microsoft.deviceCodeTitle')}
-                  </div>
-                  <div style={{ fontSize: 12, color: 'var(--text-tertiary)', marginBottom: 10, lineHeight: 1.5 }}>
-                    {t('admin.integrations.microsoft.deviceCodeNote')}
-                  </div>
-
-                  {!deviceFlow && (
-                    <button
-                      onClick={handleStartDeviceFlow}
-                      disabled={!msConfigured}
-                      title={!msConfigured ? t('admin.integrations.microsoft.save') : ''}
-                      style={{
-                        padding: '8px 14px', background: 'var(--bg-elevated)',
-                        border: '1px solid var(--border)', borderRadius: 8,
-                        color: msConfigured ? 'var(--text-primary)' : 'var(--text-tertiary)',
-                        cursor: msConfigured ? 'pointer' : 'not-allowed',
-                        fontSize: 12, fontWeight: 500, opacity: msConfigured ? 1 : 0.5,
-                      }}
-                    >
-                      {t('admin.integrations.microsoft.deviceCodeStart')}
-                    </button>
-                  )}
-
-                  {deviceFlow && (
-                    <div style={{
-                      padding: '14px 16px', borderRadius: 8,
-                      background: 'var(--bg-elevated)', border: '1px solid var(--border)',
-                    }}>
-                      {deviceStatus === 'success' ? (
-                        <div style={{ color: 'var(--green)', fontSize: 13, fontWeight: 500 }}>
-                          {t('admin.integrations.microsoft.connectedNote')}
-                        </div>
-                      ) : deviceStatus === 'declined' ? (
-                        <div style={{ color: 'var(--red)', fontSize: 13 }}>{t('admin.integrations.microsoft.deviceCodeDeclined')}</div>
-                      ) : deviceStatus === 'expired' ? (
-                        <div style={{ color: 'var(--text-tertiary)', fontSize: 13 }}>{t('admin.integrations.microsoft.deviceCodeExpired')}</div>
-                      ) : deviceStatus === 'error' ? (
-                        <div style={{ color: 'var(--red)', fontSize: 13 }}>{t('admin.integrations.microsoft.deviceCodeError')}</div>
-                      ) : (
-                        <>
-                          <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginBottom: 10 }}>
-                            {t('admin.integrations.microsoft.deviceCodeInstructions')}
-                          </div>
-                          <div style={{ marginBottom: 8 }}>
-                            <span style={{ fontSize: 11, color: 'var(--text-tertiary)', marginRight: 6 }}>
-                              {t('admin.integrations.microsoft.deviceCodeVisit')}
-                            </span>
-                            <a href={deviceFlow.verificationUri} target="_blank" rel="noreferrer"
-                              style={{ fontSize: 12, color: 'var(--accent)', fontWeight: 500 }}>
-                              {deviceFlow.verificationUri}
-                            </a>
-                          </div>
-                          <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 10 }}>
-                            <span style={{ fontSize: 11, color: 'var(--text-tertiary)' }}>
-                              {t('admin.integrations.microsoft.deviceCodeEnter')}
-                            </span>
-                            <span style={{
-                              fontFamily: 'JetBrains Mono, monospace', fontSize: 20, fontWeight: 700,
-                              letterSpacing: '0.15em', color: 'var(--text-primary)',
-                              padding: '6px 14px', background: 'var(--bg-tertiary)',
-                              border: '1px solid var(--border)', borderRadius: 6,
-                            }}>
-                              {deviceFlow.userCode}
-                            </span>
-                          </div>
-                          <div style={{ fontSize: 11, color: 'var(--text-tertiary)', display: 'flex', alignItems: 'center', gap: 6 }}>
-                            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" style={{ animation: 'spin 1.5s linear infinite' }}>
-                              <path d="M21 12a9 9 0 11-6.219-8.56"/>
-                            </svg>
-                            {t('admin.integrations.microsoft.deviceCodeWaiting')}
-                          </div>
-                        </>
-                      )}
-                      {deviceStatus !== 'success' && (
-                        <button onClick={stopDeviceFlow} style={{
-                          marginTop: 10, padding: '5px 10px', background: 'transparent',
-                          border: '1px solid var(--border)', borderRadius: 6,
-                          color: 'var(--text-tertiary)', cursor: 'pointer', fontSize: 11,
-                        }}>
-                          {t('admin.integrations.microsoft.deviceCodeCancel')}
-                        </button>
-                      )}
-                    </div>
-                  )}
-                </div>
-              </div>
-            )}
-          </div>
-        </div>
-      )}
-        </div>
-      )}
-
-      {subTab === 'apps' && (
-        <div>
+      <div>
           {/* Todoist */}
           <div style={{
             border: '1px solid var(--border-subtle)', borderRadius: 12,
@@ -3434,8 +2841,259 @@ function IntegrationsTab() {
           </div>
 
           <CardDavCard />
-        </div>
+      </div>
+    </div>
+  );
+}
+
+// ─── Email providers (admin) ─────────────────────────────────────────────────
+// How people sign in to Microsoft and Google mailboxes: MailFlow's shared Microsoft app for
+// personal accounts, and the instance's own Microsoft and Google apps. Configuration only;
+// everyone adds their own accounts under Accounts > Add account. (#674)
+function MailSignInTab() {
+  const { t } = useTranslation();
+  const [configs, setConfigs] = useState({});
+  const [status, setStatus] = useState(null); // GET /api/integrations/status
+  const [loading, setLoading] = useState(true);
+  const [msForm, setMsForm] = useState({ clientId: '', clientSecret: '', tenantId: '', redirectUri: '' });
+  const [googleForm, setGoogleForm] = useState({ clientId: '', clientSecret: '', redirectUri: '' });
+  const [msSetupOpen, setMsSetupOpen] = useState(false);
+  const [googleSetupOpen, setGoogleSetupOpen] = useState(false);
+  const [saving, setSaving] = useState(null); // 'microsoft' | 'google'
+  const [messages, setMessages] = useState({}); // provider -> { error, text }
+
+  const refreshStatus = () => api.getIntegrationsStatus().then(setStatus).catch(console.error);
+  useEffect(() => {
+    Promise.all([
+      api.getIntegrations().then((data) => {
+        setConfigs(data || {});
+        if (data?.microsoft) setMsForm({ clientId: data.microsoft.clientId || '', clientSecret: data.microsoft.clientSecret || '', tenantId: data.microsoft.tenantId || '', redirectUri: data.microsoft.redirectUri || '' });
+        if (data?.google) setGoogleForm({ clientId: data.google.clientId || '', clientSecret: data.google.clientSecret || '', redirectUri: data.google.redirectUri || '' });
+      }).catch(console.error),
+      refreshStatus(),
+    ]).finally(() => setLoading(false));
+  }, []);
+
+  const origin = window.location.origin;
+  const msRedirect = `${origin}/oauth/microsoft/callback`;
+  const googleRedirect = `${origin}/oauth/google/callback`;
+  const ms = status?.microsoft || {};
+  const googleConfigured = !!configs.google?.clientId || !!status?.google?.configured;
+  // Sign-in on Google's page cannot work without a redirect URI; one in .env will do (#676).
+  const googleRequired = ['clientId', 'clientSecret', ...(status?.google?.envRedirectUri ? [] : ['redirectUri'])];
+  const say = (provider, text, error = false) => setMessages(m => ({ ...m, [provider]: text ? { text, error } : null }));
+
+  const save = async (provider, form, required) => {
+    if (required.some(k => !String(form[k] ?? '').trim())) { say(provider, t('mailSignIn.required'), true); return; }
+    setSaving(provider);
+    say(provider, '');
+    try {
+      await api.saveIntegration(provider, form);
+      setConfigs(c => ({ ...c, [provider]: { ...form } }));
+      await refreshStatus();
+      say(provider, t('mailSignIn.saved'));
+    } catch (err) {
+      say(provider, err.code === 'redirect_uri_required'
+        ? t('mailSignIn.redirectRequired', { defaultValue: err.message })
+        : t('common.error', { message: err.message }), true);
+    } finally {
+      setSaving(null);
+    }
+  };
+  const remove = async (provider) => {
+    say(provider, '');
+    try {
+      await api.deleteIntegration(provider);
+      setConfigs(c => { const n = { ...c }; delete n[provider]; return n; });
+      if (provider === 'microsoft') setMsForm({ clientId: '', clientSecret: '', tenantId: '', redirectUri: '' });
+      else setGoogleForm({ clientId: '', clientSecret: '', redirectUri: '' });
+      await refreshStatus();
+    } catch (err) {
+      say(provider, t('common.error', { message: err.message }), true);
+    }
+  };
+  const toggleShared = async (on) => {
+    say('microsoft', '');
+    try {
+      await api.setMsBuiltinApp(on);
+      await refreshStatus();
+    } catch (err) {
+      say('microsoft', t('common.error', { message: err.message }), true);
+    }
+  };
+
+  const card = { border: '1px solid var(--border-subtle)', borderRadius: 12, overflow: 'hidden', marginBottom: 14 };
+  const header = { padding: '14px 16px', display: 'flex', alignItems: 'center', gap: 12, background: 'var(--bg-tertiary)' };
+  const section = { padding: 16, borderTop: '1px solid var(--border-subtle)' };
+  const sectionTitle = { fontSize: 13, fontWeight: 600, color: 'var(--text-primary)', marginBottom: 6 };
+  const pill = (on, label) => (
+    <span data-status={on ? 'on' : 'off'} style={{
+      display: 'inline-block', fontSize: 11, padding: '3px 8px', borderRadius: 20, fontWeight: 500,
+      background: on ? 'rgba(74,222,128,0.1)' : 'var(--bg-elevated)', color: on ? 'var(--green)' : 'var(--text-tertiary)',
+      border: `1px solid ${on ? 'rgba(74,222,128,0.25)' : 'var(--border)'}`,
+    }}>{label}</span>
+  );
+  const disclosure = (open, setOpen, label) => (
+    <button type="button" aria-expanded={open} onClick={() => setOpen(!open)} style={{
+      display: 'flex', alignItems: 'center', gap: 6, marginTop: 12, padding: 0, background: 'none', border: 'none',
+      color: 'var(--accent)', fontSize: 13, fontWeight: 500, cursor: 'pointer',
+    }}>
+      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" style={{ transform: open ? 'rotate(90deg)' : 'none', transition: 'transform 0.15s' }}>
+        <polyline points="9 18 15 12 9 6"/>
+      </svg>
+      {label}
+    </button>
+  );
+  const guide = (titleKey, stepKeys, extraKey) => (
+    <div style={{
+      padding: '12px 14px', borderRadius: 8, margin: '12px 0 16px',
+      background: 'rgba(124,106,247,0.06)', border: '1px solid rgba(124,106,247,0.15)',
+      fontSize: 12, color: 'var(--text-secondary)', lineHeight: 1.7,
+    }}>
+      <div style={{ fontWeight: 600, color: 'var(--accent)', marginBottom: 6 }}>{t(titleKey)}</div>
+      <ol style={{ margin: 0, paddingLeft: 18, listStyle: 'decimal' }}>{stepKeys.map(k => <li key={k}>{t(k)}</li>)}</ol>
+      {extraKey && <div style={{ marginTop: 8, color: 'var(--text-tertiary)' }}>{t(extraKey)}</div>}
+    </div>
+  );
+  const mono = { ...inputStyle, fontFamily: 'JetBrains Mono, monospace', fontSize: 12 };
+  const message = (provider) => messages[provider] && (
+    <div role={messages[provider].error ? 'alert' : 'status'} style={{
+      padding: '9px 12px', borderRadius: 8, margin: '12px 0 0', fontSize: 13,
+      background: messages[provider].error ? 'rgba(248,113,113,0.1)' : 'rgba(74,222,128,0.1)',
+      border: `1px solid ${messages[provider].error ? 'rgba(248,113,113,0.3)' : 'rgba(74,222,128,0.2)'}`,
+      color: messages[provider].error ? 'var(--red)' : 'var(--green)',
+    }}>{messages[provider].text}</div>
+  );
+  const BUTTON_KEYS = {
+    microsoft: { save: 'admin.integrations.microsoft.save', remove: 'admin.integrations.microsoft.remove' },
+    google: { save: 'admin.integrations.google.save', remove: 'admin.integrations.google.remove' },
+  };
+  const buttons = (provider, form, required, configured) => (
+    <div style={{ display: 'flex', gap: 8, marginTop: 4, flexWrap: 'wrap' }}>
+      <button type="button" onClick={() => save(provider, form, required)} disabled={saving === provider} style={{
+        padding: '8px 16px', background: 'var(--accent)', border: 'none', borderRadius: 8, color: 'var(--accent-text)',
+        cursor: saving === provider ? 'not-allowed' : 'pointer', fontSize: 13, fontWeight: 500, opacity: saving === provider ? 0.7 : 1,
+      }}>{saving === provider ? t('common.saving') : t(BUTTON_KEYS[provider].save)}</button>
+      {configured && (
+        <button type="button" onClick={() => remove(provider)} style={{
+          padding: '8px 14px', background: 'transparent', border: '1px solid var(--border)', borderRadius: 8,
+          color: 'var(--text-secondary)', cursor: 'pointer', fontSize: 13,
+        }}>{t(BUTTON_KEYS[provider].remove)}</button>
       )}
+    </div>
+  );
+
+  const personalLabel = ms.personalVia === 'own' ? t('mailSignIn.ms.statusOwn')
+    : ms.personalVia === 'shared' ? t('mailSignIn.ms.statusShared') : t('mailSignIn.ms.statusOff');
+
+  return (
+    <div className="mf-signin-form">
+      <div style={{ fontSize: 15, fontWeight: 600, color: 'var(--text-primary)', marginBottom: 4 }}>{t('mailSignIn.title')}</div>
+      <div style={{ fontSize: 13, color: 'var(--text-tertiary)', marginBottom: 20, lineHeight: 1.5 }}>{t('mailSignIn.description')}</div>
+      {loading && <div style={{ color: 'var(--text-tertiary)', fontSize: 13 }}>{t('admin.integrations.loading')}</div>}
+      {!loading && (<>
+        <div style={card} data-card="microsoft">
+          <div style={header}>
+            <svg width="20" height="20" viewBox="0 0 21 21" fill="none" aria-hidden="true">
+              <rect x="1" y="1" width="9" height="9" fill="#f25022"/><rect x="11" y="1" width="9" height="9" fill="#7fba00"/>
+              <rect x="1" y="11" width="9" height="9" fill="#00a4ef"/><rect x="11" y="11" width="9" height="9" fill="#ffb900"/>
+            </svg>
+            <div>
+              <div style={{ fontSize: 14, fontWeight: 600, color: 'var(--text-primary)' }}>{t('mailSignIn.ms.title')}</div>
+              <div style={{ fontSize: 12, color: 'var(--text-tertiary)', marginTop: 2 }}>{t('mailSignIn.ms.description')}</div>
+            </div>
+          </div>
+
+          <div style={section} data-section="personal">
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap', marginBottom: 10 }}>
+              <div style={sectionTitle}>{t('mailSignIn.ms.personalTitle')}</div>
+              {pill(!!ms.personalVia, personalLabel)}
+            </div>
+            {ms.builtinAppShipped && (
+              <ToggleRow label={t('mailSignIn.ms.sharedSwitch')} desc={t('mailSignIn.ms.sharedSwitchDesc')}
+                checked={!!ms.builtinApp} onChange={toggleShared} />
+            )}
+            {ms.personalVia === 'own' && (
+              <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginTop: 10, lineHeight: 1.5 }}>{t('mailSignIn.ms.ownHandlesPersonal')}</div>
+            )}
+          </div>
+
+          <div style={section} data-section="work">
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
+              <div style={sectionTitle}>{t('mailSignIn.ms.workTitle')}</div>
+              {pill(!!ms.workAccounts, ms.workAccounts ? t('mailSignIn.ms.statusOwn') : t('mailSignIn.ms.workOff'))}
+            </div>
+            {disclosure(msSetupOpen, setMsSetupOpen, t('mailSignIn.ms.setupToggle'))}
+            {msSetupOpen && (
+              <div>
+                {guide('admin.integrations.microsoft.setupTitle', ['admin.integrations.microsoft.step1', 'admin.integrations.microsoft.step2', 'admin.integrations.microsoft.step3', 'admin.integrations.microsoft.step4', 'admin.integrations.microsoft.step5', 'admin.integrations.microsoft.step6'])}
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: 12 }}>
+                  <Field label={t('admin.integrations.microsoft.clientId')} required>
+                    <input value={msForm.clientId} onChange={e => setMsForm(f => ({ ...f, clientId: e.target.value }))}
+                      placeholder={t('admin.integrations.microsoft.clientIdPh')} style={mono} />
+                  </Field>
+                  <Field label={t('admin.integrations.microsoft.tenantId')} required>
+                    <input value={msForm.tenantId} onChange={e => setMsForm(f => ({ ...f, tenantId: e.target.value }))}
+                      placeholder={t('admin.integrations.microsoft.tenantIdPh')} style={mono} />
+                    <div style={{ fontSize: 11, color: 'var(--text-tertiary)', marginTop: 5 }}>{t('admin.integrations.microsoft.tenantIdNote')}</div>
+                  </Field>
+                </div>
+                <Field label={t('admin.integrations.microsoft.clientSecret')}>
+                  <input type="password" autoComplete="new-password" value={msForm.clientSecret}
+                    onChange={e => setMsForm(f => ({ ...f, clientSecret: e.target.value }))}
+                    placeholder={t('admin.integrations.microsoft.clientSecretPh')} style={inputStyle} />
+                </Field>
+                <Field label={t('admin.integrations.microsoft.redirectUri')}>
+                  <input value={msForm.redirectUri} onChange={e => setMsForm(f => ({ ...f, redirectUri: e.target.value }))}
+                    placeholder={msRedirect} style={inputStyle} />
+                  <div style={{ fontSize: 11, color: 'var(--text-tertiary)', marginTop: 5 }}>{t('admin.integrations.microsoft.redirectUriNote', { uri: msRedirect })}</div>
+                </Field>
+                {buttons('microsoft', msForm, ['clientId', 'tenantId'], !!configs.microsoft?.clientId)}
+              </div>
+            )}
+            {message('microsoft')}
+          </div>
+        </div>
+
+        <div style={card} data-card="google">
+          <div style={header}>
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#ea4335" strokeWidth="2" aria-hidden="true">
+              <rect x="2" y="4" width="20" height="16" rx="2"/><polyline points="2 7 12 14 22 7"/>
+            </svg>
+            <div style={{ flex: 1 }}>
+              <div style={{ fontSize: 14, fontWeight: 600, color: 'var(--text-primary)' }}>{t('admin.integrations.google.title')}</div>
+              <div style={{ fontSize: 12, color: 'var(--text-tertiary)', marginTop: 2 }}>{t('admin.integrations.google.description')}</div>
+            </div>
+            {pill(googleConfigured, googleConfigured ? t('admin.integrations.google.configured') : t('admin.integrations.google.notConfigured'))}
+          </div>
+          <div style={section}>
+            {disclosure(googleSetupOpen, setGoogleSetupOpen, t('mailSignIn.google.setupToggle'))}
+            {googleSetupOpen && (
+              <div>
+                {guide('admin.integrations.google.setupTitle', ['admin.integrations.google.step1', 'admin.integrations.google.step2', 'admin.integrations.google.step3', 'admin.integrations.google.step4'], 'admin.integrations.google.scopeNote')}
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: 12 }}>
+                  <Field label={t('admin.integrations.google.clientId')} required>
+                    <input value={googleForm.clientId} onChange={e => setGoogleForm(f => ({ ...f, clientId: e.target.value }))}
+                      placeholder={t('admin.integrations.google.clientIdPh')} style={mono} />
+                  </Field>
+                  <Field label={t('admin.integrations.google.clientSecret')} required>
+                    <input type="password" autoComplete="new-password" value={googleForm.clientSecret}
+                      onChange={e => setGoogleForm(f => ({ ...f, clientSecret: e.target.value }))}
+                      placeholder={t('admin.integrations.google.clientSecretPh')} style={mono} />
+                  </Field>
+                </div>
+                <Field label={t('admin.integrations.google.redirectUri')} required={googleRequired.includes('redirectUri')}>
+                  <input value={googleForm.redirectUri} onChange={e => setGoogleForm(f => ({ ...f, redirectUri: e.target.value }))}
+                    placeholder={googleRedirect} style={mono} />
+                  <div style={{ fontSize: 11, color: 'var(--text-tertiary)', marginTop: 5 }}>{t('admin.integrations.google.redirectUriNote', { uri: googleRedirect })}</div>
+                </Field>
+                {buttons('google', googleForm, googleRequired, !!configs.google?.clientId)}
+              </div>
+            )}
+            {message('google')}
+          </div>
+        </div>
+      </>)}
     </div>
   );
 }
@@ -3573,7 +3231,7 @@ const emptyProvider = {
   name: '', slug: '', issuer_url: '', client_id: '', client_secret: '',
   scopes: 'openid email profile', provisioning_mode: 'login_existing_only',
   allowed_domains: '', enabled: true, require_email_verified: true, allow_insecure: false,
-  admin_group_claim: '', admin_group_value: '', rp_initiated_logout: false,
+  admin_group_claim: '', admin_group_value: '', rp_initiated_logout: false, idp_enforces_mfa: false,
   login_match_claim: 'email',
 };
 
@@ -3598,13 +3256,17 @@ function SSOTab() {
   const [internalAuthSaving, setInternalAuthSaving] = useState(false);
   const [internalAuthError, setInternalAuthError] = useState('');
   const [loadError, setLoadError] = useState('');
+  // APP_URL as the backend sees it: every callback it sends to a provider starts with it (#893).
+  const [redirectBase, setRedirectBase] = useState(null);
+  const callbackBase = redirectBase || window.location.origin;
+  const callbackUri = (slug) => `${callbackBase}/auth/oidc/${slug}/callback`;
 
   useEffect(() => {
     // A failed load must never render as an empty list. Reporting only to console.error
     // made a broken fetch indistinguishable from "no providers configured", which can
     // hide a live SSO provider from the admin who believes it is gone.
     const fetchProviders = api.admin.oidc.getProviders()
-      .then(d => setProviders(d.providers))
+      .then(d => { setProviders(d.providers); setRedirectBase(d.redirectBase || null); })
       .catch(err => setLoadError(err.message));
     const fetchSettings = api.admin.getSettings()
       .then(d => setInternalAuthDisabled(d.settings.internal_auth_disabled === 'true'))
@@ -3680,6 +3342,7 @@ function SSOTab() {
         admin_group_claim: form.admin_group_claim.trim() || null,
         admin_group_value: form.admin_group_value.trim() || null,
         rp_initiated_logout: !!form.rp_initiated_logout,
+        idp_enforces_mfa: !!form.idp_enforces_mfa,
         login_match_claim: (form.login_match_claim || '').trim() || 'email',
         ...(form.client_secret && form.client_secret !== '••••••••' ? { client_secret: form.client_secret } : {}),
       };
@@ -3712,7 +3375,7 @@ function SSOTab() {
   };
 
   const copyRedirectUri = async (slug, id) => {
-    const uri = `${window.location.origin}/auth/oidc/${slug}/callback`;
+    const uri = callbackUri(slug);
     const { ok } = await copyToClipboard(uri);
     setCopiedId(ok ? id : null);
     setUriCopyFailedId(ok ? null : id);
@@ -3788,6 +3451,14 @@ function SSOTab() {
         }}>{t('common.error', { message: loadError })}</div>
       )}
 
+      {!loadError && redirectBase && originOf(redirectBase) !== window.location.origin && (
+        <div data-testid="sso-app-url-mismatch" style={{
+          padding: '10px 14px', marginBottom: 16, borderRadius: 8,
+          background: 'var(--bg-tertiary)', border: '1px solid var(--border)',
+          color: 'var(--text-secondary)', fontSize: 12, lineHeight: 1.5,
+        }}>{t('admin.sso.appUrlMismatch', { appUrl: redirectBase, here: window.location.origin })}</div>
+      )}
+
       {!loadError && providers.length === 0 && !editing && (
         <div style={{
           padding: '24px', borderRadius: 8, border: '1px dashed var(--border)',
@@ -3821,7 +3492,7 @@ function SSOTab() {
                 <div style={{ marginTop: 6, display: 'flex', alignItems: 'center', gap: 6 }}>
                   <span style={{ fontSize: 11, color: 'var(--text-tertiary)', flexShrink: 0 }}>{t('admin.integrations.microsoft.redirectUri')}:</span>
                   <span style={{ fontSize: 11, fontFamily: 'monospace', color: 'var(--text-secondary)', flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                    {`${window.location.origin}/auth/oidc/${p.slug}/callback`}
+                    {callbackUri(p.slug)}
                   </span>
                   <button
                     onClick={() => copyRedirectUri(p.slug, p.id)}
@@ -3943,7 +3614,7 @@ function SSOTab() {
               style={inputStyle}
             />
             <div style={{ fontSize: 11, color: 'var(--text-tertiary)', marginTop: 4 }}>
-              {t('admin.sso.slugRedirectUri', { uri: `${window.location.origin}/auth/oidc/${form.slug || '<slug>'}/callback` })}
+              {t('admin.sso.slugRedirectUri', { uri: callbackUri(form.slug || '<slug>') })}
             </div>
           </Field>
 
@@ -4104,6 +3775,30 @@ function SSOTab() {
             </div>
           </div>
 
+          <div style={{ display: 'flex', alignItems: 'flex-start', gap: 10, marginBottom: 16 }}>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={!!form.idp_enforces_mfa}
+              aria-label={t('admin.sso.idpEnforcesMfa')}
+              onClick={() => setForm(f => ({ ...f, idp_enforces_mfa: !f.idp_enforces_mfa }))}
+              style={{
+                width: 36, height: 20, borderRadius: 10, border: 'none', cursor: 'pointer', padding: 0,
+                background: form.idp_enforces_mfa ? 'var(--accent)' : TOGGLE_OFF_BACKGROUND,
+                position: 'relative', transition: 'background 0.2s', flexShrink: 0, marginTop: 1,
+              }}
+            >
+              <span style={{
+                position: 'absolute', top: 2, left: form.idp_enforces_mfa ? 18 : 2, width: 16, height: 16,
+                borderRadius: '50%', background: 'white', transition: 'left 0.2s',
+              }} />
+            </button>
+            <div>
+              <div style={{ fontSize: 13, color: 'var(--text-secondary)' }}>{t('admin.sso.idpEnforcesMfa')}</div>
+              <div style={{ fontSize: 11, color: 'var(--text-tertiary)', marginTop: 2 }}>{t('admin.sso.idpEnforcesMfaDesc')}</div>
+            </div>
+          </div>
+
           {error && (
             <div style={{
               marginBottom: 14, padding: '9px 12px', borderRadius: 7,
@@ -4213,9 +3908,10 @@ function AISection() {
     });
 
     Promise.all([
-      api.ai.getConfig().then(({ config: cfg }) => {
+      api.ai.getConfig().then(({ config: cfg, newUsersEnabled }) => {
         if (!active) return;
-        const normalized = normalizeAiForm(cfg || {});
+        // "Allow AI for new users" is kept when no provider is configured, so it comes on its own.
+        const normalized = normalizeAiForm({ ...(cfg || {}), newUsersEnabled });
         setConfig(cfg);
         formRef.current = normalized;
         setForm(normalized);
@@ -4319,20 +4015,85 @@ function AISection() {
     </div>
   );
 
+  // Extra request headers for a gateway in front of the provider (#746).
+  const setExtraHeaders = update => setForm(f => ({
+    ...f, apiKeyConfig: { ...f.apiKeyConfig, extraHeaders: update(f.apiKeyConfig.extraHeaders) },
+  }));
+  const updateExtraHeader = (index, change) => setExtraHeaders(list => list.map((header, i) => (i === index ? change(header) : header)));
+  const headerInputStyle = { flex: '1 1 0', minWidth: 0, background: 'var(--bg-tertiary)', border: '1px solid var(--border)', borderRadius: 6, padding: '7px 10px', color: 'var(--text-primary)', fontSize: 13 };
+  const extraHeadersSection = (
+    <div style={{ marginBottom: 14 }}>
+      <div id="ai-extra-headers-label" style={{ fontSize: 12, color: 'var(--text-secondary)', marginBottom: 3 }}>{t('admin.ai.extraHeaders')}</div>
+      <div id="ai-extra-headers-help" style={{ fontSize: 11, color: 'var(--text-tertiary)', marginBottom: 8, lineHeight: 1.4 }}>{t('admin.ai.extraHeadersHelp')}</div>
+      {form.apiKeyConfig.extraHeaders.map((header, index) => (
+        <div
+          key={index}
+          role="group"
+          aria-labelledby="ai-extra-headers-label"
+          style={{ display: 'flex', gap: 8, alignItems: 'center', marginBottom: 8 }}
+        >
+          <input
+            type="text"
+            value={header.name}
+            onChange={e => updateExtraHeader(index, h => renameExtraHeader(h, e.target.value))}
+            placeholder={t('admin.ai.headerNamePh')}
+            aria-label={t('admin.ai.headerName')}
+            autoComplete="off"
+            spellCheck={false}
+            style={headerInputStyle}
+          />
+          <input
+            type="password"
+            value={header.value}
+            onChange={e => updateExtraHeader(index, h => editExtraHeaderValue(h, e.target.value))}
+            placeholder={t('admin.ai.headerValue')}
+            aria-label={t('admin.ai.headerValueFor', { name: header.name.trim() || t('admin.ai.headerName') })}
+            aria-describedby="ai-extra-headers-help"
+            autoComplete="new-password"
+            style={headerInputStyle}
+          />
+          <button
+            type="button"
+            onClick={() => setExtraHeaders(list => list.filter((_, i) => i !== index))}
+            aria-label={t('admin.ai.removeHeader', { name: header.name.trim() || t('admin.ai.headerName') })}
+            title={t('admin.ai.removeHeader', { name: header.name.trim() || t('admin.ai.headerName') })}
+            style={{ flexShrink: 0, alignSelf: 'stretch', width: 34, background: 'none', border: '1px solid var(--border)', borderRadius: 6, color: 'var(--text-secondary)', cursor: 'pointer', fontSize: 16, lineHeight: 1 }}
+          >
+            ×
+          </button>
+        </div>
+      ))}
+      {form.apiKeyConfig.extraHeaders.length < MAX_EXTRA_HEADERS && (
+        <button
+          type="button"
+          onClick={() => setExtraHeaders(list => [...list, { name: '', value: '', storedName: '' }])}
+          style={{ fontSize: 12, padding: '5px 10px', background: 'none', border: '1px dashed var(--border)', borderRadius: 6, color: 'var(--text-secondary)', cursor: 'pointer' }}
+        >
+          {t('admin.ai.addHeader')}
+        </button>
+      )}
+    </div>
+  );
+
+  // A switch inside its label, so the text toggles it too and a screen reader reads its state.
   const toggle = (label, checked, onChange) => (
     <label style={{ display: 'flex', alignItems: 'center', gap: 10, cursor: 'pointer', marginBottom: 10 }}>
-      <div
+      <button
+        type="button"
+        role="switch"
+        aria-checked={checked}
         onClick={onChange}
         style={{
           width: 36, height: 20, borderRadius: 10, position: 'relative', cursor: 'pointer', flexShrink: 0,
+          padding: 0, border: 'none',
           background: checked ? 'var(--accent)' : 'var(--border)', transition: 'background 0.2s',
         }}
       >
-        <div style={{
+        <span style={{
           position: 'absolute', top: 2, left: checked ? 18 : 2, width: 16, height: 16,
           borderRadius: '50%', background: '#fff', transition: 'left 0.2s',
         }} />
-      </div>
+      </button>
       <span style={{ fontSize: 13, color: 'var(--text-primary)' }}>{label}</span>
     </label>
   );
@@ -4417,6 +4178,7 @@ function AISection() {
             {field(t('admin.ai.baseUrl'), form.apiKeyConfig.baseUrl, value => setForm(f => ({ ...f, apiKeyConfig: { ...f.apiKeyConfig, baseUrl: value } })), 'text', t('admin.ai.baseUrlPh'))}
             {field(t('admin.ai.apiKey'), form.apiKeyConfig.apiKey, value => setForm(f => ({ ...f, apiKeyConfig: { ...f.apiKeyConfig, apiKey: value } })), 'password', t('admin.ai.apiKeyPh'))}
             {field(t('admin.ai.model'), form.apiKeyConfig.model, value => setForm(f => ({ ...f, apiKeyConfig: { ...f.apiKeyConfig, model: value } })), 'text', t('admin.ai.modelPh'))}
+            {extraHeadersSection}
             {config?.provider === AI_PROVIDER_API_KEY && (
               <button type="button" onClick={handleTest} disabled={testing} style={{ fontSize: 12, padding: '6px 12px', marginBottom: 14, background: 'var(--bg-secondary)', border: '1px solid var(--border)', borderRadius: 6, color: 'var(--text-primary)', cursor: testing ? 'default' : 'pointer', opacity: testing ? 0.6 : 1 }}>
                 {testing ? t('admin.ai.testing') : t('admin.ai.test')}
@@ -4484,7 +4246,7 @@ function AISection() {
                       {cancelling ? t('admin.ai.cancelling') : t('common.cancel')}
                     </button>
                   </div>
-                  <div style={{ fontSize: 11, color: 'var(--text-tertiary)', marginTop: 8 }}>{t('admin.ai.deviceExpires', { time: new Date(pendingDevice.expiresAt).toLocaleTimeString() })}</div>
+                  <div style={{ fontSize: 11, color: 'var(--text-tertiary)', marginTop: 8 }}>{t('admin.ai.deviceExpires', { time: formatTime(pendingDevice.expiresAt) })}</div>
                 </div>
               )}
             </div>
@@ -4496,6 +4258,9 @@ function AISection() {
             <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginBottom: 8 }}>{t('admin.ai.features')}</div>
             {toggle(t('admin.ai.featureCompose'), form.features.compose, () => setForm(f => ({ ...f, features: { ...f.features, compose: !f.features.compose } })))}
             {toggle(t('admin.ai.featureSummarize'), form.features.summarize, () => setForm(f => ({ ...f, features: { ...f.features, summarize: !f.features.summarize } })))}
+            <div style={{ fontSize: 12, color: 'var(--text-secondary)', margin: '16px 0 8px' }}>{t('admin.ai.access')}</div>
+            {toggle(t('admin.ai.newUsersEnabled'), form.newUsersEnabled, () => setForm(f => ({ ...f, newUsersEnabled: !f.newUsersEnabled })))}
+            <div style={{ fontSize: 11, color: 'var(--text-tertiary)', marginTop: -4, lineHeight: 1.4 }}>{t('admin.ai.newUsersEnabledHint')}</div>
           </div>
         )}
 
@@ -4851,6 +4616,8 @@ function CategoriesSection({ initialSubTab }) {
         </>
       )}
 
+      <TagsSettings />
+
       {/* Plugins that contribute settings under the Categories tab (currently GTD). Rendered only
           while the plugin is activated; core knows nothing plugin-specific here. */}
       <PluginSlot name="settings-categories" ctx={{ initialSubTab }} />
@@ -5102,9 +4869,83 @@ function UsersTab() {
   );
 }
 
+// An admin adds a user with a username and password, for someone they set up themselves rather than
+// invite (#816). The new user is not an admin and can change the password in Settings > Security.
+function AddUserSection({ onAdded }) {
+  const { t } = useTranslation();
+  const [username, setUsername] = useState('');
+  const [password, setPassword] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [msg, setMsg] = useState(null); // { type: 'ok'|'error', text }
+  const ready = username.trim() && password.length >= 8;
+
+  const add = async (e) => {
+    e.preventDefault();
+    if (!ready || saving) return;
+    setSaving(true);
+    setMsg(null);
+    try {
+      const { user } = await api.admin.createUser(username, password);
+      setUsername('');
+      setPassword('');
+      setMsg({ type: 'ok', text: t('admin.users.addUserDone', { username: user.username }) });
+      onAdded?.();
+    } catch (err) {
+      setMsg({ type: 'error', text: err.status === 409 && err.code !== 'password_sign_in_off'
+        ? t('admin.users.usernameTaken') : err.message });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <form onSubmit={add} data-testid="add-user" style={{ marginBottom: 20 }}>
+      <div style={{ fontSize: 14, fontWeight: 600, color: 'var(--text-primary)', marginBottom: 4 }}>
+        {t('admin.users.addUserTitle')}
+      </div>
+      <div style={{ fontSize: 13, color: 'var(--text-tertiary)', marginBottom: 12 }}>
+        {t('admin.users.addUserDescription')}
+      </div>
+      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 8 }}>
+        <input
+          id="add-user-username" aria-label={t('admin.users.addUserUsername')} autoComplete="off"
+          value={username} onChange={e => setUsername(e.target.value)}
+          placeholder={t('admin.users.addUserUsername')}
+          style={{ ...inputStyle, flex: '1 1 160px', minWidth: 0 }}
+          onFocus={e => e.target.style.borderColor = 'var(--accent)'}
+          onBlur={e => e.target.style.borderColor = 'var(--border)'}
+        />
+        <input
+          id="add-user-password" type="password" aria-label={t('admin.users.addUserPassword')} autoComplete="new-password"
+          value={password} onChange={e => setPassword(e.target.value)}
+          placeholder={t('admin.users.addUserPassword')}
+          style={{ ...inputStyle, flex: '1 1 160px', minWidth: 0 }}
+          onFocus={e => e.target.style.borderColor = 'var(--accent)'}
+          onBlur={e => e.target.style.borderColor = 'var(--border)'}
+        />
+        <button
+          type="submit" disabled={!ready || saving}
+          style={{
+            padding: '9px 16px', background: 'var(--accent)', border: 'none', borderRadius: 7,
+            color: 'var(--accent-text)', fontSize: 13, fontWeight: 500, flexShrink: 0,
+            cursor: !ready || saving ? 'not-allowed' : 'pointer', opacity: !ready || saving ? 0.6 : 1,
+          }}
+        >
+          {saving ? t('admin.users.addUserSaving') : t('admin.users.addUserButton')}
+        </button>
+      </div>
+      {msg && (
+        <div role={msg.type === 'error' ? 'alert' : 'status'} style={{ fontSize: 12, color: msg.type === 'error' ? 'var(--red)' : '#22c55e' }}>
+          {msg.text}
+        </div>
+      )}
+    </form>
+  );
+}
+
 function UsersAndInvitesPanel() {
   const { t, i18n } = useTranslation();
-  const { user: currentUser } = useStore();
+  const { user: currentUser, addNotification } = useStore();
   const [users, setUsers] = useState([]);
   const [editingUser, setEditingUser] = useState(null);
   const [userTotal, setUserTotal] = useState(0);
@@ -5165,6 +5006,18 @@ function UsersAndInvitesPanel() {
     const newVal = !u.isAdmin;
     await api.admin.updateUser(u.id, { isAdmin: newVal });
     setUsers(us => us.map(x => x.id === u.id ? { ...x, isAdmin: newVal } : x));
+  };
+
+  // Per-user AI access (#644). The server reads it on every AI request, so it applies at once.
+  const handleToggleAi = async (u) => {
+    const newVal = u.aiEnabled === false;
+    try {
+      await api.admin.updateUser(u.id, { aiEnabled: newVal });
+    } catch (err) {
+      addNotification({ type: 'error', title: t('admin.users.aiToggleFailed', { username: u.username }), body: err.message });
+      return;
+    }
+    setUsers(us => us.map(x => x.id === u.id ? { ...x, aiEnabled: newVal } : x));
   };
 
   const handleDeleteUser = (u) => {
@@ -5254,7 +5107,10 @@ function UsersAndInvitesPanel() {
       <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginBottom: 28 }}>
         {users.map(u => (
           <div key={u.id} style={{
-            display: 'flex', alignItems: 'center', gap: 10,
+            // On a phone the actions wrap below the name rather than squeezing it to nothing. The
+            // name column's 120px basis still fits the widest row (switch, edit, admin, 2FA,
+            // delete) on one line at the desktop settings width.
+            display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 10,
             padding: '10px 12px', borderRadius: 8,
             background: 'var(--bg-tertiary)', border: '1px solid var(--border-subtle)',
           }}>
@@ -5270,9 +5126,9 @@ function UsersAndInvitesPanel() {
                 : u.username[0].toUpperCase()}
             </div>
 
-            <div style={{ flex: 1, minWidth: 0 }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                <span style={{ fontSize: 13, fontWeight: 500, color: 'var(--text-primary)' }}>
+            <div style={{ flex: '1 1 120px', minWidth: 0 }}>
+              <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
+                <span style={{ fontSize: 13, fontWeight: 500, color: 'var(--text-primary)', minWidth: 0, overflowWrap: 'anywhere' }}>
                   {u.username}
                 </span>
                 {u.isAdmin && (
@@ -5290,11 +5146,11 @@ function UsersAndInvitesPanel() {
                 )}
               </div>
               <div style={{ fontSize: 11, color: 'var(--text-tertiary)', marginTop: 1 }}>
-                {t('admin.users.joined', { date: new Date(u.created_at).toLocaleDateString() })}
+                {t('admin.users.joined', { date: formatDay(u.created_at) })}
               </div>
               {/* Last request, not last login: sessions roll, so a daily user rarely logs in. */}
               <div
-                title={u.lastSeenAt ? new Date(u.lastSeenAt).toLocaleString() : undefined}
+                title={u.lastSeenAt ? formatDateTime(u.lastSeenAt) : undefined}
                 style={{
                   fontSize: 11, marginTop: 1,
                   color: u.lastSeenAt && daysSince(u.lastSeenAt) > 90 ? 'var(--amber)' : 'var(--text-tertiary)',
@@ -5306,45 +5162,74 @@ function UsersAndInvitesPanel() {
               </div>
             </div>
 
-            <IconBtn onClick={() => setEditingUser(u)} title={t('admin.users.edit')}>
-              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                <path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 013 3L7 19l-4 1 1-4L16.5 3.5z"/>
-              </svg>
-            </IconBtn>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginLeft: 'auto', flexShrink: 0 }}>
+              {/* Shown for every user, the admin included: AI may run on the admin's own subscription. */}
+              <button
+                type="button"
+                role="switch"
+                aria-checked={u.aiEnabled !== false}
+                aria-label={t('admin.users.aiAccessLabel', { username: u.username })}
+                onClick={() => handleToggleAi(u)}
+                title={u.aiEnabled !== false ? t('admin.users.aiOnHint') : t('admin.users.aiOffHint')}
+                style={{
+                  display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0,
+                  padding: '5px 8px', borderRadius: 6, fontSize: 11, fontWeight: 500,
+                  border: '1px solid var(--border)', background: 'transparent',
+                  color: u.aiEnabled !== false ? 'var(--text-secondary)' : 'var(--text-tertiary)', cursor: 'pointer',
+                }}
+              >
+                <span aria-hidden="true" style={{
+                  width: 24, height: 14, borderRadius: 7, position: 'relative', flexShrink: 0,
+                  background: u.aiEnabled !== false ? 'var(--accent)' : 'var(--border)', transition: 'background 0.2s',
+                }}>
+                  <span style={{
+                    position: 'absolute', top: 2, left: u.aiEnabled !== false ? 12 : 2, width: 10, height: 10,
+                    borderRadius: '50%', background: '#fff', transition: 'left 0.2s',
+                  }} />
+                </span>
+                {u.aiEnabled !== false ? t('admin.users.aiOn') : t('admin.users.aiOff')}
+              </button>
 
-            {u.id !== currentUser?.id && (
-              <div style={{ display: 'flex', gap: 5, flexShrink: 0 }}>
-                <button
-                  onClick={() => handleToggleAdmin(u)}
-                  title={u.isAdmin ? t('admin.users.removeAdmin') : t('admin.users.makeAdmin')}
-                  style={{
-                    padding: '5px 10px', borderRadius: 6, fontSize: 11, fontWeight: 500,
-                    border: '1px solid var(--border)',
-                    background: u.isAdmin ? 'var(--bg-elevated)' : 'transparent',
-                    color: u.isAdmin ? 'var(--text-secondary)' : 'var(--accent)',
-                    cursor: 'pointer', transition: 'all 0.1s',
-                  }}
-                  onMouseEnter={e => e.currentTarget.style.borderColor = 'var(--accent)'}
-                  onMouseLeave={e => e.currentTarget.style.borderColor = 'var(--border)'}
-                >
-                  {u.isAdmin ? t('admin.users.removeAdmin') : t('admin.users.makeAdmin')}
-                </button>
-                {u.totpEnabled && (
-                  <IconBtn onClick={() => handleDisableTotp(u)} title={t('admin.users.disable2fa')}>
+              <IconBtn onClick={() => setEditingUser(u)} title={t('admin.users.edit')}>
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                  <path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 013 3L7 19l-4 1 1-4L16.5 3.5z"/>
+                </svg>
+              </IconBtn>
+
+              {u.id !== currentUser?.id && (
+                <div style={{ display: 'flex', gap: 5, flexShrink: 0 }}>
+                  <button
+                    onClick={() => handleToggleAdmin(u)}
+                    title={u.isAdmin ? t('admin.users.removeAdmin') : t('admin.users.makeAdmin')}
+                    style={{
+                      padding: '5px 10px', borderRadius: 6, fontSize: 11, fontWeight: 500,
+                      border: '1px solid var(--border)',
+                      background: u.isAdmin ? 'var(--bg-elevated)' : 'transparent',
+                      color: u.isAdmin ? 'var(--text-secondary)' : 'var(--accent)',
+                      cursor: 'pointer', transition: 'all 0.1s',
+                    }}
+                    onMouseEnter={e => e.currentTarget.style.borderColor = 'var(--accent)'}
+                    onMouseLeave={e => e.currentTarget.style.borderColor = 'var(--border)'}
+                  >
+                    {u.isAdmin ? t('admin.users.removeAdmin') : t('admin.users.makeAdmin')}
+                  </button>
+                  {u.totpEnabled && (
+                    <IconBtn onClick={() => handleDisableTotp(u)} title={t('admin.users.disable2fa')}>
+                      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                        <rect x="5" y="11" width="14" height="11" rx="2" ry="2"/>
+                        <path d="M11 15v2M8 11V7a4 4 0 018 0v4"/>
+                      </svg>
+                    </IconBtn>
+                  )}
+                  <IconBtn onClick={() => handleDeleteUser(u)} title={t('admin.users.deleteUser')} danger>
                     <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                      <rect x="5" y="11" width="14" height="11" rx="2" ry="2"/>
-                      <path d="M11 15v2M8 11V7a4 4 0 018 0v4"/>
+                      <polyline points="3 6 5 6 21 6"/>
+                      <path d="M19 6v14a2 2 0 01-2 2H7a2 2 0 01-2-2V6m3 0V4a1 1 0 011-1h4a1 1 0 011 1v2"/>
                     </svg>
                   </IconBtn>
-                )}
-                <IconBtn onClick={() => handleDeleteUser(u)} title={t('admin.users.deleteUser')} danger>
-                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                    <polyline points="3 6 5 6 21 6"/>
-                    <path d="M19 6v14a2 2 0 01-2 2H7a2 2 0 01-2-2V6m3 0V4a1 1 0 011-1h4a1 1 0 011 1v2"/>
-                  </svg>
-                </IconBtn>
-              </div>
-            )}
+                </div>
+              )}
+            </div>
           </div>
         ))}
         {users.length < userTotal && (
@@ -5404,6 +5289,12 @@ function UsersAndInvitesPanel() {
           }} />
         </button>
       </div>
+
+      {/* ── Add a user directly (#816) ── */}
+      <div style={{ height: 1, background: 'var(--border-subtle)', marginBottom: 20 }} />
+      <AddUserSection onAdded={() => {
+        api.admin.getUsers({ limit: 100, offset: 0 }).then(d => { setUsers(d.users); setUserTotal(d.total); }).catch(() => {});
+      }} />
 
       {/* ── Invite ── */}
       <div style={{ height: 1, background: 'var(--border-subtle)', marginBottom: 20 }} />
@@ -5495,7 +5386,7 @@ function UsersAndInvitesPanel() {
                       {inv.email}
                     </div>
                     <div style={{ fontSize: 11, color: 'var(--text-tertiary)', marginTop: 1 }}>
-                      {t('admin.users.inviteExpires', { date: new Date(inv.expires_at).toLocaleDateString() })}
+                      {t('admin.users.inviteExpires', { date: formatDay(inv.expires_at) })}
                     </div>
                   </div>
                   <button
@@ -5545,8 +5436,8 @@ function UsersAndInvitesPanel() {
                   </div>
                   <div style={{ fontSize: 11, color: 'var(--text-tertiary)', marginTop: 1 }}>
                     {inv.used_at
-                      ? t('admin.users.inviteUsedBy', { username: inv.used_by_username || 'unknown', date: new Date(inv.used_at).toLocaleDateString() })
-                      : t('admin.users.inviteExpired', { date: new Date(inv.expires_at).toLocaleDateString() })}
+                      ? t('admin.users.inviteUsedBy', { username: inv.used_by_username || 'unknown', date: formatDay(inv.used_at) })
+                      : t('admin.users.inviteExpired', { date: formatDay(inv.expires_at) })}
                   </div>
                 </div>
                 <IconBtn onClick={() => handleRevokeInvite(inv.id)} title={t('admin.users.inviteDelete')} danger>
@@ -5597,10 +5488,20 @@ function UsersAndInvitesPanel() {
 }
 
 // ─── Push Notifications Section (inside NotificationsTab) ─────────────────────
+// Why Enable failed (utils/pushFailure.js kinds), each with what to do about it.
+const PUSH_FAILURE_KEYS = {
+  permission: 'admin.push.failed.permission',
+  brave:      'admin.push.failed.brave',
+  timeout:    'admin.push.failed.timeout',
+  service:    'admin.push.failed.service',
+  server:     'admin.push.failed.server',
+  other:      'admin.push.failed.other',
+};
+
 function PushNotificationsSection() {
   const { t } = useTranslation();
   const {
-    supported, permission, subscribed, serverConfigured, loading,
+    supported, permission, subscribed, serverConfigured, loading, error,
     subscribe, unsubscribe,
   } = usePushNotifications();
 
@@ -5718,6 +5619,18 @@ function PushNotificationsSection() {
                   : t('admin.push.enable')}
             </button>
           )}
+        </div>
+      )}
+
+      {/* Why the last Enable failed */}
+      {error && !subscribed && !loading && (
+        <div role="alert" data-testid="push-error" style={{
+          marginTop: 12, padding: '12px 16px', borderRadius: 8,
+          background: 'var(--bg-secondary)', border: '1px solid var(--border)',
+          borderLeft: '3px solid var(--red)',
+          fontSize: 13, color: 'var(--text-secondary)', lineHeight: 1.5,
+        }}>
+          {t(PUSH_FAILURE_KEYS[error.kind] || PUSH_FAILURE_KEYS.other, { detail: error.detail })}
         </div>
       )}
     </div>
@@ -5946,82 +5859,7 @@ function NotificationsTab() {
 
       {/* Push Notifications */}
       <PushNotificationsSection />
-    </div>
-  );
-}
-
-// ─── Shared confirm overlay (replaces window.confirm everywhere) ──────────────
-function ConfirmOverlay({ dialog, onClose }) {
-  const { t } = useTranslation();
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState('');
-
-  // Clear transient state whenever a different dialog is opened, so a previous
-  // failure never leaks into the next confirmation.
-  useEffect(() => { setBusy(false); setError(''); }, [dialog]);
-
-  if (!dialog) return null;
-
-  // Await the action rather than firing it into the void. This previously closed the
-  // overlay and then called onConfirm() unawaited with no catch, so a rejected request
-  // left no trace at all: the dialog was already gone and the rejection was unhandled.
-  // Every destructive action here (delete account, delete alias, delete user, disable
-  // a user's 2FA, delete an SSO provider, unlink an identity) therefore looked like it
-  // had succeeded while the server had refused it. Keep the dialog open on failure so
-  // the error is shown where the user is already looking; close only on success.
-  const runConfirm = async () => {
-    setError('');
-    setBusy(true);
-    try {
-      await dialog.onConfirm();
-      onClose();
-    } catch (err) {
-      setError(err?.message || String(err));
-    } finally {
-      setBusy(false);
-    }
-  };
-  return (
-    <div style={{
-      position: 'fixed', inset: 0, zIndex: 9100,
-      background: 'rgba(0,0,0,0.55)',
-      backdropFilter: 'blur(8px)', WebkitBackdropFilter: 'blur(8px)',
-      display: 'flex', alignItems: 'center', justifyContent: 'center',
-      padding: 24,
-      animation: 'backdrop-enter var(--motion-fast) var(--ease-standard) both',
-    }} onClick={busy ? undefined : onClose}>
-      <div style={{
-        background: 'var(--bg-secondary)', border: '1px solid var(--border-subtle)',
-        borderRadius: 12, padding: '24px 24px 20px', maxWidth: 360, width: '100%',
-        boxShadow: 'var(--shadow-modal)',
-        animation: 'modal-enter var(--motion-normal) var(--ease-emphasized) both',
-      }} onClick={e => e.stopPropagation()}>
-        <p style={{ margin: '0 0 8px', fontSize: 14, fontWeight: 600, color: 'var(--text-primary)' }}>
-          {dialog.title}
-        </p>
-        <p style={{ margin: '0 0 20px', fontSize: 13, color: 'var(--text-secondary)', lineHeight: 1.5 }}>
-          {dialog.message}
-        </p>
-        {error && (
-          <div style={{
-            marginBottom: 14, padding: '8px 10px',
-            background: 'rgba(248,113,113,0.1)', border: '1px solid rgba(248,113,113,0.3)',
-            borderRadius: 7, color: 'var(--red)', fontSize: 12,
-          }}>{t('common.error', { message: error })}</div>
-        )}
-        <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
-          <button onClick={onClose} disabled={busy} className="btn-press" style={{
-            padding: '7px 16px', borderRadius: 7, border: '1px solid var(--border-subtle)',
-            background: 'transparent', color: 'var(--text-secondary)',
-            cursor: busy ? 'default' : 'pointer', opacity: busy ? 0.5 : 1, fontSize: 13,
-          }}>{t('common.cancel')}</button>
-          <button onClick={runConfirm} disabled={busy} className="btn-press" style={{
-            padding: '7px 16px', borderRadius: 7, border: 'none',
-            background: '#dc2626', color: 'white',
-            cursor: busy ? 'default' : 'pointer', opacity: busy ? 0.7 : 1, fontSize: 13, fontWeight: 500,
-          }}>{busy ? t('common.loading') : (dialog.confirmLabel || t('common.delete'))}</button>
-        </div>
-      </div>
+      <WebhookSettings />
     </div>
   );
 }
@@ -6043,7 +5881,7 @@ const LANGUAGES = [
 
 function LanguageTab() {
   const { t } = useTranslation();
-  const { language, setLanguage } = useStore();
+  const { language, setLanguage, timeFormat, setTimeFormat } = useStore();
 
   return (
     <div>
@@ -6085,6 +5923,26 @@ function LanguageTab() {
             </button>
           );
         })}
+      </div>
+
+      {/* Time format (#758): independent of the language above. Automatic keeps the
+          clock the language implies; 12- / 24-hour force it either way. */}
+      <div style={{ marginTop: 28 }}>
+        <div style={{ fontSize: 15, fontWeight: 600, color: 'var(--text-primary)', marginBottom: 4 }}>
+          {t('admin.appearance.timeFormat')}
+        </div>
+        <div style={{ fontSize: 13, color: 'var(--text-tertiary)', marginBottom: 20 }}>
+          {t('admin.appearance.timeFormatDesc')}
+        </div>
+        <ChoiceChips
+          isActive={v => timeFormat === v}
+          onSelect={setTimeFormat}
+          options={[
+            { value: 'auto', label: t('admin.appearance.timeFormatAuto') },
+            { value: '12',   label: t('admin.appearance.timeFormat12') },
+            { value: '24',   label: t('admin.appearance.timeFormat24') },
+          ]}
+        />
       </div>
     </div>
   );
@@ -6185,6 +6043,7 @@ function AboutTab() {
   const supportRows = [
     [t('admin.about.kofi'),           'https://ko-fi.com/mailflow'],
     [t('admin.about.githubSponsors'), 'https://github.com/sponsors/maathimself'],
+    [t('admin.about.businessLicense'), 'https://mailflow.sh/#pricing'],
   ];
 
   const rowStyle = (last) => ({
@@ -6221,6 +6080,9 @@ function AboutTab() {
       </div>
       <div style={{ fontSize: 11, fontWeight: 600, color: 'var(--text-secondary)', textTransform: 'uppercase', letterSpacing: '0.05em', margin: '0 0 8px 4px' }}>
         {t('admin.about.sponsor')}
+      </div>
+      <div style={{ fontSize: 12.5, color: 'var(--text-secondary)', margin: '0 4px 10px', lineHeight: 1.5 }}>
+        {t('admin.about.sponsorBlurb')}
       </div>
       <div style={{ borderRadius: 10, overflow: 'hidden', border: '1px solid var(--border-subtle)' }}>
         {supportRows.map(([label, href], i) => (
@@ -6294,6 +6156,8 @@ function RulesTab() {
       if (detail.ok === false) setRunError(t('admin.rules.runError'));
       else setRunResult({ processed: detail.processed, matched: detail.matched });
       setRunningRules(false);
+      // A run can record or clear an Apply label failure (D#751): show the rules as they are now.
+      api.getRules().then(setRules).catch(() => {});
     };
     window.addEventListener('mailflow:rules-run-complete', onRunComplete);
     return () => window.removeEventListener('mailflow:rules-run-complete', onRunComplete);
@@ -6416,6 +6280,12 @@ function RulesTab() {
       setFormError(t('admin.rules.errorForwardEmail'));
       return;
     }
+    const labelAction = actions.find(action => action.type === 'apply_label');
+    const labelError = labelAction && labelNameErrorKey(labelAction.value);
+    if (labelError) {
+      setFormError(t(labelError));
+      return;
+    }
     setFormSaving(true);
     setFormError('');
     try {
@@ -6509,13 +6379,32 @@ function RulesTab() {
     }).join(` ${rule.condition_logic} `) + (conds.length > 2 ? ` +${conds.length - 2}` : '');
   }
 
+  // Where the rule's Apply label last failed, per account (D#751), as the list says it. An account
+  // since removed is left out; the next save or successful run clears it anyway.
+  function labelFailures(rule) {
+    const recorded = rule.label_failures && typeof rule.label_failures === 'object' ? rule.label_failures : {};
+    return Object.entries(recorded).flatMap(([accountId, failure]) => {
+      const account = accounts.find(a => a.id === accountId);
+      if (!account || !failure) return [];
+      const when = failure.at ? new Date(failure.at) : null;
+      return [{
+        accountId,
+        label: failure.label || '',
+        account: account.email_address || account.name || '',
+        when: when && !Number.isNaN(when.getTime()) ? formatDateTime(when) : '',
+        error: failure.subject ? `${failure.error} (“${failure.subject}”)` : failure.error,
+      }];
+    });
+  }
+
   function actionSummary(rule) {
     const acts = Array.isArray(rule.actions) ? rule.actions : [];
     if (!acts.length) return '—';
-    const labels = { mark_read: t('admin.rules.actionMarkRead'), star: t('admin.rules.actionStar'), forward: t('admin.rules.actionForward'), archive: t('admin.rules.actionArchive'), delete: t('admin.rules.actionDelete'), move: t('admin.rules.actionMove'), set_category: t('admin.rules.actionSetCategory') };
-    // Show the move destination and the category so same-named rules are tellable apart at a glance.
+    const labels = { mark_read: t('admin.rules.actionMarkRead'), star: t('admin.rules.actionStar'), forward: t('admin.rules.actionForward'), archive: t('admin.rules.actionArchive'), delete: t('admin.rules.actionDelete'), move: t('admin.rules.actionMove'), set_category: t('admin.rules.actionSetCategory'), notify: t('admin.rules.actionNotify'), apply_label: t('admin.rules.actionApplyLabel') };
+    // Show the move destination, the label and the category so same-named rules are tellable apart at a glance.
     return acts.map(a => {
       if (a.type === 'move' && a.value) return `${labels.move} → ${a.value}`;
+      if (a.type === 'apply_label' && a.value) return `${labels.apply_label} → ${a.value}`;
       if (a.type === 'set_category' && a.value) return `${labels.set_category} → ${t(`messageList.categories.${a.value}`)}`;
       return labels[a.type] || a.type;
     }).join(', ');
@@ -6546,7 +6435,9 @@ function RulesTab() {
     { type: 'archive',   label: t('admin.rules.actionArchive') },
     { type: 'delete',    label: t('admin.rules.actionDelete') },
     { type: 'move',      label: t('admin.rules.actionMove') },
+    { type: 'apply_label', label: t('admin.rules.actionApplyLabel') },
     { type: 'set_category', label: t('admin.rules.actionSetCategory') },
+    { type: 'notify',    label: t('admin.rules.actionNotify') },
   ];
 
   if (formMode) {
@@ -6755,6 +6646,29 @@ function RulesTab() {
                     />
                   );
                 })()}
+                {type === 'notify' && (
+                  <div style={{ fontSize: 11, color: 'var(--text-tertiary)', marginLeft: 22, marginTop: 2 }}>
+                    {t('admin.rules.actionNotifyHint')}
+                  </div>
+                )}
+                {type === 'apply_label' && checked && (
+                  <input
+                    type="text"
+                    autoComplete="off"
+                    maxLength={MAX_LABEL_NAME_LENGTH}
+                    aria-label={t('admin.rules.actionApplyLabel')}
+                    aria-describedby="rule-apply-label-hint"
+                    style={{ ...inputStyle, marginTop: 6, marginLeft: 22 }}
+                    value={fd.actions.find(action => action.type === 'apply_label')?.value || ''}
+                    onChange={event => setActionValue('apply_label', event.target.value)}
+                    placeholder={t('admin.rules.actionApplyLabelPlaceholder')}
+                  />
+                )}
+                {type === 'apply_label' && (
+                  <div id="rule-apply-label-hint" style={{ fontSize: 11, color: 'var(--text-tertiary)', marginLeft: 22, marginTop: 2, lineHeight: 1.4 }}>
+                    {t('admin.rules.actionApplyLabelHint')}
+                  </div>
+                )}
                 {type === 'set_category' && checked && (
                   <select
                     aria-label={t('admin.rules.actionSetCategory')}
@@ -6934,6 +6848,11 @@ function RulesTab() {
                   <div style={{ fontSize: 11, color: 'var(--text-secondary)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
                     {conditionSummary(rule)} → {actionSummary(rule)}
                   </div>
+                  {labelFailures(rule).map(failure => (
+                    <div key={failure.accountId} role="note" style={{ fontSize: 11, color: 'var(--red)', marginTop: 4, lineHeight: 1.4, overflowWrap: 'anywhere' }}>
+                      {t('admin.rules.labelFailed', failure)} {t('admin.rules.labelFailedRetry')}
+                    </div>
+                  ))}
                 </div>
                 <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
                   <button
@@ -7044,6 +6963,7 @@ function RulesAndBlockListTab({ initialSubTab }) {
     <SubTabs initialTab={initialSubTab} tabs={[
       { id: 'rules',      label: t('admin.rules.subTabRules'),     content: <RulesTab /> },
       { id: 'block-list', label: t('admin.rules.subTabBlockList'), content: <BlockListTab /> },
+      { id: 'server-filters', label: t('admin.rules.subTabServerFilters'), content: <SieveFiltersTab /> },
     ]} />
   );
 }
@@ -7087,21 +7007,44 @@ function MailboxCleanupTab() {
 
   useEffect(() => { if (accountId) load(accountId); }, [accountId, load]);
 
-  const cleanupSender = async (s) => {
+  // Senders ticked for a batch run; keyed by fromEmail. Only ever read through
+  // `selectedSenders`, so senders that vanish after a refresh drop out on their own.
+  const [selected, setSelected] = useState(() => new Set());
+  const senders = data?.tier1Senders || [];
+  const selectedSenders = senders.filter(s => selected.has(s.fromEmail));
+  const allSelected = senders.length > 0 && selectedSenders.length === senders.length;
+  // The row-button busy marker for a batch run; not a valid fromEmail, so no row matches it.
+  const BATCH = '*';
+  useEffect(() => { setSelected(new Set()); }, [accountId]);
+
+  const toggleSender = (email) => setSelected(prev => {
+    const next = new Set(prev);
+    if (!next.delete(email)) next.add(email);
+    return next;
+  });
+
+  // One confirm and one progress bar for the whole list; each sender is still resolved server-side
+  // (own account, INBOX, exact sender) and moved in <=500-id batches, in sequence.
+  const cleanupSenders = async (list) => {
     const isArchive = action === 'archive';
-    const label = s.fromName ? `${s.fromName} <${s.fromEmail}>` : s.fromEmail;
+    const labelOf = (s) => (s.fromName ? `${s.fromName} <${s.fromEmail}>` : s.fromEmail);
+    const shown = list.slice(0, 3).map(labelOf).join(', ');
+    const label = list.length > 3 ? `${shown} +${list.length - 3}` : shown;
+    const grandTotal = list.reduce((n, s) => n + s.count, 0);
     const confirmKey = isArchive ? 'admin.cleanup.confirmArchive' : 'admin.cleanup.confirm';
-    if (!window.confirm(t(confirmKey, { count: s.count, sender: label }))) return;
-    setBusySender(s.fromEmail); setError(''); setProgress({ done: 0, total: s.count });
+    if (!window.confirm(t(confirmKey, { count: grandTotal, sender: label }))) return;
+    setBusySender(list.length === 1 ? list[0].fromEmail : BATCH); setError(''); setProgress({ done: 0, total: grandTotal });
     try {
-      const { ids } = await api.cleanupPreview(accountId, s.fromEmail);
       const runBatch = isArchive ? api.bulkArchive : api.bulkDelete;
       let done = 0;
-      for (let i = 0; i < ids.length; i += 500) {
-        const batch = ids.slice(i, i + 500);
-        await runBatch(batch);
-        done += batch.length;
-        setProgress({ done, total: ids.length });
+      for (const s of list) {
+        const { ids } = await api.cleanupPreview(accountId, s.fromEmail);
+        for (let i = 0; i < ids.length; i += 500) {
+          const batch = ids.slice(i, i + 500);
+          await runBatch(batch);
+          done += batch.length;
+          setProgress({ done, total: grandTotal });
+        }
       }
     } catch (e) { setError(e.message); }
     finally {
@@ -7123,7 +7066,7 @@ function MailboxCleanupTab() {
 
       {accounts.length > 1 && (
         <Field label={t('admin.cleanup.account')}>
-          <select value={accountId} onChange={e => setAccountId(e.target.value)} style={{ ...inputStyle, appearance: 'none' }}>
+          <select value={accountId} disabled={!!busySender} onChange={e => setAccountId(e.target.value)} style={{ ...inputStyle, appearance: 'none' }}>
             {accounts.map(a => <option key={a.id} value={a.id}>{a.email_address}</option>)}
           </select>
         </Field>
@@ -7178,8 +7121,44 @@ function MailboxCleanupTab() {
             <div style={muted}>{t('admin.cleanup.noneFound')}</div>
           ) : (
             <div style={{ marginBottom: 20 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '6px 4px', borderBottom: '1px solid var(--border-subtle)' }}>
+                <input
+                  type="checkbox"
+                  id="cleanup-select-all"
+                  checked={allSelected}
+                  disabled={!!busySender}
+                  onChange={() => setSelected(allSelected ? new Set() : new Set(senders.map(s => s.fromEmail)))}
+                />
+                <label htmlFor="cleanup-select-all" style={{ ...muted, flex: 1, cursor: 'pointer' }}>
+                  {t(allSelected ? 'messageList.deselectAll' : 'messageList.selectAll')}
+                </label>
+                <button
+                  type="button"
+                  disabled={!!busySender || selectedSenders.length === 0}
+                  onClick={() => cleanupSenders(selectedSenders)}
+                  style={{
+                    flexShrink: 0, padding: '6px 12px', borderRadius: 7, fontSize: 12, fontWeight: 500,
+                    border: '1px solid var(--border)',
+                    cursor: (busySender || selectedSenders.length === 0) ? 'not-allowed' : 'pointer',
+                    background: action === 'archive' ? 'var(--accent)' : 'var(--amber, #d97706)',
+                    color: action === 'archive' ? 'var(--accent-text, white)' : 'white',
+                    opacity: selectedSenders.length === 0 || (busySender && busySender !== BATCH) ? 0.5 : 1,
+                  }}
+                >
+                  {busySender === BATCH && progress
+                    ? `${progress.done.toLocaleString()}/${progress.total.toLocaleString()}`
+                    : `${t(action === 'archive' ? 'admin.cleanup.archive' : 'admin.cleanup.moveToTrash')} (${selectedSenders.length})`}
+                </button>
+              </div>
               {data.tier1Senders.map(s => (
                 <div key={s.fromEmail} style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '9px 4px', borderBottom: '1px solid var(--border-subtle)' }}>
+                  <input
+                    type="checkbox"
+                    checked={selected.has(s.fromEmail)}
+                    disabled={!!busySender}
+                    onChange={() => toggleSender(s.fromEmail)}
+                    aria-label={s.fromName || s.fromEmail}
+                  />
                   <div style={{ flex: 1, minWidth: 0 }}>
                     <div style={{ fontSize: 13, color: 'var(--text-primary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{s.fromName || s.fromEmail}</div>
                     {s.fromName && <div style={{ ...muted, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{s.fromEmail}</div>}
@@ -7188,7 +7167,7 @@ function MailboxCleanupTab() {
                   <button
                     type="button"
                     disabled={!!busySender}
-                    onClick={() => cleanupSender(s)}
+                    onClick={() => cleanupSenders([s])}
                     style={{
                       flexShrink: 0, padding: '6px 12px', borderRadius: 7, fontSize: 12, fontWeight: 500,
                       border: '1px solid var(--border)', cursor: busySender ? 'not-allowed' : 'pointer',
@@ -7229,21 +7208,22 @@ function MailboxCleanupTab() {
 }
 
 const TAB_GROUPS = [
-  { id: 'account-mail', labelKey: 'admin.tabs.groupAccountMail', tabIds: ['accounts', 'notifications', 'rules', 'categories', 'cleanup', 'antispam'] },
-  { id: 'display', labelKey: 'admin.tabs.groupDisplay', tabIds: ['appearance', 'shortcuts'] },
-  { id: 'security-integrations', labelKey: 'admin.tabs.groupSecurityIntegrations', tabIds: ['security', 'integrations', 'ai', 'ai-actions', 'plugins'] },
-  { id: 'admin', labelKey: 'admin.tabs.groupAdmin', tabIds: ['users', 'sso', 'backup'] },
+  { id: 'mail', labelKey: 'admin.tabs.groupMail', tabIds: ['accounts', 'rules', 'categories', 'antispam', 'cleanup'] },
+  { id: 'preferences', labelKey: 'admin.tabs.groupPreferences', tabIds: ['appearance', 'behavior', 'notifications', 'shortcuts', 'security'] },
+  { id: 'ai-extensions', labelKey: 'admin.tabs.groupAiExtensions', tabIds: ['ai-actions', 'ai', 'integrations', 'plugins'] },
+  { id: 'admin', labelKey: 'admin.tabs.groupAdmin', tabIds: ['users', 'sso', 'mail-signin', 'webhooks', 'backup'] },
 ];
 
+// An admin-only tab outside the Administration group gets the Admin badge, so it is not taken for
+// one of the user's own settings (#816).
+const ADMIN_GROUP_TAB_IDS = new Set(TAB_GROUPS.find(group => group.id === 'admin').tabIds);
+const showsAdminBadge = tab => Boolean(tab.adminOnly) && !ADMIN_GROUP_TAB_IDS.has(tab.id);
+
 const TABS = [
-  // Account & Mail
+  // Mail
   {
     id: 'accounts', labelKey: 'admin.tabs.accounts',
     icon: <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75"><path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z"/><polyline points="22,6 12,13 2,6"/></svg>,
-  },
-  {
-    id: 'notifications', labelKey: 'admin.tabs.notifications',
-    icon: <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 010 7.07"/><path d="M19.07 4.93a10 10 0 010 14.14"/></svg>,
   },
   {
     id: 'rules', labelKey: 'admin.tabs.rules',
@@ -7254,31 +7234,39 @@ const TABS = [
     icon: <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>,
   },
   {
-    id: 'cleanup', labelKey: 'admin.tabs.cleanup', beta: true,
-    icon: <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round"><path d="M19 3l-6 6"/><path d="M14 4l6 6"/><path d="M11 8l-7 7c-1 1-1 3 0 4s3 1 4 0l7-7"/><path d="M6 20l-3-3"/></svg>,
-  },
-  {
     id: 'antispam', labelKey: 'admin.tabs.antispam',
     icon: <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round"><path d="M12 3l1.5 4.5L18 9l-4.5 1.5L12 15l-1.5-4.5L6 9l4.5-1.5L12 3z"/><path d="M19 14l.8 2.2L22 17l-2.2.8L19 20l-.8-2.2L16 17l2.2-.8L19 14z"/><path d="M5 15l.6 1.8L7.5 17l-1.9.7L5 19.5l-.6-1.8L2.5 17l1.9-.7L5 15z"/></svg>,
   },
-  // Display
+  {
+    id: 'cleanup', labelKey: 'admin.tabs.cleanup', beta: true,
+    icon: <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round"><path d="M19 3l-6 6"/><path d="M14 4l6 6"/><path d="M11 8l-7 7c-1 1-1 3 0 4s3 1 4 0l7-7"/><path d="M6 20l-3-3"/></svg>,
+  },
+  // Preferences
   {
     id: 'appearance', labelKey: 'admin.tabs.appearance',
     icon: <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 00.33 1.82l.06.06a2 2 0 010 2.83 2 2 0 01-2.83 0l-.06-.06a1.65 1.65 0 00-1.82-.33 1.65 1.65 0 00-1 1.51V21a2 2 0 01-4 0v-.09A1.65 1.65 0 009 19.4a1.65 1.65 0 00-1.82.33l-.06.06a2 2 0 01-2.83-2.83l.06-.06A1.65 1.65 0 004.68 15a1.65 1.65 0 00-1.51-1H3a2 2 0 010-4h.09A1.65 1.65 0 004.6 9a1.65 1.65 0 00-.33-1.82l-.06-.06a2 2 0 012.83-2.83l.06.06A1.65 1.65 0 009 4.68a1.65 1.65 0 001-1.51V3a2 2 0 014 0v.09a1.65 1.65 0 001 1.51 1.65 1.65 0 001.82-.33l.06-.06a2 2 0 012.83 2.83l-.06.06A1.65 1.65 0 0019.4 9a1.65 1.65 0 001.51 1H21a2 2 0 010 4h-.09a1.65 1.65 0 00-1.51 1z"/></svg>,
+  },
+  {
+    id: 'behavior', labelKey: 'admin.tabs.behavior',
+    icon: <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>,
+  },
+  {
+    id: 'notifications', labelKey: 'admin.tabs.notifications',
+    icon: <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 010 7.07"/><path d="M19.07 4.93a10 10 0 010 14.14"/></svg>,
   },
   {
     id: 'shortcuts', labelKey: 'admin.tabs.shortcuts',
     mobileHidden: true,
     icon: <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75"><rect x="2" y="7" width="6" height="4" rx="1"/><rect x="9" y="7" width="6" height="4" rx="1"/><rect x="16" y="7" width="6" height="4" rx="1"/><rect x="2" y="13" width="9" height="4" rx="1"/><rect x="13" y="13" width="9" height="4" rx="1"/></svg>,
   },
-  // Security & Integrations
   {
     id: 'security', labelKey: 'admin.tabs.security',
     icon: <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>,
   },
+  // AI & Extensions
   {
-    id: 'integrations', labelKey: 'admin.tabs.integrations',
-    icon: <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75"><circle cx="12" cy="12" r="3"/><path d="M6.343 6.343a8 8 0 000 11.314M17.657 6.343a8 8 0 010 11.314M3 12h1m16 0h1M12 3v1m0 16v1"/></svg>,
+    id: 'ai-actions', labelKey: 'admin.tabs.aiActions',
+    icon: <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round"><path d="M15 4V2M15 16v-2M8 9h2M20 9h2M17.8 11.8 19 13M15 9h.01M17.8 6.2 19 5M3 21l9-9M12.2 6.2 11 5"/></svg>,
   },
   {
     id: 'ai', labelKey: 'admin.tabs.ai',
@@ -7286,14 +7274,14 @@ const TABS = [
     icon: <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round"><path d="m12 3-1.912 5.813a2 2 0 0 1-1.275 1.275L3 12l5.813 1.912a2 2 0 0 1 1.275 1.275L12 21l1.912-5.813a2 2 0 0 1 1.275-1.275L21 12l-5.813-1.912a2 2 0 0 1-1.275-1.275L12 3Z"/><path d="M5 3v4M19 17v4M3 5h4M17 19h4"/></svg>,
   },
   {
-    id: 'ai-actions', labelKey: 'admin.tabs.aiActions',
-    icon: <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round"><path d="M15 4V2M15 16v-2M8 9h2M20 9h2M17.8 11.8 19 13M15 9h.01M17.8 6.2 19 5M3 21l9-9M12.2 6.2 11 5"/></svg>,
+    id: 'integrations', labelKey: 'admin.tabs.integrations',
+    icon: <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75"><circle cx="12" cy="12" r="3"/><path d="M6.343 6.343a8 8 0 000 11.314M17.657 6.343a8 8 0 010 11.314M3 12h1m16 0h1M12 3v1m0 16v1"/></svg>,
   },
   {
     id: 'plugins', labelKey: 'admin.tabs.plugins', beta: true,
     icon: <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round"><path d="M6 3v6M18 3v6M6 21v-6M18 21v-6M4 9h16v3a6 6 0 01-6 6h-4a6 6 0 01-6-6V9z"/></svg>,
   },
-  // Admin
+  // Administration
   {
     id: 'users', labelKey: 'admin.tabs.users',
     adminOnly: true,
@@ -7303,6 +7291,15 @@ const TABS = [
     id: 'sso', labelKey: 'admin.tabs.sso',
     adminOnly: true,
     icon: <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0110 0v4"/></svg>,
+  },
+  {
+    id: 'mail-signin', labelKey: 'admin.tabs.mailSignIn',
+    adminOnly: true,
+    icon: <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round"><rect x="2" y="4" width="20" height="16" rx="2"/><polyline points="2 7 12 13 22 7"/><circle cx="18" cy="17" r="3" fill="var(--bg-secondary)"/><path d="M18 15.5v1.5l1 .8"/></svg>,
+  },
+  {
+    id: 'webhooks', labelKey: 'webhooks.title', adminOnly: true,
+    icon: <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9"/><path d="M10 21h4"/></svg>,
   },
   {
     id: 'backup', labelKey: 'admin.tabs.backup',
@@ -7747,6 +7744,108 @@ function PrivacyTab() {
 // ─── Security Tab (TOTP 2FA) ──────────────────────────────────────────────────
 // Screen lock — personal PIN + auto-lock (#235). Self-contained so it doesn't touch
 // SecurityTab's existing state/logic.
+// Marks a setting only admins see, which applies to everyone on the server, not just to the admin
+// (#816): the AI provider tab sat among each user's own tabs with nothing to say so.
+function AdminOnlyBadge({ inverted = false }) {
+  const { t } = useTranslation();
+  return (
+    <span title={t('admin.adminOnly.hint')} style={{
+      fontSize: 9, fontWeight: 700, letterSpacing: '0.06em', padding: '1px 4px', borderRadius: 3, flexShrink: 0,
+      textTransform: 'uppercase',
+      background: inverted ? 'rgba(255,255,255,0.25)' : 'var(--bg-tertiary)',
+      color: inverted ? '#fff' : 'var(--text-tertiary)',
+      border: inverted ? 'none' : '1px solid var(--border)',
+    }}>{t('admin.adminOnly.badge')}</span>
+  );
+}
+
+// The signed-in user's own password (#816). Until now only an admin, or a reset link sent by system
+// email, could change it. An account that signs in only with single sign-on has none.
+function PasswordSection() {
+  const { t } = useTranslation();
+  const { user } = useStore();
+  const [current, setCurrent] = useState('');
+  const [next, setNext] = useState('');
+  const [confirm, setConfirm] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+  const [done, setDone] = useState(false);
+  if (!user) return null;
+  const hasPassword = user.hasPassword !== false;
+
+  const save = async (e) => {
+    e.preventDefault();
+    setError('');
+    setDone(false);
+    if (next.length < 8) return setError(t('admin.security.password.tooShort'));
+    if (new TextEncoder().encode(next).length > 72) return setError(t('admin.security.password.tooLong'));
+    if (next !== confirm) return setError(t('admin.security.password.mismatch'));
+    setSaving(true);
+    try {
+      await api.changePassword(current, next);
+      setCurrent('');
+      setNext('');
+      setConfirm('');
+      setDone(true);
+    } catch (err) {
+      setError(err.code === 'wrong_password' ? t('admin.security.password.wrongCurrent')
+        : err.status === 429 ? t('admin.security.password.tooMany')
+          : err.message || t('admin.security.password.failed'));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const field = (id, label, value, set, autoComplete) => (
+    <div style={{ marginBottom: 10 }}>
+      <label htmlFor={id} style={{ display: 'block', fontSize: 12, color: 'var(--text-secondary)', marginBottom: 5 }}>{label}</label>
+      <input
+        id={id} type="password" value={value} autoComplete={autoComplete}
+        onChange={e => { set(e.target.value); setDone(false); }}
+        style={{ ...inputStyle, width: '100%' }}
+        onFocus={e => e.target.style.borderColor = 'var(--accent)'}
+        onBlur={e => e.target.style.borderColor = 'var(--border)'}
+      />
+    </div>
+  );
+
+  return (
+    <div data-testid="password-section" style={{
+      background: 'var(--bg-secondary)', border: '1px solid var(--border)',
+      borderRadius: 12, padding: '20px 24px', marginBottom: 20,
+    }}>
+      <div style={{ fontSize: 14, fontWeight: 600, color: 'var(--text-primary)', marginBottom: 4 }}>
+        {t('admin.security.password.title')}
+      </div>
+      {!hasPassword ? (
+        <div style={{ fontSize: 12, color: 'var(--text-tertiary)' }}>{t('admin.security.password.ssoOnly')}</div>
+      ) : (
+        <form onSubmit={save}>
+          <div style={{ fontSize: 12, color: 'var(--text-tertiary)', marginBottom: 16 }}>
+            {t('admin.security.password.description')}
+          </div>
+          {field('password-current', t('admin.security.password.current'), current, setCurrent, 'current-password')}
+          {field('password-new', t('admin.security.password.new'), next, setNext, 'new-password')}
+          {field('password-confirm', t('admin.security.password.confirm'), confirm, setConfirm, 'new-password')}
+          {error && <div role="alert" style={{ fontSize: 12, color: 'var(--red)', marginBottom: 8 }}>{error}</div>}
+          {done && <div role="status" style={{ fontSize: 12, color: '#22c55e', marginBottom: 8 }}>{t('admin.security.password.changed')}</div>}
+          <button
+            type="submit"
+            disabled={saving || !current || !next || !confirm}
+            style={{
+              padding: '8px 18px', background: 'var(--accent)', border: 'none', borderRadius: 7,
+              color: 'white', fontSize: 13, fontWeight: 500,
+              cursor: saving ? 'not-allowed' : 'pointer', opacity: (saving || !current || !next || !confirm) ? 0.6 : 1,
+            }}
+          >
+            {saving ? t('admin.security.password.saving') : t('admin.security.password.save')}
+          </button>
+        </form>
+      )}
+    </div>
+  );
+}
+
 function ScreenLockSection() {
   const { t } = useTranslation();
   const { user, setUser, autoLockMinutes, setAutoLockMinutes } = useStore();
@@ -7849,6 +7948,41 @@ function ScreenLockSection() {
   );
 }
 
+// How long this account stays signed in on a device without being used (D#400). Each visit
+// starts the count again. "Default" follows the server's SESSION_IDLE_DAYS.
+const SESSION_DAY_CHOICES = [7, 14, 30, 60, 90];
+function SessionLengthSection() {
+  const { t } = useTranslation();
+  const days = useStore(s => s.sessionDays);
+  const defaultDays = useStore(s => s.sessionDaysDefault);
+  const setSessionDays = useStore(s => s.setSessionDays);
+  const [status, setStatus] = useState(''); // '' | 'saved' | 'failed'
+
+  const choose = (value) => {
+    setStatus('');
+    setSessionDays(value).then(() => setStatus('saved'), () => setStatus('failed'));
+  };
+
+  return (
+    <div style={{ marginBottom: 28 }}>
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+        <div>
+          <div style={{ fontSize: 14, fontWeight: 600, color: 'var(--text-primary)', marginBottom: 4 }}>{t('admin.session.title')}</div>
+          <div style={{ fontSize: 12.5, color: 'var(--text-tertiary)', lineHeight: 1.5 }}>{t('admin.session.description')}</div>
+        </div>
+        <select id="session-days" aria-label={t('admin.session.title')} value={days}
+          onChange={e => choose(Number(e.target.value))}
+          style={{ padding: '7px 9px', background: 'var(--bg-tertiary)', border: '1px solid var(--border)', borderRadius: 6, color: 'var(--text-primary)', fontSize: 13 }}>
+          <option value={0}>{t('admin.session.default', { count: defaultDays })}</option>
+          {SESSION_DAY_CHOICES.map(n => <option key={n} value={n}>{t('admin.session.days', { count: n })}</option>)}
+        </select>
+      </div>
+      {status === 'saved' && <div style={{ fontSize: 12, color: 'var(--green)', marginTop: 8 }}>{t('admin.session.saved')}</div>}
+      {status === 'failed' && <div style={{ fontSize: 12, color: 'var(--red)', marginTop: 8 }}>{t('admin.session.failed')}</div>}
+    </div>
+  );
+}
+
 function SecurityTab() {
   const { t } = useTranslation();
   const { user, setUser } = useStore();
@@ -7889,6 +8023,12 @@ function SecurityTab() {
   const [recoverySaving, setRecoverySaving] = useState(false);
   const [recoverySaved, setRecoverySaved] = useState(false);
   const [recoveryError, setRecoveryError] = useState('');
+  const [recoveryLoadFailed, setRecoveryLoadFailed] = useState(false);
+  // Changing it is confirmed as an API token is (the server says how: GET answers `reauth`).
+  const [recoveryReauth, setRecoveryReauth] = useState(null); // 'password' | 'totp' | 'oidc'
+  const [recoveryOidc, setRecoveryOidc] = useState(null); // with 'oidc': { providers, confirmedUntil, totpToo }
+  const [recoveryPassword, setRecoveryPassword] = useState('');
+  const [recoveryCode, setRecoveryCode] = useState('');
 
   // Admin-only: auth activity log
   const [authEvents, setAuthEvents] = useState([]);
@@ -7916,10 +8056,17 @@ function SecurityTab() {
     }
     api.getRecoveryEmail()
       .then(d => {
-        setRecoveryEmail(d.email || '');
+        // An address typed before confirming through single sign-on, which left the page.
+        let draft = null;
+        try { draft = sessionStorage.getItem(RECOVERY_DRAFT_KEY); sessionStorage.removeItem(RECOVERY_DRAFT_KEY); } catch { /* unavailable */ }
+        setRecoveryEmail(draft ?? (d.email || ''));
         setRecoveryEmailLoaded(d.email || '');
+        setRecoveryReauth(d.reauth ?? null);
+        setRecoveryOidc(d.oidc ?? null);
+        setRecoveryLoadFailed(false);
       })
-      .catch(() => {});
+      // A flag, translated as it renders: t is not a dependency, so no load runs per render.
+      .catch(() => setRecoveryLoadFailed(true));
   }, [user?.isAdmin]);
 
   const loadAuthEvents = () => {
@@ -7972,17 +8119,33 @@ function SecurityTab() {
     }
   };
 
+  const recoveryChanging = recoveryEmail.trim() !== recoveryEmailLoaded;
+  const recoveryOidcConfirmed = recoveryReauth === 'oidc' && !!recoveryOidc?.confirmedUntil && new Date(recoveryOidc.confirmedUntil) > new Date();
+  const recoveryAsksCode = recoveryReauth === 'totp' || (recoveryReauth === 'oidc' && recoveryOidc?.totpToo === true && recoveryOidcConfirmed);
+  const recoveryConfirmed = recoveryReauth === 'password' ? !!recoveryPassword
+    : recoveryReauth === 'totp' ? recoveryCode.length === 6
+      : recoveryReauth === 'oidc' ? recoveryOidcConfirmed && (!recoveryAsksCode || recoveryCode.length === 6) : false;
+  const recoveryCanSave = !recoverySaving && recoveryChanging && recoveryConfirmed;
+
   const saveRecoveryEmail = async () => {
     setRecoverySaving(true);
     setRecoveryError('');
     try {
-      await api.updateRecoveryEmail(recoveryEmail.trim() || null);
+      await api.updateRecoveryEmail(recoveryEmail.trim() || null, {
+        ...(recoveryAsksCode ? { totpCode: recoveryCode } : {}),
+        ...(recoveryReauth === 'password' ? { password: recoveryPassword } : {}),
+      });
       setRecoveryEmailLoaded(recoveryEmail.trim());
       setRecoverySaved(true);
       setTimeout(() => setRecoverySaved(false), 3000);
     } catch (err) {
       setRecoveryError(err.message);
     } finally {
+      // A code works once, a single sign-on confirmation confirms one change, and a refused
+      // password is typed again: ask the server what the next change needs.
+      api.getRecoveryEmail().then(d => { setRecoveryReauth(d.reauth ?? null); setRecoveryOidc(d.oidc ?? null); setRecoveryLoadFailed(false); }).catch(() => {});
+      setRecoveryPassword('');
+      setRecoveryCode('');
       setRecoverySaving(false);
     }
   };
@@ -7995,9 +8158,18 @@ function SecurityTab() {
       totp_fail:     t('admin.security.eventTotpFail'),
       sso_login:     t('admin.security.eventSsoLogin'),
       admin_password_set: t('admin.security.eventAdminPasswordSet'),
+      admin_user_create:  t('admin.security.eventAdminUserCreate'),
+      password_changed:     t('admin.security.eventPasswordChanged'),
+      password_change_fail: t('admin.security.eventPasswordChangeFail'),
       admin_user_update:  t('admin.security.eventAdminUserUpdate'),
       admin_totp_disable: t('admin.security.eventAdminTotpDisable'),
       admin_user_delete:  t('admin.security.eventAdminUserDelete'),
+      identity_linked:    t('admin.security.eventIdentityLinked'),
+      identity_unlinked:  t('admin.security.eventIdentityUnlinked'),
+      api_token_created:   t('admin.security.eventApiTokenCreated'),
+      api_token_revoked:   t('admin.security.eventApiTokenRevoked'),
+      api_token_auth_fail: t('admin.security.eventApiTokenAuthFail'),
+      admin_sign_in_code:  t('admin.security.eventAdminSignInCode'),
     };
     return map[type] || type;
   };
@@ -8071,7 +8243,11 @@ function SecurityTab() {
         {t('admin.security.description')}
       </p>
 
+      <PasswordSection />
+
       <ScreenLockSection />
+
+      <SessionLengthSection />
 
       {/* Login Protection — admin only */}
       {user?.isAdmin && (
@@ -8079,8 +8255,9 @@ function SecurityTab() {
           background: 'var(--bg-secondary)', border: '1px solid var(--border)',
           borderRadius: 12, padding: '20px 24px', marginBottom: 20,
         }}>
-          <div style={{ fontSize: 14, fontWeight: 600, color: 'var(--text-primary)', marginBottom: 4 }}>
-            {t('admin.security.loginProtectionTitle')}
+          <div style={{ fontSize: 14, fontWeight: 600, color: 'var(--text-primary)', marginBottom: 4, display: 'flex', alignItems: 'center', gap: 8 }}>
+            <span>{t('admin.security.loginProtectionTitle')}</span>
+            <AdminOnlyBadge />
           </div>
           <div style={{ fontSize: 12, color: 'var(--text-tertiary)', marginBottom: 16 }}>
             {t('admin.security.loginProtectionDesc')}
@@ -8140,8 +8317,9 @@ function SecurityTab() {
           background: 'var(--bg-secondary)', border: '1px solid var(--border)',
           borderRadius: 12, padding: '20px 24px', marginBottom: 20,
         }}>
-          <div style={{ fontSize: 14, fontWeight: 600, color: 'var(--text-primary)', marginBottom: 4 }}>
-            {t('admin.security.mailPolicyTitle')}
+          <div style={{ fontSize: 14, fontWeight: 600, color: 'var(--text-primary)', marginBottom: 4, display: 'flex', alignItems: 'center', gap: 8 }}>
+            <span>{t('admin.security.mailPolicyTitle')}</span>
+            <AdminOnlyBadge />
           </div>
           <div style={{ fontSize: 13, color: 'var(--text-secondary)', marginBottom: 16 }}>
             {t('admin.security.mailPolicyDesc')}
@@ -8392,14 +8570,17 @@ function SecurityTab() {
         )}
       </div>
 
+      <ApiTokensSection />
+
       {/* MFA enforcement — admin only */}
       {user?.isAdmin && (
         <div style={{
           background: 'var(--bg-secondary)', border: '1px solid var(--border)',
           borderRadius: 12, padding: '20px 24px', marginBottom: 20,
         }}>
-          <div style={{ fontSize: 14, fontWeight: 600, color: 'var(--text-primary)', marginBottom: 4 }}>
-            {t('admin.security.mfaEnforcementTitle')}
+          <div style={{ fontSize: 14, fontWeight: 600, color: 'var(--text-primary)', marginBottom: 4, display: 'flex', alignItems: 'center', gap: 8 }}>
+            <span>{t('admin.security.mfaEnforcementTitle')}</span>
+            <AdminOnlyBadge />
           </div>
           <div style={{ fontSize: 12, color: 'var(--text-tertiary)', marginBottom: 12 }}>
             {t('admin.security.mfaEnforcementDesc')}
@@ -8508,20 +8689,79 @@ function SecurityTab() {
           onFocus={e => e.target.style.borderColor = 'var(--accent)'}
           onBlur={e => e.target.style.borderColor = 'var(--border)'}
         />
-        {recoveryError && (
-          <div style={{ fontSize: 12, color: 'var(--red)', marginBottom: 8 }}>{recoveryError}</div>
+        {recoveryChanging && recoveryReauth === 'password' && (
+          <div style={{ marginBottom: 10 }}>
+            <label htmlFor="recovery-confirm-password" style={{ display: 'block', fontSize: 12, color: 'var(--text-secondary)', marginBottom: 6 }}>
+              {t('admin.security.recoveryConfirmPassword')}
+            </label>
+            <PasswordInput
+              id="recovery-confirm-password"
+              autoComplete="current-password"
+              value={recoveryPassword}
+              onChange={e => setRecoveryPassword(e.target.value)}
+              placeholder={t('admin.security.totpDisablePh')}
+              style={recoveryFieldStyle}
+            />
+          </div>
+        )}
+        {recoveryChanging && recoveryReauth === 'oidc' && !recoveryOidcConfirmed && (
+          (recoveryOidc?.providers || []).length ? (
+            <div style={{ marginBottom: 10 }}>
+              <div id="recovery-confirm-oidc-hint" style={{ fontSize: 12, color: 'var(--text-secondary)', marginBottom: 8 }}>
+                {t('admin.security.recoveryConfirmOidc')}
+              </div>
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                {recoveryOidc.providers.map(p => (
+                  <a
+                    key={p.slug}
+                    href={`/auth/oidc/${p.slug}/start?action=reauth`}
+                    aria-describedby="recovery-confirm-oidc-hint"
+                    onClick={() => { try { sessionStorage.setItem(RECOVERY_DRAFT_KEY, recoveryEmail.trim()); } catch { /* unavailable */ } }}
+                    style={ssoProviderButtonStyle}
+                  >
+                    {t('admin.apiTokens.reauthOidcButton', { provider: p.name })}
+                  </a>
+                ))}
+              </div>
+            </div>
+          ) : (
+            <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginBottom: 10 }}>{t('admin.security.ssoLinkConfirmNoProvider')}</div>
+          )
+        )}
+        {recoveryChanging && recoveryOidcConfirmed && (
+          <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginBottom: 10 }}>
+            {t('admin.apiTokens.reauthOidcDone', { time: formatTime(recoveryOidc.confirmedUntil) })}
+          </div>
+        )}
+        {recoveryChanging && recoveryAsksCode && (
+          <div style={{ marginBottom: 10 }}>
+            <label htmlFor="recovery-confirm-code" style={{ display: 'block', fontSize: 12, color: 'var(--text-secondary)', marginBottom: 6 }}>
+              {t('admin.security.recoveryConfirmTotp')}
+            </label>
+            <input
+              id="recovery-confirm-code"
+              type="text" inputMode="numeric" autoComplete="one-time-code" maxLength={6}
+              value={recoveryCode}
+              onChange={e => setRecoveryCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+              placeholder={t('admin.security.totpVerifyPh')}
+              style={{ ...recoveryFieldStyle, letterSpacing: '0.3em', fontVariantNumeric: 'tabular-nums' }}
+            />
+          </div>
+        )}
+        {(recoveryError || recoveryLoadFailed) && (
+          <div role="alert" style={{ fontSize: 12, color: 'var(--red)', marginBottom: 8 }}>{recoveryError || t('admin.security.recoveryLoadFailed')}</div>
         )}
         <button
           onClick={saveRecoveryEmail}
-          disabled={recoverySaving || recoveryEmail.trim() === recoveryEmailLoaded}
+          disabled={!recoveryCanSave}
           style={{
             padding: '8px 18px',
             background: recoverySaved ? 'rgba(34,197,94,0.15)' : 'var(--accent)',
             border: recoverySaved ? '1px solid rgba(34,197,94,0.4)' : 'none',
             borderRadius: 7, color: recoverySaved ? '#22c55e' : 'white',
             fontSize: 13, fontWeight: 500,
-            cursor: (recoverySaving || recoveryEmail.trim() === recoveryEmailLoaded) ? 'not-allowed' : 'pointer',
-            opacity: (recoverySaving || recoveryEmail.trim() === recoveryEmailLoaded) ? 0.6 : 1,
+            cursor: recoveryCanSave ? 'pointer' : 'not-allowed',
+            opacity: recoveryCanSave || recoverySaved ? 1 : 0.6,
           }}
         >
           {recoverySaving ? t('common.saving') : recoverySaved ? t('admin.security.protectionSaved') : t('common.save')}
@@ -8534,8 +8774,9 @@ function SecurityTab() {
       {user?.isAdmin && (
         <div style={{ marginTop: 24 }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 4 }}>
-            <div style={{ fontSize: 14, fontWeight: 600, color: 'var(--text-primary)' }}>
-              {t('admin.security.activityTitle')}
+            <div style={{ fontSize: 14, fontWeight: 600, color: 'var(--text-primary)', display: 'flex', alignItems: 'center', gap: 8 }}>
+              <span>{t('admin.security.activityTitle')}</span>
+              <AdminOnlyBadge />
             </div>
             <button
               onClick={loadAuthEvents}
@@ -8582,7 +8823,7 @@ function SecurityTab() {
                   {authEvents.map(ev => (
                     <tr key={ev.id} style={{ borderBottom: '1px solid var(--border-subtle, var(--border))' }}>
                       <td style={{ padding: '6px 8px', color: 'var(--text-secondary)', whiteSpace: 'nowrap' }}>
-                        {new Date(ev.created_at).toLocaleString()}
+                        {formatDateTime(ev.created_at)}
                       </td>
                       <td style={{ padding: '6px 8px', color: 'var(--text-primary)', whiteSpace: 'nowrap' }}>
                         {eventLabel(ev.event_type)}
@@ -8618,21 +8859,86 @@ function SecurityTab() {
   );
 }
 
-function LinkedIdentitiesSection() {
+// The recovery email typed before confirming through single sign-on, which leaves the page.
+const RECOVERY_DRAFT_KEY = 'mailflow_recovery_email_draft';
+const recoveryFieldStyle = {
+  width: '100%', padding: '8px 10px', borderRadius: 8,
+  border: '1px solid var(--border)', background: 'var(--bg-primary)',
+  color: 'var(--text-primary)', fontSize: 14, outline: 'none', boxSizing: 'border-box',
+};
+
+const ssoProviderButtonStyle = {
+  padding: '7px 14px', borderRadius: 7, fontSize: 13, fontWeight: 500,
+  background: 'var(--bg-tertiary)', border: '1px solid var(--border)',
+  color: 'var(--text-secondary)', textDecoration: 'none', cursor: 'pointer',
+  display: 'inline-flex', alignItems: 'center', gap: 6,
+};
+
+// The single sign-on identities linked to the account. Linking one more takes the confirmation
+// creating an API token does (#714): the server says which (GET /auth/oidc/identities answers
+// `reauth`) and POST /auth/oidc/link-confirm checks it before the browser goes to the provider.
+// `navigate` is how it goes there; a test passes its own, as jsdom cannot navigate.
+export function LinkedIdentitiesSection({ navigate = (url) => { window.location.href = url; } }) {
   const { t } = useTranslation();
   const [identities, setIdentities] = useState(null); // null = loading
   const [providers, setProviders] = useState([]);
+  const [reauth, setReauth] = useState(null); // 'password' | 'totp' | 'oidc' | 'totpSetup'
+  const [oidc, setOidc] = useState(null); // with 'oidc': { providers, confirmedUntil }
   const [confirmDialog, setConfirmDialog] = useState(null);
+  const [linking, setLinking] = useState(null); // the provider whose link waits for its confirmation
+  const [password, setPassword] = useState('');
+  const [code, setCode] = useState('');
+  const [checking, setChecking] = useState(false);
+  const [linkError, setLinkError] = useState('');
 
-  useEffect(() => {
-    Promise.all([
-      api.oidc.getIdentities(),
-      api.oidc.getProviders(),
-    ]).then(([idData, provData]) => {
-      setIdentities(idData.identities);
-      setProviders(provData.providers || []);
-    }).catch(() => setIdentities([]));
-  }, []);
+  const load = useCallback(() => Promise.all([
+    api.oidc.getIdentities(),
+    api.oidc.getProviders(),
+  ]).then(([idData, provData]) => {
+    setIdentities(idData.identities);
+    setReauth(idData.reauth ?? null);
+    setOidc(idData.oidc ?? null);
+    setProviders(provData.providers || []);
+  }).catch(() => setIdentities(ids => ids ?? [])), []);
+  useEffect(() => { load(); }, [load]);
+
+  // An account without password sign-in confirms with a sign-in just made through a provider it
+  // has (the buttons in the form below); the server says until when the last one counts.
+  const oidcProviders = Array.isArray(oidc?.providers) ? oidc.providers : [];
+  const oidcConfirmed = reauth === 'oidc' && !!oidc?.confirmedUntil && new Date(oidc.confirmedUntil) > new Date();
+  // With two-factor on, the sign-in through single sign-on is confirmed with the code as well.
+  const totpToo = reauth === 'oidc' && oidc?.totpToo === true;
+  const asksCode = reauth === 'totp' || (totpToo && oidcConfirmed);
+  const canContinue = !checking && (asksCode ? code.length === 6 : reauth === 'password' ? !!password : false);
+
+  const openLinkForm = (provider) => { setLinking(provider); setPassword(''); setCode(''); setLinkError(''); };
+  const closeLinkForm = () => openLinkForm(null);
+
+  // The confirmation, then the provider: the link start spends what the server just recorded.
+  const confirmAndLink = async (provider, body) => {
+    setChecking(true);
+    setLinkError('');
+    try {
+      await api.oidc.confirmLink(body);
+      navigate(`/auth/oidc/${provider.slug}/start?action=link`);
+    } catch (err) {
+      setLinking(provider);
+      setLinkError(err.message);
+      // A code works once, and a refused password is typed again, as when turning 2FA off.
+      setPassword('');
+      setCode('');
+      setChecking(false);
+      // A refusal can mean what confirms a link changed: two-factor turned on, or the policy.
+      load();
+    }
+  };
+  // With a sign-in through single sign-on already made, there is nothing left to ask for.
+  const startLink = (provider) => (oidcConfirmed && !totpToo ? confirmAndLink(provider, {}) : openLinkForm(provider));
+  const submitLinkForm = (e) => {
+    e.preventDefault();
+    if (!canContinue) return;
+    confirmAndLink(linking, asksCode ? { totpCode: code } : { password });
+  };
 
   const handleUnlink = (identity) => {
     setConfirmDialog({
@@ -8664,6 +8970,11 @@ function LinkedIdentitiesSection() {
         <div style={{ fontSize: 13, color: 'var(--text-tertiary)', marginBottom: 16 }}>
           {t('admin.security.ssoDescription')}
         </div>
+        {oidcConfirmed && (
+          <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginBottom: 16 }}>
+            {t('admin.security.ssoLinkConfirmed', { time: formatTime(oidc.confirmedUntil) })}
+          </div>
+        )}
 
         {/* Linked identities */}
         {identities.length > 0 && (
@@ -8697,26 +9008,114 @@ function LinkedIdentitiesSection() {
           </div>
         )}
 
-        {/* Link new provider */}
-        {unlinkableProviders.length > 0 && (
-          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-            {unlinkableProviders.map(p => (
-              <a
-                key={p.id}
-                href={`/auth/oidc/${p.slug}/start?action=link`}
+        {/* Link new provider: first its confirmation (#714), then the provider */}
+        {linking ? (
+          <form onSubmit={submitLinkForm} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+            {reauth === 'password' && (
+              <>
+                <p style={{ margin: 0, fontSize: 13, color: 'var(--text-secondary)' }}>
+                  {t('admin.security.ssoLinkConfirmPassword', { provider: linking.name })}
+                </p>
+                <PasswordInput
+                  autoComplete="current-password"
+                  value={password}
+                  onChange={e => setPassword(e.target.value)}
+                  autoFocus
+                  placeholder={t('admin.security.totpDisablePh')}
+                  style={{ ...inputStyle }}
+                  onFocus={e => e.target.style.borderColor = 'var(--accent)'}
+                  onBlur={e => e.target.style.borderColor = 'var(--border)'}
+                />
+              </>
+            )}
+            {asksCode && (
+              <>
+                <p style={{ margin: 0, fontSize: 13, color: 'var(--text-secondary)' }}>
+                  {t('admin.security.ssoLinkConfirmTotp', { provider: linking.name })}
+                </p>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  maxLength={6}
+                  value={code}
+                  onChange={e => setCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                  autoFocus
+                  placeholder={t('admin.security.totpVerifyPh')}
+                  style={{ ...inputStyle, letterSpacing: '0.3em', fontVariantNumeric: 'tabular-nums' }}
+                  onFocus={e => e.target.style.borderColor = 'var(--accent)'}
+                  onBlur={e => e.target.style.borderColor = 'var(--border)'}
+                />
+              </>
+            )}
+            {reauth === 'oidc' && !asksCode && (
+              <>
+                <p style={{ margin: 0, fontSize: 13, color: 'var(--text-secondary)' }}>
+                  {oidcProviders.length > 0
+                    ? t('admin.security.ssoLinkConfirmOidc', { provider: linking.name })
+                    : t('admin.security.ssoLinkConfirmNoProvider')}
+                </p>
+                {oidcProviders.length > 0 && (
+                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                    {oidcProviders.map(p => (
+                      <a key={p.slug} href={`/auth/oidc/${p.slug}/start?action=reauth`} style={ssoProviderButtonStyle}>
+                        {t('admin.security.ssoLinkConfirmOidcButton', { provider: p.name })}
+                      </a>
+                    ))}
+                  </div>
+                )}
+              </>
+            )}
+            {reauth === 'totpSetup' && (
+              <p style={{ margin: 0, fontSize: 13, color: 'var(--text-secondary)' }}>
+                {t('admin.security.ssoLinkConfirmTotpSetup')}
+              </p>
+            )}
+            {linkError && (
+              <div role="alert" style={{
+                padding: '8px 10px', background: 'rgba(248,113,113,0.1)',
+                border: '1px solid rgba(248,113,113,0.3)', borderRadius: 7, color: 'var(--red)', fontSize: 12,
+              }}>
+                {linkError}
+              </div>
+            )}
+            <div style={{ display: 'flex', gap: 8 }}>
+              {(reauth === 'password' || asksCode) && (
+                <button
+                  type="submit"
+                  disabled={!canContinue}
+                  style={{
+                    padding: '8px 16px', background: 'var(--accent)', border: 'none',
+                    borderRadius: 7, color: 'var(--accent-text)', fontSize: 13, fontWeight: 500,
+                    cursor: canContinue ? 'pointer' : 'not-allowed', opacity: canContinue ? 1 : 0.6,
+                  }}
+                >
+                  {checking ? t('admin.security.ssoLinkChecking') : t('admin.security.ssoLinkContinue')}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={closeLinkForm}
                 style={{
-                  padding: '7px 14px', borderRadius: 7, fontSize: 13, fontWeight: 500,
-                  background: 'var(--bg-tertiary)', border: '1px solid var(--border)',
-                  color: 'var(--text-secondary)', textDecoration: 'none', cursor: 'pointer',
-                  display: 'inline-flex', alignItems: 'center', gap: 6,
+                  padding: '8px 16px', background: 'var(--bg-tertiary)',
+                  border: '1px solid var(--border)', borderRadius: 7,
+                  color: 'var(--text-secondary)', fontSize: 13, cursor: 'pointer',
                 }}
               >
+                {t('common.cancel')}
+              </button>
+            </div>
+          </form>
+        ) : unlinkableProviders.length > 0 && (
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            {unlinkableProviders.map(p => (
+              <button key={p.id} type="button" onClick={() => startLink(p)} style={ssoProviderButtonStyle}>
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
                   <path d="M10 13a5 5 0 007.54.54l3-3a5 5 0 00-7.07-7.07l-1.72 1.71"/>
                   <path d="M14 11a5 5 0 00-7.54-.54l-3 3a5 5 0 007.07 7.07l1.71-1.71"/>
                 </svg>
                 {t('admin.security.ssoLink', { provider: p.name })}
-              </a>
+              </button>
             ))}
           </div>
         )}
@@ -8736,6 +9135,7 @@ function LinkedIdentitiesSection() {
 function makeSearchIndex(t) {
   const tabLabel = (id) => t(`admin.tabs.${id}`);
   const layoutCrumb = `${tabLabel('appearance')} › ${t('admin.appearance.layout')}`;
+  const behaviorCrumb = tabLabel('behavior');
   const fontsCrumb = `${tabLabel('appearance')} › ${tabLabel('fontsAndLanguage')}`;
   const secCrumb = `${tabLabel('security')} › ${tabLabel('security')}`;
   const privCrumb = `${tabLabel('security')} › ${tabLabel('privacy')}`;
@@ -8747,38 +9147,51 @@ function makeSearchIndex(t) {
     // Rules
     { label: t('admin.rules.title'), keywords: ['rule', 'filter', 'condition', 'action', 'move', 'auto', 'automate', 'inbox rule', 'sort'], tab: 'rules', subtab: 'rules', breadcrumb: `${tabLabel('rules')} › ${t('admin.rules.subTabRules')}` },
     { label: t('admin.rules.subTabBlockList'), keywords: ['block', 'blocked', 'sender', 'blacklist', 'spam', 'domain'], tab: 'rules', subtab: 'block-list', breadcrumb: `${tabLabel('rules')} › ${t('admin.rules.subTabBlockList')}` },
+    { label: t('admin.rules.subTabServerFilters'), keywords: ['sieve', 'managesieve', 'server filter', 'server rule', 'script', 'vacation', 'dovecot'], tab: 'rules', subtab: 'server-filters', breadcrumb: `${tabLabel('rules')} › ${t('admin.rules.subTabServerFilters')}` },
     // Appearance > Theme
     { label: tabLabel('theme'), keywords: ['theme', 'dark', 'light', 'color', 'colour', 'dark mode', 'light mode'], tab: 'appearance', subtab: 'theme', breadcrumb: `${tabLabel('appearance')} › ${tabLabel('theme')}` },
+    { label: t('admin.appearance.darkEmailBodies'), keywords: ['dark email', 'email body', 'dark mode', 'dark message', 'white background'], tab: 'appearance', subtab: 'theme', breadcrumb: `${tabLabel('appearance')} › ${tabLabel('theme')}` },
     // Appearance > Layout
     { label: t('admin.appearance.layout'), keywords: ['layout', 'pane', 'split', 'preview', 'reading pane', 'side by side', 'stacked'], tab: 'appearance', subtab: 'layout', breadcrumb: layoutCrumb },
     { label: t('admin.messageList.scrollingMode'), keywords: ['scroll', 'infinite', 'paginated', 'pagination', 'pages'], tab: 'appearance', subtab: 'layout', breadcrumb: layoutCrumb },
     { label: t('admin.messageList.perPagePaginated'), keywords: ['per page', 'batch', 'messages per page', 'count', '25', '50', '100', '200', 'page size'], tab: 'appearance', subtab: 'layout', breadcrumb: layoutCrumb },
-    { label: t('admin.messageList.hoverQuickActionsMode'), keywords: ['hover', 'quick actions', 'hover buttons', 'row actions'], tab: 'appearance', subtab: 'layout', breadcrumb: layoutCrumb },
+    { label: t('admin.messageList.hoverQuickActionsMode'), keywords: ['hover', 'quick actions', 'hover buttons', 'row actions'], tab: 'appearance', subtab: 'layout', mobileHidden: true, breadcrumb: layoutCrumb },
     {
       label: t('admin.messageList.senderFavicons'),
       keywords: ['sender', 'favicon', 'avatar', 'contact photo', 'website icon', 'logo'],
       tab: 'appearance', subtab: 'layout', breadcrumb: layoutCrumb,
     },
-    { label: t('admin.messageList.swipeActions'), keywords: ['swipe', 'gesture', 'mobile', 'swipe left', 'swipe right', 'touch'], tab: 'appearance', subtab: 'layout', breadcrumb: layoutCrumb },
-    { label: t('admin.messageList.syncFrequency'), keywords: ['sync', 'interval', 'frequency', 'refresh', 'poll', 'check mail', '15s', '30s', '60s'], tab: 'appearance', subtab: 'layout', breadcrumb: layoutCrumb },
-    { label: t('admin.messageList.folderSyncFrequency'), keywords: ['folder', 'sync', 'structure', 'list', 'refresh', 'mailbox', '15 min', '30 min', '1 hour', 'never'], tab: 'appearance', subtab: 'layout', breadcrumb: layoutCrumb },
     { label: t('admin.messageList.threadingMode'), keywords: ['thread', 'conversation', 'grouping', 'threading', 'group'], tab: 'appearance', subtab: 'layout', breadcrumb: layoutCrumb },
-    { label: t('admin.messageList.composeFormat'), keywords: ['compose', 'format', 'rich text', 'plain text', 'html', 'editor'], tab: 'appearance', subtab: 'layout', breadcrumb: layoutCrumb },
-    { label: t('admin.messageList.defaultReplyAction'), keywords: ['reply', 'reply all', 'default reply'], tab: 'appearance', subtab: 'layout', breadcrumb: layoutCrumb },
-    { label: t('admin.messageList.afterRemove'), keywords: ['next message', 'auto advance', 'after delete', 'after archive', 'open next', 'previous message'], tab: 'appearance', subtab: 'layout', breadcrumb: layoutCrumb },
-    { label: t('admin.messageList.markReadBehavior'), keywords: ['mark read', 'mark as read', 'read delay', 'auto read', 'manual read', 'unread'], tab: 'appearance', subtab: 'layout', breadcrumb: layoutCrumb },
+    // Behavior
+    { label: t('admin.messageList.swipeActions'), keywords: ['swipe', 'gesture', 'mobile', 'swipe left', 'swipe right', 'touch'], tab: 'behavior', breadcrumb: behaviorCrumb },
+    { label: t('admin.messageList.syncFrequency'), keywords: ['sync', 'interval', 'frequency', 'refresh', 'poll', 'check mail', '15s', '30s', '60s'], tab: 'behavior', breadcrumb: behaviorCrumb },
+    { label: t('admin.messageList.folderSyncFrequency'), keywords: ['folder', 'sync', 'structure', 'list', 'refresh', 'mailbox', '15 min', '30 min', '1 hour', 'never'], tab: 'behavior', breadcrumb: behaviorCrumb },
+    { label: t('admin.messageList.composeFormat'), keywords: ['compose', 'format', 'rich text', 'plain text', 'html', 'editor'], tab: 'behavior', breadcrumb: behaviorCrumb },
+    { label: t('admin.messageList.defaultReplyAction'), keywords: ['reply', 'reply all', 'default reply'], tab: 'behavior', breadcrumb: behaviorCrumb },
+    { label: t('admin.messageList.afterRemove'), keywords: ['next message', 'auto advance', 'after delete', 'after archive', 'open next', 'previous message'], tab: 'behavior', breadcrumb: behaviorCrumb },
+    { label: t('admin.messageList.markReadBehavior'), keywords: ['mark read', 'mark as read', 'read delay', 'auto read', 'manual read', 'unread'], tab: 'behavior', breadcrumb: behaviorCrumb },
+    { label: t('admin.messageList.undoSend'), keywords: ['undo send', 'undo', 'unsend', 'send delay', 'recall sent', 'off'], tab: 'behavior', breadcrumb: behaviorCrumb },
+    { label: t('admin.messageList.defaultSender'), keywords: ['from', 'sender', 'default sender', 'send from', 'alias', 'identity'], tab: 'behavior', breadcrumb: behaviorCrumb },
+    { label: t('admin.messageList.autosaveDrafts'), keywords: ['autosave', 'auto save', 'save draft', 'drafts', 'automatic save'], tab: 'behavior', breadcrumb: behaviorCrumb },
+    { label: t('admin.messageList.defaultMailApp'), keywords: ['mailto', 'default app', 'default email', 'protocol handler', 'links'], tab: 'behavior', breadcrumb: behaviorCrumb },
     // Appearance > Fonts & Language
     { label: t('admin.appearance.language'), keywords: ['language', 'locale', 'french', 'english', 'spanish', 'german', 'deutsch', 'russian', 'chinese', 'italian', 'czech', 'čeština', 'portuguese', 'português', 'brasil', 'korean', '한국어', 'français', 'español'], tab: 'appearance', subtab: 'fonts', breadcrumb: fontsCrumb },
+    { label: t('admin.appearance.timeFormat'), keywords: ['time format', 'clock', '12-hour', '24-hour', '12 hour', '24 hour', 'am pm', 'time'], tab: 'appearance', subtab: 'fonts', breadcrumb: fontsCrumb },
     { label: t('admin.appearance.fontSize'), keywords: ['font size', 'text size', 'zoom', 'scale', 'accessibility', 'larger text'], tab: 'appearance', subtab: 'fonts', breadcrumb: fontsCrumb },
     { label: t('admin.appearance.typography'), keywords: ['font', 'typography', 'typeface', 'serif', 'sans', 'monospace', 'reading font'], tab: 'appearance', subtab: 'fonts', breadcrumb: fontsCrumb },
+    // Email providers (admin)
+    { label: t('mailSignIn.ms.title'), keywords: ['microsoft', 'outlook', 'hotmail', '365', 'oauth', 'azure', 'entra', 'client id', 'tenant', 'ms365', 'office', 'shared app', 'sign in', 'email providers', 'mailbox', 'mail sign-in'], tab: 'mail-signin', adminOnly: true, breadcrumb: t('admin.tabs.mailSignIn') },
+    { label: t('admin.integrations.google.title'), keywords: ['google', 'gmail', 'workspace', 'oauth', 'client id', 'sign in', 'email providers', 'mailbox'], tab: 'mail-signin', adminOnly: true, breadcrumb: t('admin.tabs.mailSignIn') },
     // Integrations
-    { label: t('admin.integrations.microsoft.title'), keywords: ['microsoft', 'outlook', '365', 'oauth', 'azure', 'client id', 'tenant', 'ms365', 'office'], tab: 'integrations', breadcrumb: tabLabel('integrations') },
+    { label: t('admin.integrations.todoist.title'), keywords: ['todoist', 'tasks', 'to-do', 'carddav', 'contacts sync'], tab: 'integrations', breadcrumb: tabLabel('integrations') },
     { label: t('admin.ai.title'), keywords: ['ai', 'artificial intelligence', 'chatgpt', 'ollama', 'llm', 'language model', 'summarize', 'draft', 'compose assistant', 'openai', 'local ai', 'inference', 'gpt'], tab: 'ai', adminOnly: true, breadcrumb: tabLabel('ai') },
     { label: t('admin.plugins.title'), keywords: ['plugin', 'plugins', 'extension', 'extensions', 'add-on', 'addon', 'gtd', 'activate', 'enable feature', 'modules'], tab: 'plugins', breadcrumb: tabLabel('plugins') },
     { label: t('admin.categories.title'), keywords: ['categories', 'categorize', 'newsletter', 'promotion', 'social', 'automated', 'inbox tabs', 'sort emails', 'classify'], tab: 'categories', breadcrumb: tabLabel('categories') },
     { label: t('admin.categories.gtdReveal'), keywords: ['gtd', 'todo', 'getting things done', 'watch', 'delegated', 'someday', 'reference', 'next action', 'waiting', 'inbox zero', 'pet'], tab: 'categories', subtab: 'gtd', breadcrumb: `${tabLabel('categories')} › ${t('admin.categories.gtdReveal')}` },
     // Security
+    { label: t('admin.security.password.title'), keywords: ['password', 'change password', 'new password', 'reset password', 'credentials'], tab: 'security', subtab: 'security', breadcrumb: secCrumb },
     { label: t('admin.security.totpTitle'), keywords: ['2fa', 'totp', 'authenticator', 'two factor', 'otp', 'two-factor', 'mfa', 'security code'], tab: 'security', subtab: 'security', breadcrumb: secCrumb },
+    { label: t('admin.apiTokens.title'), keywords: ['api', 'token', 'api token', 'access token', 'personal access token', 'bearer', 'mcp', 'script', 'revoke'], tab: 'security', subtab: 'security', breadcrumb: secCrumb },
     { label: t('admin.security.ssoTitle'), keywords: ['sso', 'linked', 'identity', 'provider', 'link', 'unlink', 'oidc', 'connect identity'], tab: 'security', subtab: 'security', breadcrumb: secCrumb },
     { label: t('admin.security.loginProtectionTitle'), keywords: ['login', 'attempts', 'brute force', 'lockout', 'max attempts', 'rate limit'], tab: 'security', subtab: 'security', adminOnly: true, breadcrumb: secCrumb },
     { label: t('admin.security.mailPolicyTitle'), keywords: ['server', 'tls', 'insecure', 'private ip', 'port', 'mail server', 'ssl'], tab: 'security', subtab: 'security', adminOnly: true, breadcrumb: secCrumb },
@@ -8789,13 +9202,16 @@ function makeSearchIndex(t) {
     { label: t('admin.search.notificationSound'), keywords: ['sound', 'notification sound', 'audio', 'alert', 'beep', 'chime'], tab: 'notifications', breadcrumb: tabLabel('notifications') },
     { label: t('admin.notifications.appBadge'), keywords: ['badge', 'app icon', 'pwa', 'unread count', 'icon badge'], tab: 'notifications', breadcrumb: tabLabel('notifications') },
     { label: t('admin.notifications.faviconBadge'), keywords: ['favicon', 'tab badge', 'browser tab', 'tab icon', 'unread dot'], tab: 'notifications', breadcrumb: tabLabel('notifications') },
+    { label: t('webhooks.title'), keywords: ['webhook', 'ntfy', 'gotify'], tab: 'notifications', breadcrumb: tabLabel('notifications') },
+    { label: t('webhooks.adminEnable'), keywords: ['webhook', 'ntfy', 'gotify', 'origins'], tab: 'webhooks', adminOnly: true, breadcrumb: tabLabel('webhooks') },
     { label: t('admin.push.title'), keywords: ['push', 'notification', 'browser notification', 'desktop notification', 'permission'], tab: 'notifications', breadcrumb: tabLabel('notifications') },
     // Shortcuts (desktop only)
     { label: tabLabel('shortcuts'), keywords: ['shortcut', 'keyboard', 'hotkey', 'keybind', 'key binding', 'compose shortcut', 'reply shortcut'], tab: 'shortcuts', mobileHidden: true, breadcrumb: tabLabel('shortcuts') },
     // Admin-only
-    { label: t('admin.systemEmail.tabUsers'), keywords: ['user', 'invite', 'admin', 'role', 'manage users', 'add user'], tab: 'users', adminOnly: true, breadcrumb: tabLabel('users') },
+    { label: t('admin.systemEmail.tabUsers'), keywords: ['user', 'invite', 'admin', 'role', 'manage users'], tab: 'users', adminOnly: true, breadcrumb: tabLabel('users') },
+    { label: t('admin.users.addUserTitle'), keywords: ['add user', 'new user', 'create user', 'create account', 'without invite'], tab: 'users', adminOnly: true, breadcrumb: tabLabel('users') },
     { label: t('admin.systemEmail.tabEmail'), keywords: ['system email', 'smtp', 'admin email', 'invite email', 'outgoing email'], tab: 'users', adminOnly: true, breadcrumb: tabLabel('users') },
-    { label: t('admin.sso.title'), keywords: ['sso', 'oidc', 'single sign on', 'oauth', 'provider', 'identity provider'], tab: 'sso', adminOnly: true, breadcrumb: tabLabel('sso') },
+    { label: t('admin.sso.title'), keywords: ['sso', 'oidc', 'single sign on', 'single sign-on', 'oauth', 'provider', 'identity provider', 'log in to mailflow'], tab: 'sso', adminOnly: true, breadcrumb: tabLabel('sso') },
     { label: t('admin.backup.title'), keywords: ['backup', 'restore', 'export', 'import', 'migrate', 'move server', 'transfer', 'download settings'], tab: 'backup', adminOnly: true, breadcrumb: tabLabel('backup') },
   ];
 }
@@ -8833,7 +9249,7 @@ function SearchResultsView({ results, query, onNavigate, t }) {
 
 export default function AdminPanel() {
   const { t } = useTranslation();
-  const { setShowAdmin, adminTab, setAdminTab, user } = useStore();
+  const { setShowAdmin, adminTab, setAdminTab, user, fontSize } = useStore();
   const isMobile = useMobile();
   const visibleTabs = TABS.filter(tab => (!tab.adminOnly || user?.isAdmin) && (!tab.mobileHidden || !isMobile));
 
@@ -8851,6 +9267,23 @@ export default function AdminPanel() {
 
   const [searchQuery, setSearchQuery] = useState('');
   const [pendingSubTab, setPendingSubTab] = useState(null);
+
+  // Escape leaves a text field, or else closes Settings (#866). Decided after the key has gone
+  // everywhere, so a handler that uses it (recording a shortcut, a dialog closing) comes first.
+  useEffect(() => {
+    let timer = null;
+    const onKey = (e) => {
+      if (e.key !== 'Escape') return;
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        const action = settingsEscapeAction(e);
+        if (action === 'blur') e.target.blur?.();
+        else if (action === 'close') setShowAdmin(false);
+      }, 0);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => { window.removeEventListener('keydown', onKey); clearTimeout(timer); };
+  }, [setShowAdmin]);
 
   const searchIndex = useMemo(() => makeSearchIndex(t), [t]);
 
@@ -8881,7 +9314,7 @@ export default function AdminPanel() {
       <input
         value={searchQuery}
         onChange={e => setSearchQuery(e.target.value)}
-        onKeyDown={e => e.key === 'Escape' && setSearchQuery('')}
+        onKeyDown={e => { if (e.key === 'Escape' && searchQuery) { e.preventDefault(); setSearchQuery(''); } }}
         placeholder={t('admin.search.placeholder')}
         style={{
           width: '100%', boxSizing: 'border-box',
@@ -8917,10 +9350,13 @@ export default function AdminPanel() {
       {adminTab === 'cleanup' && <MailboxCleanupTab />}
       {adminTab === 'appearance' && <AppearanceTab initialSubTab={pendingSubTab} />}
       {adminTab === 'integrations' && <IntegrationsTab />}
+      {adminTab === 'mail-signin' && user?.isAdmin && <MailSignInTab />}
       {adminTab === 'users' && <UsersTab />}
       {adminTab === 'sso' && <SSOTab />}
+      {adminTab === 'webhooks' && user?.isAdmin && <AdminWebhookSettings />}
       {adminTab === 'backup' && <BackupSettings />}
       {adminTab === 'security' && <SecurityPrivacyTab initialSubTab={pendingSubTab} />}
+      {adminTab === 'behavior' && <BehaviorTab />}
       {adminTab === 'notifications' && <NotificationsTab />}
       {adminTab === 'shortcuts' && !isMobile && <ShortcutsTab />}
       {adminTab === 'ai' && <AISection />}
@@ -8992,6 +9428,7 @@ export default function AdminPanel() {
                 <span style={{ display: 'flex', opacity: adminTab === tab.id && !searchResults ? 1 : 0.7 }}>{tab.icon}</span>
                 {t(tab.labelKey)}
                 {tab.beta && <span style={{ fontSize: 9, fontWeight: 700, letterSpacing: '0.06em', padding: '1px 4px', borderRadius: 3, background: adminTab === tab.id && !searchResults ? 'rgba(255,255,255,0.25)' : 'color-mix(in srgb, var(--accent) 15%, transparent)', color: adminTab === tab.id && !searchResults ? '#fff' : 'var(--accent)' }}>BETA</span>}
+                {showsAdminBadge(tab) && <AdminOnlyBadge inverted={adminTab === tab.id && !searchResults} />}
               </button>
             ))}
           </div>
@@ -9029,9 +9466,11 @@ export default function AdminPanel() {
       <div className="admin-panel admin-window" style={{
         background: 'var(--bg-secondary)', border: '1px solid var(--border)',
         borderRadius: 16, width: '100%', maxWidth: 740,
-        height: '82vh', maxHeight: 700, display: 'flex', overflow: 'hidden',
+        // vh is the real screen, but the app is drawn scaled by the font size (MailApp), so at
+        // 125% a plain 82vh came out taller than the screen and the top went off it.
+        height: `calc(82vh / ${(fontSize || 100) / 100})`, maxHeight: 700, display: 'flex', overflow: 'hidden',
         boxShadow: 'var(--shadow-modal)',
-        animation: 'modal-enter var(--motion-normal) var(--ease-emphasized) both',
+        animation: 'modal-enter var(--motion-normal) var(--ease-emphasized) backwards',
       }}>
         {/* Left sidebar */}
         <div style={{
@@ -9086,6 +9525,7 @@ export default function AdminPanel() {
                       </span>
                       <span style={{ flex: 1, minWidth: 0, overflowWrap: 'anywhere' }}>{t(tab.labelKey)}</span>
                       {tab.beta && <span style={{ fontSize: 9, fontWeight: 700, letterSpacing: '0.06em', padding: '1px 4px', borderRadius: 3, background: 'color-mix(in srgb, var(--accent) 15%, transparent)', color: 'var(--accent)', flexShrink: 0 }}>BETA</span>}
+                      {showsAdminBadge(tab) && <AdminOnlyBadge />}
                     </button>
                   );
                 })}

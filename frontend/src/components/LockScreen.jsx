@@ -2,11 +2,10 @@ import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useStore } from '../store/index.js';
 import { api } from '../utils/api.js';
-import { signOut } from '../utils/signOut.js';
 
 export default function LockScreen() {
   const { t } = useTranslation();
-  const { user, setUser, setLocked, loadPreferences } = useStore();
+  const { user, setLocked, loadPreferences, signOut, restoreLockedCompose } = useStore();
   const [pin, setPin] = useState('');
   const [error, setError] = useState('');
   const [unlocking, setUnlocking] = useState(false);
@@ -14,15 +13,9 @@ export default function LockScreen() {
 
   // The same sign-out as the sidebar's: it clears this user's mailbox state and follows the
   // SSO end-session URL when there is one, which this screen used to drop (#523).
-  async function handleSignOut() {
+  function handleSignOut() {
     setSigningOut(true);
-    localStorage.removeItem('mailflow_locked_message');
-    let signedOut = false;
-    const logout = () => api.logout().then((res) => { signedOut = true; return res; });
-    // Unlock locally (it clears the persisted lock flag) before the page navigates away. If the
-    // sign-out failed, the session may still be alive, and unlocked if the lock request failed
-    // too. Keep the lock then, so the next load sends it again.
-    await signOut({ setUser, logout, navigate: (url) => { if (signedOut) setLocked(false); window.location.href = url; } });
+    signOut();
   }
 
   async function handleUnlock(e) {
@@ -32,6 +25,14 @@ export default function LockScreen() {
     setError('');
     try {
       await api.unlock(pin);
+      // The composer open at lock time is fetched back first. That request also confirms the
+      // unlock with the server: if it is still refused, the unlock answer was not genuine.
+      const restored = await restoreLockedCompose();
+      if (restored === 'locked' || restored === 'retry') {
+        setError(t(restored === 'locked' ? 'lockScreen.wrongPin' : 'lockScreen.unlockRetry'));
+        setPin('');
+        return;
+      }
       setLocked(false);
       // A locked cold-load skips loadPreferences (the API was 423'd); load server-only
       // settings now so they apply for the rest of the session (#235).

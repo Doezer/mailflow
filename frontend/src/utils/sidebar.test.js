@@ -6,9 +6,11 @@ import {
   buildFolderTree,
   subtreeUnread,
   collapsedTooltip,
+  existingHiddenPaths,
   FOLDER_ORDER_DRAG_TYPE,
   folderDropPosition,
   hasRenderedInbox,
+  moveHiddenPaths,
   normalizeFolderOrder,
   reorderFolderPaths,
   resolveFolderOrderDrop,
@@ -232,6 +234,30 @@ describe('folder ordering', () => {
     assert.equal(reorderFolderPaths(folders, [], 'INBOX', 'Archive', 'middle'), null);
   });
 
+  it('reorders Gmail special-use folders among the folders they are drawn beside (#801)', () => {
+    const gmail = [
+      { path: 'INBOX', delimiter: '/', special_use: '\\Inbox' },
+      { path: '[Gmail]', delimiter: '/', special_use: null },
+      { path: '[Gmail]/Drafts', delimiter: '/', special_use: '\\Drafts' },
+      { path: '[Gmail]/Sent Mail', delimiter: '/', special_use: '\\Sent' },
+      { path: '[Gmail]/Starred', delimiter: '/', special_use: null },
+      { path: 'Receipts', delimiter: '/', special_use: null },
+    ];
+    const drawnRoots = buildFolderTree(gmail).map(node => node.path);
+    assert.ok(drawnRoots.includes('[Gmail]/Drafts') && drawnRoots.includes('INBOX'), 'drawn side by side');
+    const order = reorderFolderPaths(gmail, [], '[Gmail]/Drafts', 'INBOX', 'before');
+    assert.ok(order, 'Drafts above Inbox is accepted');
+    assert.ok(order.indexOf('[Gmail]/Drafts') < order.indexOf('INBOX'));
+    const roots = buildFolderTree(gmail, order).map(node => node.path);
+    assert.equal(roots.indexOf('[Gmail]/Drafts'), roots.indexOf('INBOX') - 1, `drawn just above Inbox: ${roots}`);
+    assert.ok(reorderFolderPaths(gmail, [], 'INBOX', '[Gmail]/Sent Mail', 'after'), 'Inbox after Sent');
+    assert.ok(reorderFolderPaths(gmail, [], 'Receipts', '[Gmail]/Drafts', 'before'), 'a label beside Drafts');
+    assert.equal(reorderFolderPaths(gmail, [], '[Gmail]/Starred', 'INBOX', 'before'), null,
+      'a plain [Gmail] child is still drawn under [Gmail], so not beside Inbox');
+    assert.equal(reorderFolderPaths(gmail, [], '[Gmail]/Drafts', '[Gmail]/Starred', 'before'), null,
+      'nor is Drafts beside it any more');
+  });
+
   it('selects a before or after drop edge from the row midpoint', () => {
     assert.equal(folderDropPosition(110, { top: 100, height: 40 }), 'before');
     assert.equal(folderDropPosition(130, { top: 100, height: 40 }), 'after');
@@ -345,5 +371,42 @@ describe('subtreeUnread (#536)', () => {
       { path: 'P/Q', name: 'Q', unread_count: 3, counts_stale: true },
     ], []);
     assert.deepEqual(subtreeUnread(stale), { count: 3, known: true, stale: true });
+  });
+});
+
+// #694: a hidden folder deleted at the provider kept the sidebar's hidden-folders toggle.
+describe('existingHiddenPaths', () => {
+  const present = [{ path: 'INBOX' }, { path: 'Receipts' }, { path: 'Old/Child' }];
+
+  it('keeps only hidden paths that are still folders of the account', () => {
+    assert.deepEqual(existingHiddenPaths(['Receipts', 'Gone', 'Old/Child'], present), ['Receipts', 'Old/Child']);
+  });
+
+  it('is empty when every hidden folder is gone, so the toggle goes away', () => {
+    assert.deepEqual(existingHiddenPaths(['Gone'], present), []);
+  });
+
+  it('is empty without hidden paths or before the folders load', () => {
+    assert.deepEqual(existingHiddenPaths(undefined, present), []);
+    assert.deepEqual(existingHiddenPaths(['Receipts'], undefined), []);
+  });
+});
+
+describe('moveHiddenPaths', () => {
+  const tree = [{ path: 'Work', delimiter: '.' }, { path: 'Work.Old', delimiter: '.' }];
+
+  it('drops only the folder MailFlow deleted', () => {
+    assert.deepEqual(moveHiddenPaths(['Work', 'Work.Old', 'Other'], 'Work', null, tree), ['Work.Old', 'Other']);
+  });
+
+  it('moves a renamed folder and its subfolders to the new path', () => {
+    assert.deepEqual(
+      moveHiddenPaths(['Work', 'Work.Old', 'Workshop', 'Other'], 'Work', 'Jobs', tree),
+      ['Jobs', 'Jobs.Old', 'Workshop', 'Other'],
+    );
+  });
+
+  it('leaves the list alone when the folder was not hidden', () => {
+    assert.deepEqual(moveHiddenPaths(['Other'], 'Work', 'Jobs', tree), ['Other']);
   });
 });

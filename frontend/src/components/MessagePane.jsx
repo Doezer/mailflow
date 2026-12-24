@@ -1,41 +1,55 @@
-import { useEffect, useLayoutEffect, useState, useRef, useCallback, useMemo } from 'react';
+import { Fragment, useEffect, useLayoutEffect, useState, useRef, useCallback, useMemo } from 'react';
+import AccountMark from './AccountMark.jsx';
 import { useTranslation } from 'react-i18next';
 import { useStore } from '../store/index.js';
+import { useAccountFolders } from '../hooks/useAccountFolders.js';
 import { api } from '../utils/api.js';
-import { format } from 'date-fns';
+import { inboxShare, inboxMoveDelta } from '../utils/inboxBadge.js';
+import { formatMessageDateTime } from '../utils/formatDate.js';
 import { shortcutBus } from '../utils/shortcutBus.js';
+import { pickerKeyDown } from '../utils/pickerKeys.js';
 import { canHandlePaneShortcut } from '../utils/shortcutApplicability.js';
-import { getEffectiveShortcuts, parseModKey, modCompactLabel } from '../utils/defaultShortcuts.js';
 import { useMobile } from '../hooks/useMobile.js';
-import { clearDeleteGuard, clearPendingDelete, setCompletedDelete, setPendingDelete } from '../utils/pendingDeletes.js';
-import { pendingMarkReadMap, completedMarkReadMap, setPending } from '../utils/pendingReads.js';
+import { useListFirst } from '../hooks/useListFirst.js';
+import { closeOpenMessage } from '../utils/closeMessage.js';
+import { useSwipeBack } from '../hooks/useSwipeBack.js';
+import SwipePager from './SwipePager.jsx';
+import { clearDeleteGuard, clearPendingDelete, holdRemoval, setCompletedDelete, setPendingDelete } from '../utils/pendingDeletes.js';
+import { openUnsubscribeTarget, unsubscribeOutcome } from '../utils/unsubscribeOutcome.js';
+import { clearReadGuard } from '../utils/pendingReads.js';
 import { applyMarkRead, scheduleMarkRead, cancelScheduledMarkRead, cancelScheduledMarkReadFor } from '../utils/markRead.js';
-import { advanceSelectionAfterRemoval } from '../utils/listSelection.js';
-import { markMessageUnread } from '../utils/messageHotkeys.js';
+import { advanceSelectionAfterRemoval, adjacentRow, openAdjacentRow } from '../utils/listSelection.js';
+import { selectListedMessage } from '../utils/conversation.js';
+import { bodyCache, prefetchBody as prefetchCachedBody } from '../utils/bodyCache.js';
+import { unsnooze, changeSnooze, refreshCounts } from '../utils/snoozeActions.js';
+import { isDarkTheme, canShowDark, showDark } from '../utils/darkScheme.js';
+import { markMessageUnread, topOpenMessageWindow } from '../utils/messageHotkeys.js';
 import { BUILTIN_SUMMARIZE } from '../aiActions.js';
-import { openReplyFromMessage, openForwardFromMessage, openForwardAsAttachmentFromMessage } from '../utils/composeFromMessage.js';
+import { openReplyFromMessage, openForwardFromMessage, openForwardAsAttachmentFromMessage, rowOwnMessage } from '../utils/composeFromMessage.js';
+import { aiReplyAvailable } from '../utils/aiReply.js';
 import MessageBodyView from './MessageBodyView.jsx';
 import { copyToClipboard } from '../utils/clipboard.js';
 import { saveSenderCategory } from '../utils/senderCategory.js';
-import { folderMatchesQuery, favoriteMoveTargets, recentMoveTargets } from '../utils/folderDisplay.js';
+import { buildMovePickerSections, movePickerSectionHeading, movePickerFoldersEmpty, runMovePickerAction } from '../utils/folderDisplay.js';
+import { PluginSlot, usePluginCollected } from '../plugins/PluginSlot.jsx';
 import FolderPathLabel from './FolderPathLabel.jsx';
 import SpamBadge from './SpamBadge.jsx';
 import SpamExplainModal from './SpamExplainModal.jsx';
-import { classifyAttachmentRisk } from '../utils/attachmentRisk.js';
 import { downloadEml } from '../utils/downloadEml.js';
 import { buildPrintDocument, openPrintWindow, printInWindow } from '../utils/printMessage.js';
 import AiResultBox from './AiResultBox.jsx';
 import { useAiActions } from '../hooks/useAiActions.js';
-import { previewKind } from '../utils/attachmentPreview.js';
-import AttachmentViewer from './AttachmentViewer.jsx';
+import AttachmentStrip from './AttachmentStrip.jsx';
+import {
+  ActionBtn, MessageTools, ReplySplitButton, RemoteImagesNotice, UnsubscribeNotice, TOUCH_MIN,
+  AiReplyIcon, ForwardIcon, ArchiveIcon, MoveIcon, SpamIcon, HamIcon, TodoistIcon, ReadStateIcon, HeadersIcon,
+  DownloadIcon, PrintIcon, DarkToggleIcon, StarIcon, TrashIcon, useShortcutTitle,
+} from './MessageActions.jsx';
 const USE_DIV_RENDER = import.meta.env.VITE_EMAIL_DIV_RENDER === 'true';
 const MESSAGE_OPENING_EVENT = 'mailflow:message-opening';
-// riskArmed value for the "Download all" link. A Symbol, so no attachment part can ever equal it.
-const DOWNLOAD_ALL = Symbol('downloadAll');
 
 // Module-level regex so the spam-name heuristic isn't recompiled on every
 // render — same heuristic as ContextMenu.jsx, both files read this constant.
-const SPAM_NAME_RE = /(spam|junk|bulk|indesiderata|spamverdacht|courrier\s*ind|posta\s*indesiderata)/i;
 
 // Lazy-load the div-renderer utilities so PostCSS is excluded from the flag-off
 // bundle. Rollup treats the import() calls inside this block as dead code when
@@ -55,6 +69,10 @@ import FolderIcon from './FolderIcon.jsx';
 import TodoistTaskModal from './TodoistTaskModal.jsx';
 import SenderAvatarImage from './SenderAvatarImage.jsx';
 import ContextMenu from './ContextMenu.jsx';
+import { holdUndoable, releaseUndoable, UNDO_COMMIT_DELAY_MS } from '../utils/undoableAction.js';
+import { spamFolderPaths as spamFolderPathsFor } from '../utils/spamFolders.js';
+import { descaleCss } from '../utils/uiScaleCss.js';
+import { HeaderTags } from '../tags/TagPills.jsx';
 
 function linkifyText(text) {
   const escaped = text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
@@ -64,51 +82,15 @@ function linkifyText(text) {
   );
 }
 
-function formatBytes(bytes) {
-  if (!bytes) return '';
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-}
-
-function fileIcon(type) {
-  const t = (type || '').toLowerCase();
-  const p = { width: 18, height: 18, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 1.75 };
-  if (t.startsWith('image/')) return (
-    <svg {...p}><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>
-  );
-  if (t === 'application/pdf') return (
-    <svg {...p}><path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
-  );
-  if (t.includes('word') || t.includes('document')) return (
-    <svg {...p}><path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
-  );
-  if (t.includes('sheet') || t.includes('excel') || t.includes('csv')) return (
-    <svg {...p}><path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="10" y1="13" x2="10" y2="17"/><line x1="8" y1="15" x2="12" y2="15"/></svg>
-  );
-  if (t.includes('zip') || t.includes('compressed') || t.includes('archive')) return (
-    <svg {...p}><path d="M21 16V8a2 2 0 00-1-1.73l-7-4a2 2 0 00-2 0l-7 4A2 2 0 003 8v8a2 2 0 001 1.73l7 4a2 2 0 002 0l7-4A2 2 0 0021 16z"/><line x1="12" y1="8" x2="12" y2="16"/><line x1="8" y1="11" x2="16" y2="11"/></svg>
-  );
-  if (t.startsWith('video/')) return (
-    <svg {...p}><polygon points="23 7 16 12 23 17 23 7"/><rect x="1" y="5" width="15" height="14" rx="2"/></svg>
-  );
-  if (t.startsWith('audio/')) return (
-    <svg {...p}><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
-  );
-  return (
-    <svg {...p}><path d="M21.44 11.05l-9.19 9.19a6 6 0 01-8.49-8.49l9.19-9.19a4 4 0 015.66 5.66l-9.2 9.19a2 2 0 01-2.83-2.83l8.49-8.48"/></svg>
-  );
-}
-
 export default function MessagePane({ windowMessageId = null, onWindowClose = null } = {}) {
   const { t } = useTranslation();
   const {
     messages, searchResults, searchQuery, selectedMessageId: globalSelectedId, setSelectedMessage,
-    updateMessage, removeMessage, decrementUnread, incrementUnread, openCompose, accounts, addNotification,
+    updateMessage, removeMessage, decrementUnread, incrementUnread, adjustUnread, openCompose, accounts, addNotification,
     imageWhitelist, addToImageWhitelist, blockRemoteImages, threadMessages,
-    replyDefault, shortcuts, recentFolders, favoriteFolders, todoistConnected,
+    replyDefault, recentFolders, favoriteFolders, todoistConnected,
     categorizationEnabled, setCategoryCounts, adjustCategoryCount,
-    aiActions, setShowAdmin, setAdminTab,
+    aiActions, setShowAdmin, setAdminTab, plaintextEmail,
   } = useStore();
 
   // Detached-window mode (#219): when a message id is passed in, this pane renders that
@@ -124,56 +106,28 @@ export default function MessagePane({ windowMessageId = null, onWindowClose = nu
   }, [windowMode, onWindowClose]);
 
   const isMobile = useMobile();
+  // List first (#596): the message has the content area to itself, with a Back bar as on a phone.
+  const listFirst = useListFirst();
+  // A tooltip with the action's keyboard shortcut, on a desktop.
+  const withShortcut = useShortcutTitle();
   const defaultReplyAll = replyDefault === 'replyAll';
 
-  const effectiveShortcuts = getEffectiveShortcuts(shortcuts);
-  const shortcutLabel = (action) => {
-    const k = effectiveShortcuts[action];
-    if (!k) return null;
-    const mod = parseModKey(k);
-    return mod ? `${modCompactLabel(mod.mod)}${mod.bare.toUpperCase()}` : k.toUpperCase();
-  };
   // Navigate to a message and mark it as read in one shot.
-  // Arrow buttons and swipe gestures bypass handleSelect in MessageList, so they
-  // must duplicate the mark-as-read logic here to keep state consistent.
+  // The arrow buttons bypass handleSelect in MessageList, so they must pick the row as it
+  // does and duplicate the mark-as-read logic here to keep state consistent.
   const selectAndMarkRead = useCallback((msg) => {
     window.dispatchEvent(new CustomEvent(MESSAGE_OPENING_EVENT));
     api.getMessageBody(msg.id).catch(() => {});
-    setSelectedMessage(msg.id);
+    selectListedMessage(useStore, msg.id);
     cancelScheduledMarkRead(autoMarkReadTimerRef.current);
     autoMarkReadTimerRef.current = scheduleMarkRead(msg);
-  }, [setSelectedMessage]);
+  }, []);
 
   const paneRef = useRef(null);
-  const mountedRef = useRef(true);
-  const swipeBackTimerRef = useRef(null);
   const autoMarkReadTimerRef = useRef(null);
   useEffect(() => () => {
-    mountedRef.current = false;
-    if (swipeBackTimerRef.current) clearTimeout(swipeBackTimerRef.current);
     cancelScheduledMarkRead(autoMarkReadTimerRef.current);
   }, []);
-
-  const resetPaneSwipeStyles = useCallback(() => {
-    const el = paneRef.current;
-    if (!el) return;
-    el.style.transition = '';
-    el.style.transform = '';
-  }, []);
-
-  // The mobile swipe-back gesture writes transform/transition inline for the
-  // dismiss animation. MessagePane stays mounted while hidden, so clear those
-  // inline styles before painting the next selected email. Also cancel the
-  // swipe-back timer so it can't fire history.back() after a new email has
-  // already been selected (race: user selects email B within the 220ms window).
-  useLayoutEffect(() => {
-    if (!isMobile || !selectedMessageId) return;
-    if (swipeBackTimerRef.current) {
-      clearTimeout(swipeBackTimerRef.current);
-      swipeBackTimerRef.current = null;
-    }
-    resetPaneSwipeStyles();
-  }, [isMobile, selectedMessageId, resetPaneSwipeStyles]);
 
   // Reset scroll position and iframe height synchronously before the browser
   // paints the new message, so the user never sees stale blank space from the
@@ -183,18 +137,12 @@ export default function MessagePane({ windowMessageId = null, onWindowClose = nu
     if (iframeRef.current) iframeRef.current.style.height = '300px';
   }, [selectedMessageId]);
 
-  useEffect(() => {
-    // Deliberately does NOT abort in-flight actions. They persist their own result against the
-    // message they were started from, so leaving a message lets the work finish instead of
-    // discarding it (#428). Only dismissal, re-running the same action, and an identity change
-    // (logout, account switch, lock) cancel a run. Unmount deliberately does not.
-    // Pinned results are restored per message by useAiActions (#204).
-    setShowAiMenu(false);
-  }, [selectedMessageId]);
-
   const allMessages = searchQuery.trim() ? searchResults : messages;
-  const message = allMessages.find(m => m.id === selectedMessageId)
+  const listedMessage = allMessages.find(m => m.id === selectedMessageId)
     ?? Object.values(threadMessages).flat().find(m => m.id === selectedMessageId);
+  // A conversation row carries its thread's first sender and subject; the pane shows the message
+  // itself, and blocking, allowing images or making a rule from it uses its own sender.
+  const message = useMemo(() => rowOwnMessage(listedMessage), [listedMessage]);
 
   useEffect(() => {
     setResolvedSubject(null);
@@ -214,14 +162,14 @@ export default function MessagePane({ windowMessageId = null, onWindowClose = nu
   // Antispam (v0.1) — toolbar visibility for the spam / ham buttons.
   // Mirrors the heuristic in ContextMenu.jsx so the toolbar matches the menu.
   const account = accounts.find(a => a.id === message?.account_id);
-  const accountFolders = useStore(s => s.folders[message?.account_id] || []);
-  const spamFolderPaths = (() => {
-    const mapped = account?.folder_mappings?.spam;
-    if (mapped) return new Set([mapped]);
-    return new Set(accountFolders.filter(f =>
-      f.special_use === '\\Junk' || SPAM_NAME_RE.test(f.name || '')
-    ).map(f => f.path));
-  })();
+  const accountFolders = useAccountFolders(message?.account_id);
+  // Dark email bodies (#228): the setting, and each message's own choice made with the toggle.
+  const theme = useStore(s => s.theme);
+  const darkEmailBodies = useStore(s => s.darkEmailBodies);
+  const [darkChoice, setDarkChoice] = useState({});
+  // What the frame last showed, for which message (see MessageBodyView onDarkResult).
+  const [darkResult, setDarkResult] = useState(null);
+  const spamFolderPaths = spamFolderPathsFor(account, accountFolders);
   const inSpamFolder = message ? spamFolderPaths.has(message.folder) : false;
   const hasSpamFolder = spamFolderPaths.size > 0;
 
@@ -230,32 +178,41 @@ export default function MessagePane({ windowMessageId = null, onWindowClose = nu
   // here so the MessagePane doesn't need to reach into MessageList internals.
   const performSingleSpamLabel = useCallback(async (label) => {
     if (!message) return;
-    const wasUnread = !message.is_read;
+    // Marked spam, unread INBOX mail leaves the badge. "Not spam" moves it to the account's mapped
+    // inbox, which need not be the INBOX the badge counts, so the server's count brings that.
+    const badgeDelta = label === 'spam' ? inboxShare(message, message.is_read ? 0 : 1) : 0;
+    const hold = holdRemoval([message]);
     advanceSelectionAfterRemoval(message.id);
     removeMessage(message.id);
     closeWindowIfWindowed();
-    if (wasUnread) decrementUnread(message.account_id);
+    if (badgeDelta > 0) decrementUnread(message.account_id, badgeDelta, { undoable: true });
     let settled = false;
+    let timer;
     const undo = () => {
+      // Already sent (a flush, as the page went into the back-forward cache): nothing to undo.
+      if (!releaseUndoable(timer)) return;
       settled = true;
+      hold.release();
       useStore.getState().restoreMessages([message]);
-      if (wasUnread) incrementUnread(message.account_id);
+      if (badgeDelta > 0) incrementUnread(message.account_id, badgeDelta);
     };
-    setTimeout(async () => {
+    timer = holdUndoable(async () => {
       if (settled) return;
       try {
         const fn = label === 'spam' ? api.markSpam : api.markHam;
         await fn(message.id);
+        hold.settle();
       } catch (err) {
+        hold.release();
         useStore.getState().restoreMessages([message]);
-        if (wasUnread) incrementUnread(message.account_id);
+        if (badgeDelta > 0) incrementUnread(message.account_id, badgeDelta);
         addNotification({
           type: 'error',
           title: t(label === 'spam' ? 'spam.failTitle' : 'spam.failHamTitle'),
           body: err.message || t(label === 'spam' ? 'spam.failBody' : 'spam.failHamBody'),
         });
       }
-    }, 4500);
+    }, UNDO_COMMIT_DELAY_MS);
     addNotification({
       title: label === 'spam' ? t('spam.movedToSpam') : t('spam.movedToInbox'),
       body: message.subject || t('common.noSubject'),
@@ -271,8 +228,6 @@ export default function MessagePane({ windowMessageId = null, onWindowClose = nu
   const [bodyError, setBodyError] = useState(null);
   const [retryKey, setRetryKey] = useState(0);
   const [loadingBody, setLoadingBody] = useState(false);
-  const [downloadingPart, setDownloadingPart] = useState(null);
-  const [showReplyMenu, setShowReplyMenu] = useState(false);
   const [savingAllow, setSavingAllow] = useState(false);
   const [paneScrolled, setPaneScrolled] = useState(false);
   const [showHeaderModal, setShowHeaderModal] = useState(false);
@@ -281,7 +236,9 @@ export default function MessagePane({ windowMessageId = null, onWindowClose = nu
   const [movePickerFolders, setMovePickerFolders] = useState([]);
   const [movePickerLoading, setMovePickerLoading] = useState(false);
   const [moveSearch, setMoveSearch] = useState('');
-  const [showMoreMenu, setShowMoreMenu] = useState(false);
+  const movePickerRef = useRef(null);
+  // Bumped to close the toolbar's menus, which are remounted under a new key.
+  const [menuEpoch, setMenuEpoch] = useState(0);
   const [contextMenu, setContextMenu] = useState(null);
   const [spamExplainMessageId, setSpamExplainMessageId] = useState(null);
   const [findDialogOpen, setFindDialogOpen] = useState(false);
@@ -293,14 +250,11 @@ export default function MessagePane({ windowMessageId = null, onWindowClose = nu
   const [aiStatus, setAiStatus] = useState(null);
   // Per-action results for the current message: { [actionKey]: { status, text, label } }.
   // status: 'loading' | 'done' | 'error'. Restored from localStorage on message change.
-  const ai = useAiActions(selectedMessageId, body);
+  const ai = useAiActions(selectedMessageId, body, message?.subject);
   const aiResults = ai.results;
-  const [showAiMenu, setShowAiMenu] = useState(false);
   const [aiClassifying, setAiClassifying] = useState(false);
   const [unsubscribeStatus, setUnsubscribeStatus] = useState(null); // null | 'loading' | 'done' | 'error'
   const moveBtnRef = useRef(null);
-  const moreMenuRef = useRef(null);
-  const aiMenuRef = useRef(null);
   // In-flight AI actions live in a module-level registry, keyed by message AND action, so they
   // outlive this component. Navigating, closing a pop-out and changing layout all deliberately
   // leave them running: the result is saved against the message it was started from, so letting
@@ -317,8 +271,6 @@ export default function MessagePane({ windowMessageId = null, onWindowClose = nu
   const outerRef = useRef(null);
   const scaleRef = useRef(null);
   const innerRef = useRef(null);
-  const bodyCache = useRef({}); // messageId -> body, so revisiting is instant (capped at 50)
-  const bodyCacheOrder = useRef([]); // insertion-order keys for LRU eviction
   // Session-scoped set of message IDs where the user has clicked "Load images once"
   const imagesRequestedRef = useRef(new Set());
   // Ref holding the latest pane action handlers so shortcut subscriptions ([] deps) never go stale
@@ -353,10 +305,8 @@ export default function MessagePane({ windowMessageId = null, onWindowClose = nu
 
   const openPaneContextMenu = useCallback((x, y, options = {}) => {
     if (!message) return;
-    setShowReplyMenu(false);
     setShowMovePicker(false);
-    setShowMoreMenu(false);
-    setShowAiMenu(false);
+    setMenuEpoch(e => e + 1);
     setContextMenu({
       x,
       y,
@@ -410,26 +360,16 @@ export default function MessagePane({ windowMessageId = null, onWindowClose = nu
 
     let evicted = false;
     if (tightened) {
-      for (const id of Object.keys(bodyCache.current)) {
-        if (!bodyCache.current[id]?.hasBlockedRemoteImages) {
-          delete bodyCache.current[id];
-          imagesRequestedRef.current.delete(id); // clear "load once" so policy is respected
-          evicted = true;
-        }
-      }
+      evicted = bodyCache.evict((cached, id) => {
+        if (cached.hasBlockedRemoteImages) return false;
+        imagesRequestedRef.current.delete(id); // clear "load once" so policy is respected
+        return true;
+      }) || evicted;
     }
     if (loosenedGlobally || loosenedViaWhitelist) {
-      for (const id of Object.keys(bodyCache.current)) {
-        if (bodyCache.current[id]?.hasBlockedRemoteImages) {
-          delete bodyCache.current[id];
-          evicted = true;
-        }
-      }
+      evicted = bodyCache.evict(cached => cached.hasBlockedRemoteImages) || evicted;
     }
-    if (evicted) {
-      bodyCacheOrder.current = bodyCacheOrder.current.filter(id => bodyCache.current[id]);
-      setRetryKey(k => k + 1);
-    }
+    if (evicted) setRetryKey(k => k + 1);
   }, [blockRemoteImages, imageWhitelist]);
 
   useLayoutEffect(() => {
@@ -444,7 +384,7 @@ export default function MessagePane({ windowMessageId = null, onWindowClose = nu
     // Skip the cache (or clear a stale blocked entry) when the user has explicitly
     // requested images for this message so we re-fetch with ?remoteImages=1.
     const wantsImages = imagesRequestedRef.current.has(selectedMessageId);
-    const cached = bodyCache.current[selectedMessageId];
+    const cached = bodyCache.get(selectedMessageId);
     if (cached && (cached.html || cached.text)) {
       if (!wantsImages || !cached.hasBlockedRemoteImages) {
         setBody(cached);
@@ -453,7 +393,7 @@ export default function MessagePane({ windowMessageId = null, onWindowClose = nu
         return;
       }
       // Cache has the blocked version but user wants images — evict and re-fetch
-      delete bodyCache.current[selectedMessageId];
+      bodyCache.delete(selectedMessageId);
     }
 
     // Clear previous content immediately so stale body never shows for a new message
@@ -485,16 +425,8 @@ export default function MessagePane({ windowMessageId = null, onWindowClose = nu
     fetchWithRetry(selectedMessageId)
       .then(data => {
         if (cancelled) return;
-        // Only cache if there's real content — empty results can be retried
-        if (data.html || data.text) {
-          bodyCache.current[selectedMessageId] = data;
-          bodyCacheOrder.current.push(selectedMessageId);
-          // Evict oldest entry when cache exceeds 50 messages
-          if (bodyCacheOrder.current.length > 50) {
-            const evicted = bodyCacheOrder.current.shift();
-            delete bodyCache.current[evicted];
-          }
-        }
+        // Only real content is cached (bodyCache.set): empty results can be retried
+        bodyCache.set(selectedMessageId, data);
         setBody(data);
       })
       .catch(err => {
@@ -632,8 +564,9 @@ export default function MessagePane({ windowMessageId = null, onWindowClose = nu
     };
   }, [prepared]);
 
-  // Fade in pane content when switching messages on desktop
-  useEffect(() => {
+  // Fade in pane content when switching messages on desktop. Before the paint: started after it,
+  // the new message showed at full opacity for a frame, then blinked out and faded back in.
+  useLayoutEffect(() => {
     if (isMobile || !selectedMessageId || !paneRef.current) return;
     const el = paneRef.current;
     el.style.animation = 'none';
@@ -641,134 +574,42 @@ export default function MessagePane({ windowMessageId = null, onWindowClose = nu
     el.style.animation = 'pane-fade-in 0.15s ease';
   }, [selectedMessageId]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Swipe-back gesture: right-swipe from left edge returns to message list on mobile
+  // A neighbor's body, loaded ahead into the cache this pane reads first, so a swipe opens a
+  // message that is ready to show (#229).
+  const prefetchBody = useCallback((row) => {
+    if (row) prefetchCachedBody(row.id, imagesRequestedRef.current.has(row.id));
+  }, []);
+
+  // On a desktop too, the next and previous messages are loaded once this one has shown, so j/k
+  // and opening the next after a delete show a message at once instead of waiting on the server
+  // (on a phone the swipe pager does this). Briefly deferred, so a run of j presses does not
+  // fetch every message it passes.
   useEffect(() => {
-    if (!isMobile) return;
-    const el = paneRef.current;
-    if (!el) return;
+    if (isMobile || !body || !selectedMessageId) return undefined;
+    const timer = setTimeout(() => {
+      prefetchBody(adjacentRow('next'));
+      prefetchBody(adjacentRow('prev'));
+    }, 400);
+    return () => clearTimeout(timer);
+  }, [body, selectedMessageId, isMobile, prefetchBody]);
 
-    let startX = 0, startY = 0, dir = null, active = false, fromEdge = false;
-
-    const onStart = (e) => {
-      const t = e.touches[0];
-      startX = t.clientX; startY = t.clientY;
-      fromEdge = t.clientX <= 32;
-      dir = null; active = false;
-    };
-
-    const onMove = (e) => {
-      const t = e.touches[0];
-      const dx = t.clientX - startX;
-      const dy = t.clientY - startY;
-      if (!dir) {
-        if (Math.abs(dx) < 5 && Math.abs(dy) < 5) return;
-        dir = Math.abs(dx) > Math.abs(dy) ? 'h' : 'v';
-      }
-      if (dir === 'v') return;
-      if (fromEdge) {
-        if (dx < 0) return;
-        e.preventDefault();
-        active = true;
-        el.style.transition = 'none';
-        el.style.transform = `translateX(${dx}px)`;
-      } else {
-        if (Math.abs(dx) < 5) return;
-        e.preventDefault();
-        active = true;
-      }
-    };
-
-    const onEnd = (e) => {
-      if (!active) return;
-      active = false;
-      const dx = e.changedTouches[0].clientX - startX;
-      if (fromEdge) {
-        // Prevent the synthesized click that fires ~300ms after touchend.
-        // After swipe-back the pane hides and the list is visible at the same
-        // coordinates — the phantom click would ghost-select a list row.
-        e.preventDefault();
-        if (dx > 80) {
-          el.style.transition = 'transform 0.22s ease';
-          el.style.transform = `translateX(${window.innerWidth}px)`;
-          if (swipeBackTimerRef.current) clearTimeout(swipeBackTimerRef.current);
-          swipeBackTimerRef.current = setTimeout(() => {
-            swipeBackTimerRef.current = null;
-            resetPaneSwipeStyles();
-            if (mountedRef.current) history.back();
-          }, 220);
-        } else {
-          el.style.transition = 'transform 0.25s ease';
-          el.style.transform = 'translateX(0)';
-        }
-      } else {
-        const { messages: msgs, searchResults: sr, searchQuery: sq, selectedMessageId: selId, setSelectedMessage: setSel, updateMessage: updMsg, decrementUnread: decUnread, incrementUnread: incUnread, adjustCategoryCount: adjCat } = useStore.getState();
-        const list = sq.trim() ? sr : msgs;
-        const idx = list.findIndex(m => m.id === selId);
-        let target = null;
-        if (dx < -60 && idx >= 0 && idx < list.length - 1) {
-          target = list[idx + 1];
-        } else if (dx > 60 && idx > 0) {
-          target = list[idx - 1];
-        }
-        if (target) {
-          window.dispatchEvent(new CustomEvent(MESSAGE_OPENING_EVENT));
-          api.getMessageBody(target.id).catch(() => {});
-          setSel(target.id);
-          cancelScheduledMarkRead(autoMarkReadTimerRef.current);
-          autoMarkReadTimerRef.current = null;
-          if (!target.is_read) {
-            const { markReadBehavior, markReadDelay } = useStore.getState();
-            if (markReadBehavior !== 'manual') {
-              const doMarkRead = () => {
-                updMsg(target.id, { is_read: true });
-                decUnread(target.account_id);
-                adjCat(target.category, -1);
-                setPending(target.id, target.account_id);
-                api.bulkRead([target.id], true)
-                  .then(() => {
-                    pendingMarkReadMap.delete(target.id);
-                    completedMarkReadMap.set(target.id, target.account_id);
-                    setTimeout(() => completedMarkReadMap.delete(target.id), 10000);
-                  })
-                  .catch(e => {
-                    console.error('markRead failed:', e.message);
-                    updMsg(target.id, { is_read: false });
-                    incUnread(target.account_id);
-                    adjCat(target.category, 1);
-                    pendingMarkReadMap.delete(target.id);
-                  });
-              };
-              if (markReadBehavior === 'delay') {
-                autoMarkReadTimerRef.current = setTimeout(doMarkRead, (markReadDelay || 1) * 1000);
-              } else {
-                doMarkRead();
-              }
-            }
-          }
-        }
-      }
-    };
-
-    el.addEventListener('touchstart', onStart, { passive: true });
-    el.addEventListener('touchmove', onMove, { passive: false });
-    // Non-passive so onEnd can call e.preventDefault() to suppress the phantom click.
-    el.addEventListener('touchend', onEnd, { passive: false });
-    return () => {
-      el.removeEventListener('touchstart', onStart);
-      el.removeEventListener('touchmove', onMove);
-      el.removeEventListener('touchend', onEnd);
-    };
-  }, [isMobile, setSelectedMessage, resetPaneSwipeStyles]);
+  // Swiping on a phone (#229): from the left edge back to the list (hooks/useSwipeBack.js); left and
+  // right for the next and previous message is the SwipePager around the content below.
+  useSwipeBack({
+    enabled: isMobile && !windowMode,
+    rootRef: paneRef,
+    navKey: selectedMessageId,
+    onBack: closeOpenMessage,
+  });
 
   // Both drafts are built by the shared util, so replying from the list, from the
   // reading pane, from a conversation and from GTD triage all produce the same draft.
   // The body is already loaded here, so it is handed over rather than refetched.
   const loadedBody = async () => body;
 
-  const handleReply = (replyAll = false) => {
+  const handleReply = (replyAll = false, { aiReply = false } = {}) => {
     if (!message) return;
-    setShowReplyMenu(false);
-    openReplyFromMessage(message, { accounts, openCompose, getMessageBody: loadedBody, replyAll });
+    openReplyFromMessage(message, { accounts, folders: useStore.getState().folders, openCompose, getMessageBody: loadedBody, replyAll, aiReply });
   };
 
   const handleForward = () => {
@@ -776,11 +617,19 @@ export default function MessagePane({ windowMessageId = null, onWindowClose = nu
     openForwardFromMessage(message, { openCompose, getMessageBody: loadedBody });
   };
 
+  // The star fills at once, as in the list: the server answers only once the mail server has
+  // the flag, which takes seconds on Gmail. Put back, with a notice, if that fails.
   const handleStarToggle = async () => {
     if (!message) return;
+    const { id } = message;
     const newVal = !message.is_starred;
-    await api.markStarred(message.id, newVal);
-    updateMessage(message.id, { is_starred: newVal });
+    updateMessage(id, { is_starred: newVal });
+    try {
+      await api.markStarred(id, newVal);
+    } catch (err) {
+      updateMessage(id, { is_starred: !newVal });
+      addNotification({ type: 'error', title: t('common.error', { message: err.message }) });
+    }
   };
 
   const handlePrint = () => {
@@ -788,31 +637,11 @@ export default function MessagePane({ windowMessageId = null, onWindowClose = nu
     printInWindow(openPrintWindow(), buildPrintDocument([{ message, body }]));
   };
 
-  // Running an action from the menu also closes it.
-  const runAiAction = (action, opts) => {
-    setShowAiMenu(false);
-    return ai.run(action, opts);
-  };
+  // In-flight runs are deliberately not aborted when the reader moves on: they persist their own
+  // result against the message they were started from (#428), restored per message by useAiActions
+  // (#204). Only dismissal, re-running the same action, and an identity change cancel a run.
+  const runAiAction = (action, opts) => ai.run(action, opts);
   const dismissAiResult = ai.dismiss;
-
-  // A single row in the AI actions dropdown. Shows an accent dot when a result
-  // for that action already exists on the current message.
-  const renderAiItem = (key, label, onClick, opts = {}) => (
-    <div
-      key={key}
-      onClick={onClick}
-      style={{
-        display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8,
-        padding: '8px 10px', cursor: 'pointer', fontSize: 13, borderRadius: 6,
-        color: opts.muted ? 'var(--text-secondary)' : 'var(--text-primary)',
-      }}
-      onMouseEnter={e => e.currentTarget.style.background = 'var(--bg-hover)'}
-      onMouseLeave={e => e.currentTarget.style.background = 'transparent'}
-    >
-      <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{label}</span>
-      {aiResults[key]?.status === 'done' && <span style={{ fontSize: 9, color: 'var(--accent)', flexShrink: 0 }}>●</span>}
-    </div>
-  );
 
   // Keep pane action refs current every render
   paneActionsRef.current = {
@@ -823,6 +652,9 @@ export default function MessagePane({ windowMessageId = null, onWindowClose = nu
     unsubscribe: () => {
       if (!windowMode && message?.list_unsubscribe && !message.unsubscribed_at && unsubscribeStatus !== 'loading' && unsubscribeStatus !== 'done') handleUnsubscribe();
     },
+    // The toolbar's Mark as spam, only where the toolbar shows it (#793).
+    markSpam: () => { if (message && hasSpamFolder && !inSpamFolder) performSingleSpamLabel('spam'); },
+    openMove: () => { if (message && !showMovePicker) handleOpenMovePicker(); },
     loadRemoteImages: async () => {
       if (windowMode || !message) return;
       const id = message.id;
@@ -841,6 +673,18 @@ export default function MessagePane({ windowMessageId = null, onWindowClose = nu
     const onPrintMessage = () => { if (active()) paneActionsRef.current.print?.(); };
     const onUnsubscribe = () => { if (active()) paneActionsRef.current.unsubscribe?.(); };
     const onLoadRemoteImages = () => { if (active()) paneActionsRef.current.loadRemoteImages?.(); };
+    // A message window on top takes the key; the pane behind it does not report a second message.
+    const onMarkSpam = () => {
+      if (!active()) return;
+      if (windowMessageId == null && topOpenMessageWindow(useStore.getState())) return;
+      paneActionsRef.current.markSpam();
+    };
+    // #849: the toolbar's Move picker, opened (never closed) by the shortcut.
+    const onMoveToFolder = () => {
+      if (!active()) return;
+      if (windowMessageId == null && topOpenMessageWindow(useStore.getState())) return;
+      paneActionsRef.current.openMove();
+    };
     const onExplicitUnread = () => {
       if (!active()) return;
       cancelScheduledMarkRead(autoMarkReadTimerRef.current);
@@ -854,6 +698,8 @@ export default function MessagePane({ windowMessageId = null, onWindowClose = nu
     shortcutBus.on('unsubscribe', onUnsubscribe);
     shortcutBus.on('loadRemoteImages', onLoadRemoteImages);
     shortcutBus.on('markUnread', onExplicitUnread);
+    shortcutBus.on('markSpamOpen', onMarkSpam);
+    shortcutBus.on('moveToFolderOpen', onMoveToFolder);
 
     return () => {
       shortcutBus.off('reply',         onReply);
@@ -863,6 +709,8 @@ export default function MessagePane({ windowMessageId = null, onWindowClose = nu
       shortcutBus.off('unsubscribe', onUnsubscribe);
       shortcutBus.off('loadRemoteImages', onLoadRemoteImages);
       shortcutBus.off('markUnread', onExplicitUnread);
+      shortcutBus.off('markSpamOpen', onMarkSpam);
+      shortcutBus.off('moveToFolderOpen', onMoveToFolder);
     };
   }, [windowMessageId]);
 
@@ -872,36 +720,6 @@ export default function MessagePane({ windowMessageId = null, onWindowClose = nu
     // and a run the user is still waiting for must survive that. Identity changes cancel runs
     // instead, from the store, where logout and account switch are actually known about.
   }, []);
-
-  // riskArmed: a risky attachment needs a second click to download; the first
-  // arms the button and shows why. Holds the attachment's part, or DOWNLOAD_ALL.
-  const [riskArmed, setRiskArmed] = useState(null);
-  // viewerStart: index into the previewable attachments the viewer opened on, or null.
-  const [viewerStart, setViewerStart] = useState(null);
-  useEffect(() => { setRiskArmed(null); setViewerStart(null); }, [selectedMessageId]);
-
-  const handleDownload = async (messageId, part, filename) => {
-    setDownloadingPart(part);
-    try {
-      const res = await fetch(`/api/mail/messages/${messageId}/attachments/${encodeURIComponent(part)}`, {
-        credentials: 'include'
-      });
-      if (!res.ok) throw new Error('Download failed');
-      const blob = await res.blob();
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = filename;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      URL.revokeObjectURL(url);
-    } catch (err) {
-      console.error('Download error:', err);
-    } finally {
-      setDownloadingPart(null);
-    }
-  };
 
   const handleOpenMovePicker = useCallback(async () => {
     if (!message) return;
@@ -925,13 +743,36 @@ export default function MessagePane({ windowMessageId = null, onWindowClose = nu
         cancelScheduledMarkRead(autoMarkReadTimerRef.current);
         autoMarkReadTimerRef.current = null;
         cancelScheduledMarkReadFor(message.id);
-        pendingMarkReadMap.delete(message.id);
-        completedMarkReadMap.delete(message.id);
+        clearReadGuard(message.id);
       },
-      update: updateMessage, incrementUnread, decrementUnread, adjustCategoryCount,
+      // The GTD rail shows its own copy of the thread, as the u hotkey keeps it in step.
+      update: (id, fields) => {
+        updateMessage(id, fields);
+        useStore.getState().markGtdThreadRead(message.message_id || message.id, fields.is_read);
+      },
+      incrementUnread, decrementUnread, adjustCategoryCount,
       patch: api.bulkRead,
-    }) && isMobile) setSelectedMessage(null);
-  }, [message, updateMessage, incrementUnread, decrementUnread, adjustCategoryCount, isMobile, setSelectedMessage]);
+    }) && (isMobile || (listFirst && !windowMode))) setSelectedMessage(null);
+  }, [message, updateMessage, incrementUnread, decrementUnread, adjustCategoryCount, isMobile, listFirst, windowMode, setSelectedMessage]);
+
+  // The toolbar's read toggle. It used to render only for a read message, so it vanished the
+  // moment "Mark as unread" worked and the message could not be marked read again from here
+  // (#683). Explicit "mark read" ignores markReadBehavior, as the context menu's does.
+  const handleMarkRead = useCallback(() => {
+    if (!message || message.is_read) return;
+    // A delayed auto-read still pending would mark it read a second time and count it twice.
+    cancelScheduledMarkRead(autoMarkReadTimerRef.current);
+    autoMarkReadTimerRef.current = null;
+    cancelScheduledMarkReadFor(message.id);
+    applyMarkRead(message);
+    useStore.getState().markGtdThreadRead(message.message_id || message.id, true);
+  }, [message]);
+
+  const handleToggleRead = useCallback(() => {
+    if (!message) return;
+    if (message.is_read) handleMarkUnread();
+    else handleMarkRead();
+  }, [message, handleMarkUnread, handleMarkRead]);
 
   const handleEmailClick = useCallback((ev) => {
     const anchor = ev.target.closest('a[href]');
@@ -1037,40 +878,46 @@ export default function MessagePane({ windowMessageId = null, onWindowClose = nu
     if (!message) return;
     setShowMovePicker(false);
     const moved = message;
+    const hold = holdRemoval([moved]);
     advanceSelectionAfterRemoval(moved.id);
     removeMessage(moved.id);
     closeWindowIfWindowed();
-    if (!moved.is_read) decrementUnread(moved.account_id);
+    // Down for unread mail leaving INBOX, up for unread mail moved into it (inboxBadge.js).
+    const moveDelta = inboxMoveDelta(moved, folder);
+    adjustUnread(moved.account_id, moveDelta, { undoable: true });
     let undone = false;
-    const timer = setTimeout(async () => {
+    const timer = holdUndoable(async () => {
       if (undone) return;
       try {
-        await api.bulkMove([moved.id], folder);
+        const result = await api.bulkMove([moved.id], folder);
+        hold.settle(result?.moved ?? [moved.id]);
         useStore.getState().recordRecentFolder({ accountId: moved.account_id, path: folder });
       } catch (err) {
         console.error('Move failed:', err);
+        hold.release();
         useStore.getState().restoreMessages([moved]);
-        if (!moved.is_read) incrementUnread(moved.account_id);
+        adjustUnread(moved.account_id, -moveDelta);
         addNotification({ title: t('message.moved.failTitle'), body: t('message.moved.failBody') });
       }
-    }, 4500);
+    }, UNDO_COMMIT_DELAY_MS);
     addNotification({
       title: t('message.moved.title'),
       body: folder,
       onUndo: () => {
+        // Already sent (a flush, as the page went into the back-forward cache): nothing to undo.
+        if (!releaseUndoable(timer)) return;
         undone = true;
-        clearTimeout(timer);
+        hold.release();
         useStore.getState().restoreMessages([moved]);
-        if (!moved.is_read) incrementUnread(moved.account_id);
+        adjustUnread(moved.account_id, -moveDelta);
       },
     });
-  }, [message, removeMessage, decrementUnread, incrementUnread, addNotification, t, closeWindowIfWindowed]);
+  }, [message, removeMessage, adjustUnread, addNotification, t, closeWindowIfWindowed]);
 
   // Close move picker when the selected message changes and handle click-outside
   useEffect(() => {
     setShowMovePicker(false);
     setShowHeaderModal(false);
-    setShowMoreMenu(false);
     setContextMenu(null);
     setUnsubscribeStatus(null);
     setAiClassifying(false);
@@ -1087,16 +934,26 @@ export default function MessagePane({ windowMessageId = null, onWindowClose = nu
     if (!showMovePicker) setMoveSearch('');
   }, [showMovePicker]);
 
-  const recentForMove = message
-    ? recentMoveTargets(recentFolders, movePickerFolders, {
-        accountId: message.account_id, currentFolder: message.folder,
+  useEffect(() => {
+    if (!showMovePicker) return;
+    const onKey = e => { if (e.key === 'Escape') setShowMovePicker(false); };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [showMovePicker]);
+
+  const movePluginSections = usePluginCollected('move-picker-sections', {
+    account, messages: message ? [message] : [], currentFolder: message?.folder,
+    onClose: () => setShowMovePicker(false), t,
+  });
+  const moveSections = message
+    ? buildMovePickerSections({
+        folders: movePickerFolders, recents: recentFolders, favorites: favoriteFolders,
+        pluginSections: movePluginSections, accountId: message.account_id,
+        currentFolder: message.folder, query: moveSearch,
       })
     : [];
-  const favoritesForMove = message
-    ? favoriteMoveTargets(favoriteFolders, movePickerFolders, {
-        accountId: message.account_id, currentFolder: message.folder, exclude: recentForMove,
-      })
-    : [];
+  const moveFoldersEmpty = movePickerFoldersEmpty(moveSections, movePickerFolders);
+  const closeMovePicker = () => setShowMovePicker(false);
 
   if (!message) {
     // A detached window with no message is mid-close (see auto-close effect above) —
@@ -1156,9 +1013,10 @@ export default function MessagePane({ windowMessageId = null, onWindowClose = nu
     advanceSelectionAfterRemoval(deleted.id);
     removeMessage(deleted.id);
     closeWindowIfWindowed();
-    if (!deleted.is_read) decrementUnread(deleted.account_id);
+    const unreadDelta = inboxShare(deleted, deleted.is_read ? 0 : 1);
+    if (unreadDelta > 0) decrementUnread(deleted.account_id, unreadDelta, { undoable: true });
     let undone = false;
-    const timer = setTimeout(async () => {
+    const timer = holdUndoable(async () => {
       if (undone) return;
       try {
         await api.deleteMessage(deleted.id);
@@ -1166,51 +1024,58 @@ export default function MessagePane({ windowMessageId = null, onWindowClose = nu
       } catch {
         clearDeleteGuard(deleted.id);
         useStore.getState().restoreMessages([deleted]);
-        if (!deleted.is_read) incrementUnread(deleted.account_id);
+        if (unreadDelta > 0) incrementUnread(deleted.account_id, unreadDelta);
         addNotification({ type: 'error', title: t('messageList.deleted.failTitle'), body: t('messageList.deleted.failBody') });
       }
-    }, 4500);
+    }, UNDO_COMMIT_DELAY_MS);
     addNotification({
       title: t('messageList.deleted.title'),
       body: t('messageList.deleted.body'),
       onUndo: () => {
+        // Already sent (a flush, as the page went into the back-forward cache): nothing to undo.
+        if (!releaseUndoable(timer)) return;
         undone = true;
-        clearTimeout(timer);
         clearPendingDelete(deleted.id);
         useStore.getState().restoreMessages([deleted]);
-        if (!deleted.is_read) incrementUnread(deleted.account_id);
+        if (unreadDelta > 0) incrementUnread(deleted.account_id, unreadDelta);
       },
     });
   };
 
   const handleArchive = () => {
     const archived = message;
+    const hold = holdRemoval([archived]);
     advanceSelectionAfterRemoval(archived.id);
     removeMessage(archived.id);
     closeWindowIfWindowed();
-    if (!archived.is_read) decrementUnread(archived.account_id);
+    const unreadDelta = inboxShare(archived, archived.is_read ? 0 : 1);
+    if (unreadDelta > 0) decrementUnread(archived.account_id, unreadDelta, { undoable: true });
     let undone = false;
-    const timer = setTimeout(async () => {
+    const timer = holdUndoable(async () => {
       if (undone) return;
       try {
         const result = await api.bulkArchive([archived.id]);
+        hold.settle(result.archived ?? [archived.id]);
         if (result.noArchiveFolder?.length) {
           addNotification({ title: t('message.archived.noFolderTitle'), body: t('message.archived.noFolderBody') });
         }
       } catch (err) {
         console.error('Archive failed:', err);
+        hold.release();
         addNotification({ title: t('message.archived.failTitle'), body: t('message.archived.failBody') });
       }
-    }, 4500);
+    }, UNDO_COMMIT_DELAY_MS);
     addNotification({
       title: t('message.archived.title'),
       body: archived.subject || t('common.noSubject'),
       onUndo: () => {
+        // Already sent (a flush, as the page went into the back-forward cache): nothing to undo.
+        if (!releaseUndoable(timer)) return;
         undone = true;
-        clearTimeout(timer);
-        const state = useStore.getState();
-        state.setMessages([...state.messages, archived].sort((a, b) => new Date(b.date) - new Date(a.date)));
-        if (!archived.is_read) incrementUnread(archived.account_id);
+        hold.release();
+        // Back into the list it left, not into one opened since (#630).
+        useStore.getState().restoreMessages([archived]);
+        if (unreadDelta > 0) incrementUnread(archived.account_id, unreadDelta);
       },
     });
   };
@@ -1254,7 +1119,7 @@ export default function MessagePane({ windowMessageId = null, onWindowClose = nu
         break;
       case 'markRead':
         // Explicit "mark read" ignores markReadBehavior: the user just asked for it.
-        applyMarkRead(message);
+        handleMarkRead();
         break;
       case 'markUnread':
         handleMarkUnread();
@@ -1292,18 +1157,29 @@ export default function MessagePane({ windowMessageId = null, onWindowClose = nu
       case 'snooze':
         if (data) {
           const snoozedMsg = message;
+          // Held like the other actions (#860), so a list fetched before the request lands cannot
+          // show the message again.
+          const snoozeHold = holdRemoval([snoozedMsg]);
           advanceSelectionAfterRemoval(snoozedMsg.id);
           removeMessage(snoozedMsg.id);
           closeWindowIfWindowed();
-          if (!snoozedMsg.is_read) decrementUnread(snoozedMsg.account_id);
+          if (!snoozedMsg.is_read) decrementUnread(snoozedMsg.account_id, inboxShare(snoozedMsg));
           addNotification({ title: t('message.snoozed.title'), body: snoozedMsg.subject || t('common.noSubject') });
-          api.snoozeMessage(snoozedMsg.id, data).catch(err => {
+          api.snoozeMessage(snoozedMsg.id, data).then(() => { snoozeHold.settle(); return refreshCounts(); }).catch(err => {
             console.error('Snooze failed:', err.message);
+            snoozeHold.release();
             useStore.getState().restoreMessages([snoozedMsg]);
-            if (!snoozedMsg.is_read) incrementUnread(snoozedMsg.account_id);
+            if (!snoozedMsg.is_read) incrementUnread(snoozedMsg.account_id, inboxShare(snoozedMsg));
             addNotification({ title: t('message.snoozed.failTitle'), body: t('message.snoozed.failBody') });
           });
         }
+        break;
+      case 'unsnooze':
+        // Gone from the Snoozed view, so the next one there opens, as after any removal.
+        unsnooze(message, { t, before: (m) => { advanceSelectionAfterRemoval(m.id); closeWindowIfWindowed(); } });
+        break;
+      case 'changeSnooze':
+        if (data) changeSnooze(message, data, { t });
         break;
       case 'createRuleFromMessage': {
         const store = useStore.getState();
@@ -1329,7 +1205,7 @@ export default function MessagePane({ windowMessageId = null, onWindowClose = nu
           await api.setMessageCategory(message.id, newCategory);
           updateMessage(message.id, { category: newCategory });
           const params = message.account_id ? { accountId: message.account_id } : {};
-          api.getCategoryCounts(params).then(d => setCategoryCounts(d.counts || {})).catch(() => {});
+          api.getCategoryCounts(params).then(d => setCategoryCounts(d.counts || {}, d.totals)).catch(() => {});
         } catch (err) {
           console.error('setCategory failed:', err?.message);
         }
@@ -1344,7 +1220,7 @@ export default function MessagePane({ windowMessageId = null, onWindowClose = nu
         if (saved) {
           updateMessage(message.id, { category });
           const params = message.account_id ? { accountId: message.account_id } : {};
-          api.getCategoryCounts(params).then(d => setCategoryCounts(d.counts || {})).catch(() => {});
+          api.getCategoryCounts(params).then(d => setCategoryCounts(d.counts || {}, d.totals)).catch(() => {});
         }
         break;
       }
@@ -1355,7 +1231,7 @@ export default function MessagePane({ windowMessageId = null, onWindowClose = nu
 
   const handleLoadImages = () => {
     imagesRequestedRef.current.add(selectedMessageId);
-    delete bodyCache.current[selectedMessageId];
+    bodyCache.delete(selectedMessageId);
     setRetryKey(k => k + 1);
   };
 
@@ -1366,10 +1242,7 @@ export default function MessagePane({ windowMessageId = null, onWindowClose = nu
     try {
       await addToImageWhitelist({ type: 'address', value: senderEmail });
       // Evict all blocked cache entries so they re-fetch with images unblocked
-      for (const id of Object.keys(bodyCache.current)) {
-        if (bodyCache.current[id]?.hasBlockedRemoteImages) delete bodyCache.current[id];
-      }
-      bodyCacheOrder.current = bodyCacheOrder.current.filter(id => bodyCache.current[id]);
+      bodyCache.evict(cached => cached.hasBlockedRemoteImages);
       setRetryKey(k => k + 1);
     } catch {
       addNotification({ title: t('message.whitelistFail.title'), body: t('message.whitelistFail.body') });
@@ -1383,11 +1256,15 @@ export default function MessagePane({ windowMessageId = null, onWindowClose = nu
     setUnsubscribeStatus('loading');
     const msg = message;
     try {
-      const result = await api.unsubscribeMessage(msg.id);
-      const succeeded = result.type === 'one-click' || result.type === 'url' || result.type === 'mailto';
-      if (!succeeded) { setUnsubscribeStatus('error'); return; }
-      if (result.type === 'url' && result.url) window.open(result.url, '_blank', 'noopener,noreferrer');
-      else if (result.type === 'mailto' && result.mailto) window.open(result.mailto, '_blank', 'noopener,noreferrer');
+      const outcome = unsubscribeOutcome(await api.unsubscribeMessage(msg.id));
+      if (outcome.kind === 'error') { setUnsubscribeStatus('error'); return; }
+      // A URL or mailto is finished by the user, in the page or mail app that opens (#841).
+      if (outcome.kind === 'open') {
+        openUnsubscribeTarget(outcome.target);
+        setUnsubscribeStatus(null);
+        addNotification({ title: t(outcome.noticeKey) });
+        return;
+      }
       setUnsubscribeStatus('done');
       addNotification({
         title: t('message.unsubscribe.done'),
@@ -1396,10 +1273,10 @@ export default function MessagePane({ windowMessageId = null, onWindowClose = nu
           const { removeMessage, decrementUnread, restoreMessages, incrementUnread } = useStore.getState();
           advanceSelectionAfterRemoval(msg.id);
           removeMessage(msg.id);
-          if (!msg.is_read) decrementUnread(msg.account_id);
+          if (!msg.is_read) decrementUnread(msg.account_id, inboxShare(msg));
           api.deleteMessage(msg.id).catch(() => {
             restoreMessages([msg]);
-            if (!msg.is_read) incrementUnread(msg.account_id);
+            if (!msg.is_read) incrementUnread(msg.account_id, inboxShare(msg));
           });
         },
       });
@@ -1420,7 +1297,7 @@ export default function MessagePane({ windowMessageId = null, onWindowClose = nu
         const acct = accounts.find(a => a.id === message.account_id);
         if (acct) {
           const params = message.account_id ? { accountId: message.account_id } : {};
-          api.getCategoryCounts(params).then(d => setCategoryCounts(d.counts || {})).catch(() => {});
+          api.getCategoryCounts(params).then(d => setCategoryCounts(d.counts || {}, d.totals)).catch(() => {});
         }
         addNotification({ title: t('message.aiClassify.done', { category: t(`messageList.categories.${result.category}`) }) });
       }
@@ -1439,10 +1316,7 @@ export default function MessagePane({ windowMessageId = null, onWindowClose = nu
     try {
       await addToImageWhitelist({ type: 'domain', value: senderDomain });
       // Evict all blocked cache entries so they re-fetch with images unblocked
-      for (const id of Object.keys(bodyCache.current)) {
-        if (bodyCache.current[id]?.hasBlockedRemoteImages) delete bodyCache.current[id];
-      }
-      bodyCacheOrder.current = bodyCacheOrder.current.filter(id => bodyCache.current[id]);
+      bodyCache.evict(cached => cached.hasBlockedRemoteImages);
       setRetryKey(k => k + 1);
     } catch {
       addNotification({ title: t('message.whitelistFail.title'), body: t('message.whitelistFail.body') });
@@ -1467,28 +1341,52 @@ export default function MessagePane({ windowMessageId = null, onWindowClose = nu
     } catch { return []; }
   })();
 
+  // Shown dark, and whether this message offers the toggle: only in a dark theme, and only for a
+  // body that can be shown dark (utils/darkScheme.js). The experimental div renderer does not
+  // apply a sender's dark design, so with it HTML stays as sent.
+  const darkCapable = Boolean(message) && !(USE_DIV_RENDER && body?.html);
+  const bodyDark = darkCapable && showDark({ body, themeKey: theme, setting: darkEmailBodies, override: darkChoice[message.id] });
+  const darkToggleShown = darkCapable && isDarkTheme(theme) && canShowDark(body);
+  // What the frame actually shows: HTML asked for dark is left as sent when showing it dark would
+  // make text unreadable (utils/darkBody.js). Until the frame says, it is taken as dark, so the
+  // card does not flash white.
+  const frameResult = darkResult?.id === selectedMessageId ? darkResult : null;
+  const darkRefused = Boolean(body?.html) && bodyDark && frameResult?.requested === true && frameResult.outcome === 'light';
+  const shownDark = bodyDark && !darkRefused;
+  const toggleDark = () => {
+    if (darkRefused) return;
+    setDarkChoice(choice => ({ ...choice, [message.id]: bodyDark ? 'original' : 'dark' }));
+  };
+  const darkToggleLabel = darkRefused ? t('message.cannotShowDark') : shownDark ? t('message.showOriginal') : t('message.showDark');
+
+  // The toolbar's tools, in order: buttons on a desktop, the More menu on a phone (MessageTools).
+  // Reply with AI sits by Reply. A phone's toolbar only just fits its buttons at large font sizes,
+  // so there it is in More.
+  const aiReplyShown = aiReplyAvailable(aiStatus, plaintextEmail);
+  const handleAiReply = () => handleReply(defaultReplyAll, { aiReply: true });
+  const toolItems = message ? [
+    aiReplyShown && isMobile && { key: 'aiReply', label: t('compose.toolbar.aiReply'), icon: <AiReplyIcon />, onClick: handleAiReply },
+    hasSpamFolder && !inSpamFolder && { key: 'spam', label: t('contextMenu.markAsSpam'), icon: <SpamIcon />, onClick: () => performSingleSpamLabel('spam') },
+    inSpamFolder && { key: 'ham', label: t('contextMenu.markAsHam'), icon: <HamIcon />, onClick: () => performSingleSpamLabel('ham') },
+    todoistConnected && { key: 'todoist', label: t('todoist.title'), icon: <TodoistIcon />, onClick: () => setShowTodoistModal(true) },
+    { key: 'read', label: message.is_read ? t('contextMenu.markUnread') : t('contextMenu.markRead'), icon: <ReadStateIcon isRead={message.is_read} />, onClick: handleToggleRead },
+    { key: 'headers', label: t('contextMenu.viewHeaders'), icon: <HeadersIcon />, onClick: () => setShowHeaderModal(true) },
+    // The raw RFC 822 source as an .eml file (#381).
+    { key: 'eml', label: t('message.downloadEml'), icon: <DownloadIcon />, onClick: () => downloadEml(message.id) },
+    { key: 'print', label: t('message.print'), title: withShortcut(t('message.print'), 'printMessage'), icon: <PrintIcon />, onClick: handlePrint },
+    darkToggleShown && { key: 'dark', label: darkToggleLabel, icon: <DarkToggleIcon shownDark={shownDark} />, onClick: toggleDark, pressed: shownDark, disabled: darkRefused },
+  ].filter(Boolean) : [];
+  const aiTools = aiStatus?.enabled && aiStatus?.features?.summarize && body ? {
+    items: [{ ...BUILTIN_SUMMARIZE, label: t('message.summarize') }, ...(aiActions || [])],
+    results: aiResults,
+    onRun: action => runAiAction(action),
+    onManage: () => { setAdminTab('ai-actions'); setShowAdmin(true); },
+  } : null;
+
   // Only messages you sent (or drafts you saved) have a Bcc on record (#585).
   const bccList = Array.isArray(body?.bccAddresses) ? body.bccAddresses : [];
 
   const attachments = body?.attachments || [];
-  const previewable = attachments.filter(att => previewKind(att));
-  // "Download all" hands over every file at once, so it asks first whenever one of them would. While
-  // it does, the link has no href, so a right-click "Save link as", a middle click or a long press has
-  // nothing to fetch; the confirming click starts the download itself.
-  const anyRiskyAttachment = attachments.some(att =>
-    ['block', 'warn'].includes(classifyAttachmentRisk(att.filename, att.type).level));
-  const downloadAllArmed = riskArmed === DOWNLOAD_ALL;
-  const downloadAllUrl = message ? `/api/mail/messages/${message.id}/attachments.zip` : '';
-  const confirmDownloadAll = () => {
-    if (!downloadAllArmed) { setRiskArmed(DOWNLOAD_ALL); return; }
-    setRiskArmed(null);
-    const a = document.createElement('a');
-    a.href = downloadAllUrl;
-    a.download = '';
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-  };
 
   return (
     <div
@@ -1501,19 +1399,19 @@ export default function MessagePane({ windowMessageId = null, onWindowClose = nu
     >
       {isMobile && <style>{`@keyframes mobileSlideIn { from { transform: translateX(100%) } to { transform: translateX(0) } }`}</style>}
 
-      {/* Mobile back bar */}
-      {isMobile && (
+      {/* Back bar: on a phone, and in List first (#596) */}
+      {(isMobile || listFirst) && !windowMode && (
         <div style={{
           display: 'flex', alignItems: 'center', gap: 8,
           paddingTop: 'calc(var(--sat) + 10px)',
-          paddingBottom: 10, paddingLeft: 14, paddingRight: 14,
+          paddingBottom: 'calc(10px - var(--sat-trim))', paddingLeft: 14, paddingRight: 14,
           borderBottom: '1px solid var(--border-subtle)',
           background: 'var(--bg-secondary)', flexShrink: 0,
           boxShadow: paneScrolled ? '0 1px 10px rgba(0,0,0,0.2)' : 'none',
           transition: 'box-shadow 0.2s ease',
         }}>
           <button
-            onClick={() => history.back()}
+            onClick={closeOpenMessage}
             style={{
               background: 'none', border: 'none', color: 'var(--accent)',
               cursor: 'pointer', display: 'flex', alignItems: 'center',
@@ -1565,102 +1463,50 @@ export default function MessagePane({ windowMessageId = null, onWindowClose = nu
         </div>
       )}
 
-      {/* Toolbar — always pinned at top, never scrolls */}
-      <div style={{
-        padding: '8px 16px', borderBottom: '1px solid var(--border-subtle)',
-        display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0,
+      {/* Toolbar, always pinned at top, never scrolls. The buttons are MessageActions', which every
+          message of a conversation shares (#650). On a phone each is a 44 px touch target, edge to edge,
+          giving way down to TOUCH_MIN when a larger font size leaves the row too narrow.
+          A labeled group of plain buttons, each its own Tab stop, rather than role="toolbar", which
+          promises arrow-key movement between them that the pane has never had. */}
+      <div role="group" aria-label={t('shortcuts.groups.messageActions')} style={{
+        padding: isMobile ? '0 8px' : '8px 16px', borderBottom: '1px solid var(--border-subtle)',
+        display: 'flex', alignItems: 'center', gap: isMobile ? 0 : 6, flexShrink: 0,
         boxShadow: paneScrolled ? '0 1px 10px rgba(0,0,0,0.2)' : 'none',
         transition: 'box-shadow 0.2s ease',
       }}>
-        {/* Split Reply button */}
-        <div style={{ position: 'relative', display: 'flex' }}>
-          <PaneBtn onClick={() => handleReply(defaultReplyAll)} style={{ borderRadius: '6px 0 0 6px' }} title={isMobile ? (defaultReplyAll ? t('message.replyAll') : t('message.reply')) : `${defaultReplyAll ? t('message.replyAll') : t('message.reply')}${shortcutLabel(defaultReplyAll ? 'replyAll' : 'reply') ? ` (${shortcutLabel(defaultReplyAll ? 'replyAll' : 'reply')})` : ''}`}>
-            {defaultReplyAll ? (
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75">
-                <polyline points="7 17 2 12 7 7"/><polyline points="13 17 8 12 13 7"/><path d="M20 18v-2a4 4 0 00-4-4H2"/>
-              </svg>
-            ) : (
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75">
-                <polyline points="9 17 4 12 9 7"/><path d="M20 18v-2a4 4 0 00-4-4H4"/>
-              </svg>
-            )}
-          </PaneBtn>
-          <button
-            onClick={() => setShowReplyMenu(v => !v)}
-            title={t('message.replyOptions')}
-            style={{
-              background: 'transparent', border: '1px solid transparent',
-              borderLeft: '1px solid var(--border-subtle)',
-              borderRadius: '0 6px 6px 0', padding: '5px 6px',
-              color: 'var(--text-secondary)', cursor: 'pointer',
-              display: 'flex', alignItems: 'center',
-            }}
-            onMouseEnter={e => e.currentTarget.style.background = 'var(--bg-tertiary)'}
-            onMouseLeave={e => e.currentTarget.style.background = 'transparent'}
-          >
-            <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-              <polyline points="6 9 12 15 18 9"/>
-            </svg>
-          </button>
-          {showReplyMenu && (<>
-            <div onClick={() => setShowReplyMenu(false)} aria-hidden style={{ position: 'fixed', inset: 0, zIndex: 99 }} />
-            <div
-              style={{
-                position: 'absolute', top: '100%', left: 0, marginTop: 4,
-                background: 'var(--bg-elevated)', border: '1px solid var(--border)',
-                borderRadius: 8, overflow: 'hidden', zIndex: 100,
-                boxShadow: '0 4px 20px rgba(0,0,0,0.4)', minWidth: 150,
-              }}
-              onMouseLeave={() => setShowReplyMenu(false)}
-            >
-              {[
-                defaultReplyAll
-                  ? { label: t('message.reply'), replyAll: false }
-                  : { label: t('message.replyAll'), replyAll: true },
-              ].map(opt => (
-                <div
-                  key={opt.label}
-                  onClick={() => handleReply(opt.replyAll)}
-                  style={{
-                    padding: '9px 14px', cursor: 'pointer', fontSize: 13,
-                    color: 'var(--text-primary)',
-                  }}
-                  onMouseEnter={e => e.currentTarget.style.background = 'var(--bg-hover)'}
-                  onMouseLeave={e => e.currentTarget.style.background = 'transparent'}
-                >
-                  {opt.label}
-                </div>
-              ))}
-            </div>
-          </>)}
-        </div>
+        <ReplySplitButton
+          key={`reply-${message.id}-${menuEpoch}`}
+          defaultReplyAll={defaultReplyAll}
+          onReply={handleReply}
+          title={withShortcut(defaultReplyAll ? t('message.replyAll') : t('message.reply'), defaultReplyAll ? 'replyAll' : 'reply')}
+          touch={isMobile}
+        />
 
-        <PaneBtn onClick={handleForward} title={isMobile ? t('message.forward') : `${t('message.forward')}${shortcutLabel('forward') ? ` (${shortcutLabel('forward')})` : ''}`}>
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75">
-            <polyline points="15 17 20 12 15 7"/><path d="M4 18v-2a4 4 0 014-4h12"/>
-          </svg>
-        </PaneBtn>
+        {aiReplyShown && !isMobile && (
+          <ActionBtn onClick={handleAiReply} label={t('compose.toolbar.aiReply')}>
+            <AiReplyIcon />
+          </ActionBtn>
+        )}
 
-        <PaneBtn onClick={handleArchive} title={isMobile ? t('message.archive') : `${t('message.archive')}${shortcutLabel('archive') ? ` (${shortcutLabel('archive')})` : ''}`}>
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75">
-            <rect x="2" y="3" width="20" height="5" rx="1"/>
-            <path d="M4 8v11a1 1 0 001 1h14a1 1 0 001-1V8"/>
-            <polyline points="9 13 12 16 15 13"/>
-            <line x1="12" y1="11" x2="12" y2="16"/>
-          </svg>
-        </PaneBtn>
+        <ActionBtn onClick={handleForward} label={t('message.forward')} title={withShortcut(t('message.forward'), 'forward')} touch={isMobile}>
+          <ForwardIcon />
+        </ActionBtn>
+
+        <ActionBtn onClick={handleArchive} label={t('message.archive')} title={withShortcut(t('message.archive'), 'archive')} touch={isMobile}>
+          <ArchiveIcon />
+        </ActionBtn>
 
         {/* Move to folder */}
-        <div style={{ position: 'relative' }} ref={moveBtnRef}>
-          <PaneBtn onClick={handleOpenMovePicker} title={t('contextMenu.moveToFolder')}>
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75">
-              <path d="M22 19a2 2 0 01-2 2H4a2 2 0 01-2-2V5a2 2 0 012-2h5l2 3h9a2 2 0 012 2z"/>
-            </svg>
-          </PaneBtn>
+        <div style={{ position: 'relative', display: 'flex', ...(isMobile ? { minWidth: TOUCH_MIN } : {}) }} ref={moveBtnRef}>
+          <ActionBtn onClick={handleOpenMovePicker} label={t('contextMenu.moveToFolder')} touch={isMobile} popup expanded={showMovePicker}>
+            <MoveIcon />
+          </ActionBtn>
           {/* Desktop dropdown */}
           {showMovePicker && !isMobile && (<>
             <div onClick={() => setShowMovePicker(false)} aria-hidden style={{ position: 'fixed', inset: 0, zIndex: 199 }} />
-            <div style={{
+            {/* role="dialog": list first, MailApp's Escape leaves an open dialog alone, so Escape
+                closes this picker instead of also closing the message under it. */}
+            <div ref={movePickerRef} role="dialog" aria-label={t('contextMenu.moveToFolder')} onKeyDown={e => pickerKeyDown(e, movePickerRef.current, { onType: ch => setMoveSearch(q => q + ch) })} style={{
               position: 'absolute', top: 'calc(100% + 4px)', left: 0,
               background: 'var(--bg-elevated)', border: '1px solid var(--border)',
               borderRadius: 8, boxShadow: 'var(--shadow-popover)',
@@ -1671,13 +1517,13 @@ export default function MessagePane({ windowMessageId = null, onWindowClose = nu
                 <div style={{ padding: '20px 16px', textAlign: 'center', color: 'var(--text-tertiary)', fontSize: 12 }}>
                   {t('contextMenu.folders.loading')}
                 </div>
-              ) : movePickerFolders.length === 0 ? (
+              ) : movePickerFolders.length === 0 && moveSections.length === 0 ? (
                 <div style={{ padding: '20px 16px', textAlign: 'center', color: 'var(--text-tertiary)', fontSize: 12 }}>
                   {t('contextMenu.folders.empty')}
                 </div>
               ) : (
                 <>
-                  <div style={{ padding: '6px 8px', borderBottom: '1px solid var(--border-subtle)' }}>
+                  {movePickerFolders.length > 0 && <div style={{ padding: '6px 8px', borderBottom: '1px solid var(--border-subtle)' }}>
                     <input
                       autoFocus
                       value={moveSearch}
@@ -1691,90 +1537,44 @@ export default function MessagePane({ windowMessageId = null, onWindowClose = nu
                         outline: 'none',
                       }}
                     />
-                  </div>
+                  </div>}
                   <div style={{ maxHeight: 285, overflowY: 'auto' }}>
-                  {(() => {
-                    const q = moveSearch.trim().toLowerCase();
-                    if (q) {
-                      const filtered = movePickerFolders
-                        .filter(f => f.path !== message.folder && folderMatchesQuery(f, q));
-                      return filtered.length === 0 ? (
-                        <div style={{ padding: '12px 12px', textAlign: 'center', color: 'var(--text-tertiary)', fontSize: 12 }}>
-                          {t('contextMenu.folders.empty')}
-                        </div>
-                      ) : filtered.map(f => (
-                        <button
-                          key={f.path}
-                          onClick={() => handleMoveToFolder(f.path)}
-                          style={{ display: 'flex', alignItems: 'center', gap: 8, width: '100%', padding: '8px 12px', background: 'none', border: 'none', color: 'var(--text-primary)', fontSize: 13, cursor: 'pointer', textAlign: 'left', transition: 'background 0.1s' }}
-                          onMouseEnter={e => e.currentTarget.style.background = 'var(--bg-tertiary)'}
-                          onMouseLeave={e => e.currentTarget.style.background = 'none'}
-                        >
-                          <span style={{ color: 'var(--text-tertiary)', flexShrink: 0 }}><FolderIcon specialUse={f.special_use} /></span>
-                          <FolderPathLabel folder={f} />
-                        </button>
-                      ));
-                    }
+                  {moveSections.map((section, i) => {
+                    const heading = movePickerSectionHeading(section, t);
                     return (
-                      <>
-                        {recentForMove.length > 0 && (
-                          <>
-                            <div style={{ padding: '5px 12px 3px', fontSize: 10, fontWeight: 600, color: 'var(--text-tertiary)', textTransform: 'uppercase', letterSpacing: '0.06em' }}>
-                              {t('contextMenu.folders.recent')}
-                            </div>
-                            {recentForMove.map(f => (
-                              <button
-                                key={`recent-${f.path}`}
-                                onClick={() => handleMoveToFolder(f.path)}
-                                style={{ display: 'flex', alignItems: 'center', gap: 8, width: '100%', padding: '8px 12px', background: 'none', border: 'none', color: 'var(--text-primary)', fontSize: 13, cursor: 'pointer', textAlign: 'left', transition: 'background 0.1s' }}
-                                onMouseEnter={e => e.currentTarget.style.background = 'var(--bg-tertiary)'}
-                                onMouseLeave={e => e.currentTarget.style.background = 'none'}
-                              >
-                                <span style={{ color: 'var(--text-tertiary)', flexShrink: 0 }}><FolderIcon specialUse={f.special_use} /></span>
-                                <FolderPathLabel folder={f} />
-                              </button>
-                            ))}
-                            <div style={{ height: 1, background: 'var(--border-subtle)', margin: '3px 0' }} />
-                          </>
+                      <Fragment key={section.key}>
+                        {heading && (
+                          <div style={{ padding: '5px 12px 3px', fontSize: 10, fontWeight: 600, color: 'var(--text-tertiary)', textTransform: 'uppercase', letterSpacing: '0.06em' }}>
+                            {heading}
+                          </div>
                         )}
-                        {favoritesForMove.length > 0 && (
-                          <>
-                            <div style={{ padding: '5px 12px 3px', fontSize: 10, fontWeight: 600, color: 'var(--text-tertiary)', textTransform: 'uppercase', letterSpacing: '0.06em' }}>
-                              {t('contextMenu.folders.favorites')}
-                            </div>
-                            {favoritesForMove.map(f => (
-                              <button
-                                key={`fav-${f.path}`}
-                                onClick={() => handleMoveToFolder(f.path)}
-                                style={{ display: 'flex', alignItems: 'center', gap: 8, width: '100%', padding: '8px 12px', background: 'none', border: 'none', color: 'var(--text-primary)', fontSize: 13, cursor: 'pointer', textAlign: 'left', transition: 'background 0.1s' }}
-                                onMouseEnter={e => e.currentTarget.style.background = 'var(--bg-tertiary)'}
-                                onMouseLeave={e => e.currentTarget.style.background = 'none'}
-                              >
-                                <span style={{ color: 'var(--text-tertiary)', flexShrink: 0 }}><FolderIcon specialUse={f.special_use} /></span>
-                                <FolderPathLabel folder={f} label={f.favoriteLabel} />
-                              </button>
-                            ))}
-                            <div style={{ height: 1, background: 'var(--border-subtle)', margin: '3px 0' }} />
-                          </>
-                        )}
-                        {movePickerFolders
-                          .filter(f => f.path !== message.folder)
-                          .map(f => (
+                        {section.rows.map(row => {
+                          const isAction = row.kind === 'action';
+                          const f = row.folder;
+                          return (
                             <button
-                              key={f.path}
-                              onClick={() => handleMoveToFolder(f.path)}
+                              key={isAction ? `action-${row.item.key}` : f.path}
+                              data-picker-row={isAction ? 'action' : 'folder'}
+                              tabIndex={-1}
+                              onClick={isAction ? () => runMovePickerAction(row.item, closeMovePicker) : () => handleMoveToFolder(f.path)}
                               style={{ display: 'flex', alignItems: 'center', gap: 8, width: '100%', padding: '8px 12px', background: 'none', border: 'none', color: 'var(--text-primary)', fontSize: 13, cursor: 'pointer', textAlign: 'left', transition: 'background 0.1s' }}
                               onMouseEnter={e => e.currentTarget.style.background = 'var(--bg-tertiary)'}
                               onMouseLeave={e => e.currentTarget.style.background = 'none'}
                             >
-                              <span style={{ color: 'var(--text-tertiary)', flexShrink: 0 }}><FolderIcon specialUse={f.special_use} /></span>
-                              <FolderPathLabel folder={f} />
+                              <span style={{ color: 'var(--text-tertiary)', flexShrink: 0 }}>{isAction ? row.item.renderIcon(13) : <FolderIcon specialUse={f.special_use} />}</span>
+                              {isAction ? <FolderPathLabel label={row.item.label} /> : <FolderPathLabel folder={f} label={f.favoriteLabel} />}
                             </button>
-                          ))
-                        }
-                      </>
+                          );
+                        })}
+                        {(i < moveSections.length - 1 || moveFoldersEmpty) && <div style={{ height: 1, background: 'var(--border-subtle)', margin: '3px 0' }} />}
+                      </Fragment>
                     );
-                  })()}
+                  })}
+                  {moveFoldersEmpty && (
+                    <div style={{ padding: '12px 12px', textAlign: 'center', color: 'var(--text-tertiary)', fontSize: 12 }}>
+                      {t('contextMenu.folders.empty')}
+                    </div>
+                  )}
                   </div>
                 </>
               )}
@@ -1784,250 +1584,28 @@ export default function MessagePane({ windowMessageId = null, onWindowClose = nu
 
         <div style={{ flex: 1 }} />
 
-        {isMobile ? (
-          <div style={{ position: 'relative' }} ref={moreMenuRef}>
-            <PaneBtn onClick={() => setShowMoreMenu(v => !v)} title={t('message.more')}>
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" stroke="none">
-                <circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/>
-              </svg>
-            </PaneBtn>
-            {showMoreMenu && (<>
-              <div onClick={() => setShowMoreMenu(false)} aria-hidden style={{ position: 'fixed', inset: 0, zIndex: 99 }} />
-              <div style={{
-                position: 'absolute', top: '100%', right: 0, marginTop: 4,
-                background: 'var(--bg-elevated)', border: '1px solid var(--border)',
-                borderRadius: 8, overflow: 'hidden', zIndex: 100,
-                boxShadow: '0 4px 20px rgba(0,0,0,0.4)', minWidth: 190,
-              }}>
-                {message.is_read && (
-                  <div
-                    onClick={() => { setShowMoreMenu(false); handleMarkUnread(); }}
-                    style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '11px 14px', cursor: 'pointer', fontSize: 13, color: 'var(--text-primary)', borderBottom: '1px solid var(--border-subtle)' }}
-                    onMouseEnter={e => e.currentTarget.style.background = 'var(--bg-hover)'}
-                    onMouseLeave={e => e.currentTarget.style.background = 'transparent'}
-                  >
-                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75">
-                      <path style={{strokeLinecap: 'round'}} d="M22,10.91v7.09c0,1.1-.9,2-2,2H4c-1.1,0-2-.9-2-2V6c0-1.1.9-2,2-2h11"/>
-                      <polyline style={{strokeLinecap: 'round'} } points="16.36 9.95 12 13 2 6"/>
-                      <circle style={{strokeMiterlimit: 10, fill: 'currentColor'}} cx="19.96" cy="6" r="3"/>
-                    </svg>
-                    {t('contextMenu.markUnread')}
-                  </div>
-                )}
-                {hasSpamFolder && !inSpamFolder && message && (
-                  <div
-                    onClick={() => { performSingleSpamLabel('spam'); setShowMoreMenu(false); }}
-                    style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '11px 14px', cursor: 'pointer', fontSize: 13, color: 'var(--text-primary)', borderBottom: '1px solid var(--border-subtle)' }}
-                    onMouseEnter={e => e.currentTarget.style.background = 'var(--bg-hover)'}
-                    onMouseLeave={e => e.currentTarget.style.background = 'transparent'}
-                  >
-                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75">
-                      <path d="M12 3L4 7v5c0 5 3.5 9.3 8 10.3C16.5 21.3 20 17 20 12V7L12 3z"/>
-                      <line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="16" x2="12.01" y2="16"/>
-                    </svg>
-                    {t('contextMenu.markAsSpam')}
-                  </div>
-                )}
-                {inSpamFolder && message && (
-                  <div
-                    onClick={() => { performSingleSpamLabel('ham'); setShowMoreMenu(false); }}
-                    style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '11px 14px', cursor: 'pointer', fontSize: 13, color: 'var(--text-primary)', borderBottom: '1px solid var(--border-subtle)' }}
-                    onMouseEnter={e => e.currentTarget.style.background = 'var(--bg-hover)'}
-                    onMouseLeave={e => e.currentTarget.style.background = 'transparent'}
-                  >
-                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75">
-                      <path d="M12 3L4 7v5c0 5 3.5 9.3 8 10.3C16.5 21.3 20 17 20 12V7L12 3z"/>
-                      <polyline points="9 12 11 14 15 10"/>
-                    </svg>
-                    {t('contextMenu.markAsHam')}
-                  </div>
-                )}
-                {todoistConnected && (
-                  <div
-                    onClick={() => { setShowTodoistModal(true); setShowMoreMenu(false); }}
-                    style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '11px 14px', cursor: 'pointer', fontSize: 13, color: 'var(--text-primary)', borderBottom: '1px solid var(--border-subtle)' }}
-                    onMouseEnter={e => e.currentTarget.style.background = 'var(--bg-hover)'}
-                    onMouseLeave={e => e.currentTarget.style.background = 'transparent'}
-                  >
-                    <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor">
-                      <path d="M21 0H3C1.35 0 0 1.35 0 3v3.858s3.854 2.24 4.098 2.38c.31.18.694.177 1.004 0 .26-.147 8.02-4.608 8.136-4.675.279-.161.58-.107.748-.01.164.097.606.348.84.48.232.134.221.502.013.622l-9.712 5.59c-.346.2-.69.204-1.048.002C3.478 10.907.998 9.463 0 8.882v2.02l4.098 2.38c.31.18.694.177 1.004 0 .26-.147 8.02-4.609 8.136-4.676.279-.16.58-.106.748-.008.164.096.606.347.84.48.232.133.221.5.013.62-.208.121-9.288 5.346-9.712 5.59-.346.2-.69.205-1.048.002C3.478 14.951.998 13.506 0 12.926v2.02l4.098 2.38c.31.18.694.177 1.004 0 .26-.147 8.02-4.609 8.136-4.676.279-.16.58-.106.748-.009.164.097.606.348.84.48.232.133.221.502.013.622l-9.712 5.59c-.346.199-.69.204-1.048.001C3.478 18.994.998 17.55 0 16.97V21c0 1.65 1.35 3 3 3h18c1.65 0 3-1.35 3-3V3c0-1.65-1.35-3-3-3z"/>
-                    </svg>
-                    {t('todoist.title')}
-                  </div>
-                )}
-                <div
-                  onClick={() => { setShowHeaderModal(true); setShowMoreMenu(false); }}
-                  style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '11px 14px', cursor: 'pointer', fontSize: 13, color: 'var(--text-primary)', borderBottom: '1px solid var(--border-subtle)' }}
-                  onMouseEnter={e => e.currentTarget.style.background = 'var(--bg-hover)'}
-                  onMouseLeave={e => e.currentTarget.style.background = 'transparent'}
-                >
-                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75">
-                    <line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/>
-                    <line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/>
-                  </svg>
-                  {t('contextMenu.viewHeaders')}
-                </div>
-                <div
-                  onClick={() => { handlePrint(); setShowMoreMenu(false); }}
-                  style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '11px 14px', cursor: 'pointer', fontSize: 13, color: 'var(--text-primary)', borderBottom: '1px solid var(--border-subtle)' }}
-                  onMouseEnter={e => e.currentTarget.style.background = 'var(--bg-hover)'}
-                  onMouseLeave={e => e.currentTarget.style.background = 'transparent'}
-                >
-                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75">
-                    <polyline points="6 9 6 2 18 2 18 9"/>
-                    <path d="M6 18H4a2 2 0 01-2-2v-5a2 2 0 012-2h16a2 2 0 012 2v5a2 2 0 01-2 2h-2"/>
-                    <rect x="6" y="14" width="12" height="8"/>
-                  </svg>
-                  {t('message.print')}
-                </div>
-                {/* Download the raw RFC 822 source as an .eml file (#381). */}
-                <div
-                  onClick={() => {
-                    setShowMoreMenu(false);
-                    downloadEml(message.id);
-                  }}
-                  style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '11px 14px', cursor: 'pointer', fontSize: 13, color: 'var(--text-primary)', borderBottom: aiStatus?.enabled && aiStatus?.features?.summarize && body ? '1px solid var(--border-subtle)' : 'none' }}
-                  onMouseEnter={e => e.currentTarget.style.background = 'var(--bg-hover)'}
-                  onMouseLeave={e => e.currentTarget.style.background = 'transparent'}
-                >
-                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75">
-                    <path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4"/>
-                    <polyline points="7 10 12 15 17 10"/>
-                    <line x1="12" y1="15" x2="12" y2="3"/>
-                  </svg>
-                  {t('message.downloadEml')}
-                </div>
-                {aiStatus?.enabled && aiStatus?.features?.summarize && body && (
-                  <div
-                    onClick={() => { setShowMoreMenu(false); runAiAction(BUILTIN_SUMMARIZE); }}
-                    style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '11px 14px', cursor: 'pointer', fontSize: 13, color: 'var(--text-primary)' }}
-                    onMouseEnter={e => e.currentTarget.style.background = 'var(--bg-hover)'}
-                    onMouseLeave={e => e.currentTarget.style.background = 'transparent'}
-                  >
-                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
-                      <path d="m12 3-1.912 5.813a2 2 0 0 1-1.275 1.275L3 12l5.813 1.912a2 2 0 0 1 1.275 1.275L12 21l1.912-5.813a2 2 0 0 1 1.275-1.275L21 12l-5.813-1.912a2 2 0 0 1-1.275-1.275L12 3Z"/>
-                      <path d="M5 3v4M19 17v4M3 5h4M17 19h4"/>
-                    </svg>
-                    {t('message.summarize')}
-                  </div>
-                )}
-                {aiStatus?.enabled && aiStatus?.features?.summarize && body && (aiActions || []).map(a => (
-                  <div
-                    key={a.id}
-                    onClick={() => { setShowMoreMenu(false); runAiAction(a); }}
-                    style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '11px 14px', cursor: 'pointer', fontSize: 13, color: 'var(--text-primary)' }}
-                    onMouseEnter={e => e.currentTarget.style.background = 'var(--bg-hover)'}
-                    onMouseLeave={e => e.currentTarget.style.background = 'transparent'}
-                  >
-                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
-                      <path d="m12 3-1.912 5.813a2 2 0 0 1-1.275 1.275L3 12l5.813 1.912a2 2 0 0 1 1.275 1.275L12 21l1.912-5.813a2 2 0 0 1 1.275-1.275L21 12l-5.813-1.912a2 2 0 0 1-1.275-1.275L12 3Z"/>
-                      <path d="M5 3v4M19 17v4M3 5h4M17 19h4"/>
-                    </svg>
-                    {a.label}
-                  </div>
-                ))}
-              </div>
-            </>)}
-          </div>
-        ) : (
-          <>
-            {hasSpamFolder && !inSpamFolder && message && (
-              <PaneBtn onClick={() => performSingleSpamLabel('spam')} title={t('contextMenu.markAsSpam')}>
-                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75">
-                  <path d="M12 3L4 7v5c0 5 3.5 9.3 8 10.3C16.5 21.3 20 17 20 12V7L12 3z"/>
-                  <line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="16" x2="12.01" y2="16"/>
-                </svg>
-              </PaneBtn>
-            )}
-            {inSpamFolder && message && (
-              <PaneBtn onClick={() => performSingleSpamLabel('ham')} title={t('contextMenu.markAsHam')}>
-                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75">
-                  <path d="M12 3L4 7v5c0 5 3.5 9.3 8 10.3C16.5 21.3 20 17 20 12V7L12 3z"/>
-                  <polyline points="9 12 11 14 15 10"/>
-                </svg>
-              </PaneBtn>
-            )}
-            {todoistConnected && (
-              <PaneBtn onClick={() => setShowTodoistModal(true)} title={t('todoist.title')}>
-                <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor">
-                  <path d="M21 0H3C1.35 0 0 1.35 0 3v3.858s3.854 2.24 4.098 2.38c.31.18.694.177 1.004 0 .26-.147 8.02-4.608 8.136-4.675.279-.161.58-.107.748-.01.164.097.606.348.84.48.232.134.221.502.013.622l-9.712 5.59c-.346.2-.69.204-1.048.002C3.478 10.907.998 9.463 0 8.882v2.02l4.098 2.38c.31.18.694.177 1.004 0 .26-.147 8.02-4.609 8.136-4.676.279-.16.58-.106.748-.008.164.096.606.347.84.48.232.133.221.5.013.62-.208.121-9.288 5.346-9.712 5.59-.346.2-.69.205-1.048.002C3.478 14.951.998 13.506 0 12.926v2.02l4.098 2.38c.31.18.694.177 1.004 0 .26-.147 8.02-4.609 8.136-4.676.279-.16.58-.106.748-.009.164.097.606.348.84.48.232.133.221.502.013.622l-9.712 5.59c-.346.199-.69.204-1.048.001C3.478 18.994.998 17.55 0 16.97V21c0 1.65 1.35 3 3 3h18c1.65 0 3-1.35 3-3V3c0-1.65-1.35-3-3-3z"/>
-                </svg>
-              </PaneBtn>
-            )}
-            {message.is_read && (
-              <PaneBtn onClick={handleMarkUnread} title={t('contextMenu.markUnread')}>
-                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75">
-                  <path style={{strokeLinecap: 'round'}} d="M22,10.91v7.09c0,1.1-.9,2-2,2H4c-1.1,0-2-.9-2-2V6c0-1.1.9-2,2-2h11"/>
-                  <polyline style={{strokeLinecap: 'round'} } points="16.36 9.95 12 13 2 6"/>
-                  <circle style={{strokeMiterlimit: 10, fill: 'currentColor'}} cx="19.96" cy="6" r="3"/>
-                </svg>
-              </PaneBtn>
-            )}
-            <PaneBtn onClick={() => setShowHeaderModal(true)} title={t('contextMenu.viewHeaders')}>
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75">
-                <line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/>
-                <line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/>
-              </svg>
-            </PaneBtn>
-            {/* Desktop has no More menu, so the .eml download (#381) gets its own button. */}
-            <PaneBtn onClick={() => downloadEml(message.id)} title={t('message.downloadEml')}>
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75">
-                <path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4"/>
-                <polyline points="7 10 12 15 17 10"/>
-                <line x1="12" y1="15" x2="12" y2="3"/>
-              </svg>
-            </PaneBtn>
-            <PaneBtn onClick={handlePrint} title={`${t('message.print')}${shortcutLabel('printMessage') ? ` (${shortcutLabel('printMessage')})` : ''}`}>
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75">
-                <polyline points="6 9 6 2 18 2 18 9"/>
-                <path d="M6 18H4a2 2 0 01-2-2v-5a2 2 0 012-2h16a2 2 0 012 2v5a2 2 0 01-2 2h-2"/>
-                <rect x="6" y="14" width="12" height="8"/>
-              </svg>
-            </PaneBtn>
-            {aiStatus?.enabled && aiStatus?.features?.summarize && body && (
-              <div style={{ position: 'relative' }} ref={aiMenuRef}>
-                <PaneBtn onClick={() => setShowAiMenu(v => !v)} title={t('message.aiActions')}
-                  style={Object.keys(aiResults).length ? { color: 'var(--accent)' } : {}}>
-                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
-                    <path d="m12 3-1.912 5.813a2 2 0 0 1-1.275 1.275L3 12l5.813 1.912a2 2 0 0 1 1.275 1.275L12 21l1.912-5.813a2 2 0 0 1 1.275-1.275L21 12l-5.813-1.912a2 2 0 0 1-1.275-1.275L12 3Z"/>
-                    <path d="M5 3v4M19 17v4M3 5h4M17 19h4"/>
-                  </svg>
-                  <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
-                </PaneBtn>
-                {showAiMenu && (<>
-                  <div onClick={() => setShowAiMenu(false)} aria-hidden style={{ position: 'fixed', inset: 0, zIndex: 49 }} />
-                  <div style={{
-                    position: 'absolute', top: '100%', right: 0, marginTop: 6, zIndex: 50, minWidth: 220,
-                    background: 'var(--bg-elevated, var(--bg-secondary))', border: '1px solid var(--border)',
-                    borderRadius: 8, boxShadow: '0 6px 20px rgba(0,0,0,0.25)', padding: 4,
-                  }}>
-                    {renderAiItem(BUILTIN_SUMMARIZE.id, t('message.summarize'), () => runAiAction(BUILTIN_SUMMARIZE))}
-                    {(aiActions || []).map(a => renderAiItem(a.id, a.label, () => runAiAction(a)))}
-                    <div style={{ height: 1, background: 'var(--border-subtle)', margin: '4px 0' }} />
-                    {renderAiItem('__manage', t('message.manageAiActions'), () => { setShowAiMenu(false); setAdminTab('ai-actions'); setShowAdmin(true); }, { muted: true })}
-                  </div>
-                </>)}
-              </div>
-            )}
-          </>
-        )}
+        {/* Keyed by message, so a menu left open does not carry over to the next one. */}
+        <MessageTools key={`tools-${message.id}-${menuEpoch}`} isMobile={isMobile} items={toolItems} ai={aiTools} />
 
-        <PaneBtn onClick={handleStarToggle} title={t('message.star')}>
-          <svg width="15" height="15" viewBox="0 0 24 24"
-            fill={message.is_starred ? 'var(--amber)' : 'none'}
-            stroke={message.is_starred ? 'var(--amber)' : 'currentColor'} strokeWidth="1.75">
-            <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/>
-          </svg>
-        </PaneBtn>
+        <ActionBtn onClick={handleStarToggle} label={t('message.star')} pressed={Boolean(message.is_starred)} touch={isMobile}>
+          <StarIcon filled={message.is_starred} />
+        </ActionBtn>
 
-        <PaneBtn onClick={handleDelete} title={t('message.delete')} danger>
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75">
-            <polyline points="3 6 5 6 21 6"/>
-            <path d="M19 6v14a2 2 0 01-2 2H7a2 2 0 01-2-2V6m3 0V4a1 1 0 011-1h4a1 1 0 011 1v2"/>
-          </svg>
-        </PaneBtn>
+        <ActionBtn onClick={handleDelete} label={t('message.delete')} danger touch={isMobile}>
+          <TrashIcon />
+        </ActionBtn>
       </div>
 
+      {/* Swiping between messages on a phone (#229): the next and previous rows of the list, opened
+          as a click on them does (utils/listSelection.js openAdjacentRow). */}
+      <SwipePager
+        enabled={isMobile && !windowMode}
+        prev={isMobile && !windowMode ? adjacentRow('prev') : null}
+        next={isMobile && !windowMode ? adjacentRow('next') : null}
+        navKey={selectedMessageId}
+        onNavigate={(dir) => openAdjacentRow(dir)}
+        onPrefetch={prefetchBody}
+      >
       {/* Single scroll container — sender card + email body scroll together */}
       <div
         ref={scrollContainerRef}
@@ -2059,7 +1637,7 @@ export default function MessagePane({ windowMessageId = null, onWindowClose = nu
             fontFamily: 'var(--font-display)',
           }}>
             <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
-              <span>
+              <span style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
                 {(() => {
                   const paneSubject = resolvedSubject || message.subject;
                   return (paneSubject && paneSubject !== '(no subject)')
@@ -2068,6 +1646,8 @@ export default function MessagePane({ windowMessageId = null, onWindowClose = nu
                 })()}
               </span>
               <SpamBadge message={message} onClick={(m) => setSpamExplainMessageId(m.id)} />
+              <HeaderTags message={message} />
+              <PluginSlot name="message-header-meta" ctx={{ message, account }} />
             </div>
           </div>
 
@@ -2091,22 +1671,24 @@ export default function MessagePane({ windowMessageId = null, onWindowClose = nu
             <div style={{ flex: 1, minWidth: 0 }}>
               {isMobile ? (
                 <>
-                  <div style={{ fontSize: 14, fontWeight: 600, color: 'var(--text-primary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                  {/* The sender rows wrap, breaking inside a long address if they must, so the
+                      whole name and address show on a narrow screen (#882). */}
+                  <div style={{ fontSize: 14, fontWeight: 600, color: 'var(--text-primary)', overflowWrap: 'anywhere' }}>
                     {message.from_name || message.from_email}
                   </div>
                   {message.from_name && (
-                    <div style={{ fontSize: 12, color: 'var(--text-tertiary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    <div style={{ fontSize: 12, color: 'var(--text-tertiary)', overflowWrap: 'anywhere' }}>
                       {message.from_email}
                     </div>
                   )}
                   {body?.senderEmail && (
-                    <div style={{ fontSize: 12, color: 'var(--text-tertiary)', marginTop: 2, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    <div style={{ fontSize: 12, color: 'var(--text-tertiary)', marginTop: 2, overflowWrap: 'anywhere' }}>
                       <span>{t('message.via')} </span>
                       <span style={{ color: 'var(--text-secondary)' }}>{body.senderName ? `${body.senderName} <${body.senderEmail}>` : body.senderEmail}</span>
                     </div>
                   )}
                   {body?.forwardedFromEmail && (
-                    <div style={{ fontSize: 12, color: 'var(--text-tertiary)', marginTop: 2, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    <div style={{ fontSize: 12, color: 'var(--text-tertiary)', marginTop: 2, overflowWrap: 'anywhere' }}>
                       <span>{t('message.forwardedFrom', { service: body.forwardedVia })} </span>
                       <span style={{ color: 'var(--text-secondary)' }}>{body.forwardedFromName ? `${body.forwardedFromName} <${body.forwardedFromEmail}>` : body.forwardedFromEmail}</span>
                     </div>
@@ -2212,18 +1794,30 @@ export default function MessagePane({ windowMessageId = null, onWindowClose = nu
             {/* Date + account */}
             <div style={{ flexShrink: 0, textAlign: 'right' }}>
               <div style={{ fontSize: 12, color: 'var(--text-tertiary)', whiteSpace: 'nowrap' }}>
-                {message.date ? format(new Date(message.date), isMobile ? 'MMM d, h:mm a' : 'MMM d, yyyy h:mm a') : ''}
+                {formatMessageDateTime(message.date, { withYear: !isMobile })}
               </div>
               <div style={{
                 fontSize: 11, marginTop: 4,
                 display: 'flex', alignItems: 'center', gap: 4, justifyContent: 'flex-end',
               }}>
-                <div style={{
-                  width: 6, height: 6, borderRadius: '50%',
-                  background: message.account_color || 'var(--accent)',
-                }} />
+                <AccountMark accountId={message.account_id} color={message.account_color || 'var(--accent)'} size={6} />
                 <span style={{ color: 'var(--text-tertiary)' }}>{message.account_name}</span>
               </div>
+              {/* With images allowed, open-tracking images are still never loaded (the backend's
+                  image proxy): how many, with the email's other facts. */}
+              {!body?.hasBlockedRemoteImages && body?.trackersBlocked > 0 && (
+                <div title={t('message.trackersBlockedHint')} style={{
+                  fontSize: 11, marginTop: 4, marginLeft: 'auto', maxWidth: 170,
+                  display: 'flex', alignItems: 'center', gap: 4, justifyContent: 'flex-end',
+                  color: 'var(--text-tertiary)',
+                }}>
+                  <svg width="11" height="11" viewBox="0 0 24 24" fill="none"
+                    stroke="currentColor" strokeWidth="2" style={{ flexShrink: 0 }} aria-hidden="true">
+                    <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+                  </svg>
+                  <span>{t('message.trackersBlocked', { count: body.trackersBlocked })}</span>
+                </div>
+              )}
             </div>
           </div>
 
@@ -2232,116 +1826,8 @@ export default function MessagePane({ windowMessageId = null, onWindowClose = nu
         {/* Attachments */}
         {attachments.length > 0 && (
           <div style={{ marginBottom: 20 }}>
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8 }}>
-              <div style={{ fontSize: 12, color: 'var(--text-tertiary)', fontWeight: 500 }}>
-                {t('message.attachment', { count: attachments.length })}
-              </div>
-              {attachments.length > 1 && (
-                <a
-                  {...(anyRiskyAttachment ? {
-                    role: 'button',
-                    tabIndex: 0,
-                    onClick: confirmDownloadAll,
-                    onKeyDown: e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); confirmDownloadAll(); } },
-                  } : { href: downloadAllUrl, download: true })}
-                  style={{
-                    fontSize: 12, color: downloadAllArmed ? 'var(--red)' : 'var(--accent)', textDecoration: 'none',
-                    display: 'flex', alignItems: 'center', gap: 4, cursor: 'pointer',
-                  }}
-                >
-                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                    <path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4"/>
-                    <polyline points="7 10 12 15 17 10"/>
-                    <line x1="12" y1="15" x2="12" y2="3"/>
-                  </svg>
-                  {downloadAllArmed
-                    ? t('message.attachmentRisk.armed', { label: t('message.downloadAll') })
-                    : t('message.downloadAll')}
-                </a>
-              )}
-            </div>
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
-              {attachments.map((att, i) => {
-                const risk = classifyAttachmentRisk(att.filename, att.type);
-                const risky = risk.level === 'block' || risk.level === 'warn';
-                const riskColor = risk.level === 'block' ? 'var(--red)' : risk.level === 'warn' ? 'var(--amber)' : 'var(--text-tertiary)';
-                const armed = riskArmed === att.part;
-                const canPreview = previewable.includes(att);
-                const riskText = risk.level === 'ok' ? '' : risk.doubleExt
-                  ? t('message.attachmentRisk.doubleExt', { ext: risk.doubleExt })
-                  : t(`message.attachmentRisk.${risk.level}`, { ext: risk.ext });
-                return (
-                <button
-                  key={i}
-                  title={canPreview ? t('message.preview.open') : undefined}
-                  onClick={() => {
-                    if (risky && !armed) { setRiskArmed(att.part); return; }
-                    setRiskArmed(null);
-                    if (canPreview) { setViewerStart(previewable.indexOf(att)); return; }
-                    handleDownload(message.id, att.part, att.filename);
-                  }}
-                  disabled={downloadingPart === att.part}
-                  style={{
-                    display: 'flex', alignItems: 'center', gap: 8,
-                    padding: '8px 12px', borderRadius: 8,
-                    background: 'var(--bg-secondary)',
-                    border: `1px solid ${risky ? riskColor : 'var(--border)'}`,
-                    cursor: downloadingPart === att.part ? 'wait' : 'pointer',
-                    color: 'var(--text-primary)',
-                    transition: 'background 0.1s',
-                    maxWidth: 240,
-                  }}
-                  onMouseEnter={e => e.currentTarget.style.background = 'var(--bg-tertiary)'}
-                  onMouseLeave={e => e.currentTarget.style.background = 'var(--bg-secondary)'}
-                >
-                  <span style={{ display: 'flex', flexShrink: 0, color: 'var(--text-secondary)' }}>{fileIcon(att.type)}</span>
-                  <div style={{ minWidth: 0, textAlign: 'left' }}>
-                    <div style={{
-                      fontSize: 12, fontWeight: 500,
-                      overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
-                    }}>
-                      {att.filename}
-                    </div>
-                    <div style={{ fontSize: 11, color: 'var(--text-tertiary)' }}>
-                      {downloadingPart === att.part ? t('message.downloading') : formatBytes(att.size)}
-                    </div>
-                    {risk.level !== 'ok' && (
-                      <div style={{ fontSize: 11, color: riskColor, fontWeight: risk.level === 'block' ? 600 : 400, whiteSpace: 'normal' }}>
-                        {armed ? t('message.attachmentRisk.armed', { label: riskText }) : riskText}
-                      </div>
-                    )}
-                  </div>
-                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none"
-                    stroke="var(--text-tertiary)" strokeWidth="2" style={{ flexShrink: 0 }}>
-                    {canPreview ? (
-                      <>
-                        <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/>
-                        <circle cx="12" cy="12" r="3"/>
-                      </>
-                    ) : (
-                      <>
-                        <path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4"/>
-                        <polyline points="7 10 12 15 17 10"/>
-                        <line x1="12" y1="15" x2="12" y2="3"/>
-                      </>
-                    )}
-                  </svg>
-                </button>
-                );
-              })}
-            </div>
+            <AttachmentStrip key={message.id} messageId={message.id} attachments={attachments} />
           </div>
-        )}
-
-        {viewerStart !== null && message && previewable.length > 0 && (
-          <AttachmentViewer
-            key={`${message.id}:${viewerStart}`}
-            messageId={message.id}
-            attachments={previewable}
-            startIndex={viewerStart}
-            onClose={() => setViewerStart(null)}
-            onDownloadFallback={att => handleDownload(message.id, att.part, att.filename)}
-          />
         )}
 
         {/* AI action results — pinned boxes above the message (#204) */}
@@ -2396,7 +1882,7 @@ export default function MessagePane({ windowMessageId = null, onWindowClose = nu
               </div>
             </div>
             <button
-              onClick={() => { delete bodyCache.current[selectedMessageId]; setRetryKey(k => k + 1); }}
+              onClick={() => { bodyCache.delete(selectedMessageId); setRetryKey(k => k + 1); }}
               style={{
                 background: 'var(--bg-secondary)', border: '1px solid var(--border)',
                 borderRadius: 6, padding: '6px 14px', cursor: 'pointer',
@@ -2417,7 +1903,7 @@ export default function MessagePane({ windowMessageId = null, onWindowClose = nu
               {t('message.noContent')}
             </div>
             <button
-              onClick={() => { delete bodyCache.current[selectedMessageId]; setRetryKey(k => k + 1); }}
+              onClick={() => { bodyCache.delete(selectedMessageId); setRetryKey(k => k + 1); }}
               style={{
                 background: 'var(--bg-secondary)', border: '1px solid var(--border)',
                 borderRadius: 6, padding: '6px 14px', cursor: 'pointer',
@@ -2437,33 +1923,7 @@ export default function MessagePane({ windowMessageId = null, onWindowClose = nu
         <div style={{ padding: isMobile ? '0 0 16px' : '0 28px 24px' }}>
           {/* Unsubscribe banner — shown for newsletter messages that have a List-Unsubscribe header */}
           {message.list_unsubscribe && !message.unsubscribed_at && unsubscribeStatus !== 'done' && (
-            <div className="msg-notice" style={{
-              marginBottom: 10, padding: '9px 14px',
-              background: 'var(--bg-secondary)',
-              border: '1px solid var(--border)',
-              borderLeft: '3px solid var(--text-tertiary)',
-              borderRadius: 8,
-              display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap',
-              fontSize: 12, color: 'var(--text-secondary)',
-            }}>
-              <span style={{ flex: 1 }}>{t('message.unsubscribe.info')}</span>
-              <button
-                onClick={handleUnsubscribe}
-                disabled={unsubscribeStatus === 'loading'}
-                style={{
-                  background: 'none', border: '1px solid var(--border)',
-                  borderRadius: 5, padding: '3px 9px',
-                  cursor: unsubscribeStatus === 'loading' ? 'default' : 'pointer',
-                  color: unsubscribeStatus === 'error' ? 'var(--red, #e53e3e)' : 'var(--text-primary)',
-                  fontSize: 11, fontWeight: 500,
-                  opacity: unsubscribeStatus === 'loading' ? 0.5 : 1,
-                }}
-              >
-                {unsubscribeStatus === 'loading' ? t('common.loading') :
-                 unsubscribeStatus === 'error' ? t('message.unsubscribe.error') :
-                 t('message.unsubscribe.button')}
-              </button>
-            </div>
+            <UnsubscribeNotice status={unsubscribeStatus} onUnsubscribe={handleUnsubscribe} />
           )}
 
           {/* AI classify banner — shown for messages with no category signal when AI is available */}
@@ -2496,52 +1956,22 @@ export default function MessagePane({ windowMessageId = null, onWindowClose = nu
           )}
 
           {body.hasBlockedRemoteImages && (
-            <div className="msg-notice" style={{
-              marginBottom: 10, padding: '9px 14px',
-              background: 'var(--bg-secondary)',
-              border: '1px solid var(--border)',
-              borderLeft: '3px solid var(--accent)',
-              borderRadius: 8,
-              display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap',
-              fontSize: 12, color: 'var(--text-secondary)',
-            }}>
-              <svg width="13" height="13" viewBox="0 0 24 24" fill="none"
-                stroke="var(--accent)" strokeWidth="2" style={{ flexShrink: 0 }}>
-                <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
-              </svg>
-              <span>{t('message.remoteImagesBlocked')}</span>
-              <div style={{ display: 'flex', gap: 6, marginLeft: 'auto', flexWrap: 'wrap' }}>
-                {[
-                  { label: t('message.loadImages'), handler: handleLoadImages, disabled: false },
-                  message.from_email && {
-                    label: t('message.allowSender', { email: message.from_email }),
-                    handler: handleAllowSender, disabled: savingAllow,
-                  },
-                  (message.from_email?.includes('@')) && {
-                    label: t('message.allowDomain', { domain: message.from_email.split('@')[1] }),
-                    handler: handleAllowDomain, disabled: savingAllow,
-                  },
-                ].filter(Boolean).map(({ label, handler, disabled }) => (
-                  <button key={label} onClick={handler} disabled={disabled}
-                    style={{
-                      background: 'none', border: '1px solid var(--border)',
-                      borderRadius: 5, padding: '3px 9px', cursor: disabled ? 'default' : 'pointer',
-                      color: 'var(--accent)', fontSize: 11, fontWeight: 500,
-                      opacity: disabled ? 0.5 : 1,
-                    }}
-                    onMouseEnter={e => { if (!disabled) e.currentTarget.style.background = 'var(--bg-tertiary)'; }}
-                    onMouseLeave={e => { e.currentTarget.style.background = 'none'; }}
-                  >{label}</button>
-                ))}
-              </div>
-            </div>
+            <RemoteImagesNotice
+              fromEmail={message.from_email}
+              onLoad={handleLoadImages}
+              onAllowSender={handleAllowSender}
+              onAllowDomain={handleAllowDomain}
+              saving={savingAllow}
+            />
           )}
           <div className="msg-card" style={{
             position: 'relative',
             padding: '14px 16px 12px',
-            background: 'white',
+            // The frame's own background, so the card and the body read as one surface: the
+            // sender's dark background where their design sets one, otherwise the theme's.
+            background: shownDark ? (frameResult?.surface || 'var(--bg-primary)') : 'white',
             borderRadius: isMobile ? 0 : 10,
-            border: isMobile ? 'none' : '1px solid var(--border-subtle)',
+            border: isMobile || shownDark ? 'none' : '1px solid var(--border-subtle)',
             overflow: 'hidden',
             // contain:layout establishes a containing block for any position:fixed
             // descendants (including the inner email div if email CSS repositions it).
@@ -2577,6 +2007,8 @@ export default function MessagePane({ windowMessageId = null, onWindowClose = nu
               <MessageBodyView
                 iframeRef={iframeRef}
                 body={body}
+                dark={bodyDark}
+                onDarkResult={result => setDarkResult({ id: selectedMessageId, ...result })}
                 messageId={selectedMessageId}
                 emailScaleRef={emailScaleRef}
                 hasNativeContextTarget={hasNativeContextTarget}
@@ -2593,26 +2025,7 @@ export default function MessagePane({ windowMessageId = null, onWindowClose = nu
           padding: isMobile ? '0 0px 16px' : '0 28px 24px',
         }}>
           {message.list_unsubscribe && !message.unsubscribed_at && unsubscribeStatus !== 'done' && (
-            <div className="msg-notice" style={{
-              marginBottom: 10, padding: '9px 14px',
-              background: 'var(--bg-secondary)', border: '1px solid var(--border)',
-              borderLeft: '3px solid var(--text-tertiary)', borderRadius: 8,
-              display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap',
-              fontSize: 12, color: 'var(--text-secondary)',
-            }}>
-              <span style={{ flex: 1 }}>{t('message.unsubscribe.info')}</span>
-              <button onClick={handleUnsubscribe} disabled={unsubscribeStatus === 'loading'}
-                style={{
-                  background: 'none', border: '1px solid var(--border)', borderRadius: 5,
-                  padding: '3px 9px', cursor: unsubscribeStatus === 'loading' ? 'default' : 'pointer',
-                  color: unsubscribeStatus === 'error' ? 'var(--red, #e53e3e)' : 'var(--text-primary)',
-                  fontSize: 11, fontWeight: 500, opacity: unsubscribeStatus === 'loading' ? 0.5 : 1,
-                }}>
-                {unsubscribeStatus === 'loading' ? t('common.loading') :
-                 unsubscribeStatus === 'error' ? t('message.unsubscribe.error') :
-                 t('message.unsubscribe.button')}
-              </button>
-            </div>
+            <UnsubscribeNotice status={unsubscribeStatus} onUnsubscribe={handleUnsubscribe} />
           )}
           {!message.category && (categorizationEnabled || accounts.find(a => a.id === message.account_id)?.categorization_enabled) && aiStatus?.enabled && (
             <div className="msg-notice" style={{
@@ -2637,10 +2050,10 @@ export default function MessagePane({ windowMessageId = null, onWindowClose = nu
           <div className="msg-card" style={{
             margin: 0, padding: '14px 16px 12px',
             whiteSpace: 'pre-wrap', wordBreak: 'break-word',
-            fontSize: 14, color: '#1a1a1a', lineHeight: 1.7,
-            fontFamily: 'DM Sans, sans-serif', background: 'white',
+            fontSize: 14, color: bodyDark ? 'var(--text-primary)' : '#1a1a1a', lineHeight: 1.7,
+            fontFamily: 'DM Sans, sans-serif', background: bodyDark ? 'var(--bg-primary)' : 'white',
             borderRadius: isMobile ? 0 : 10,
-            border: isMobile ? 'none' : '1px solid var(--border-subtle)',
+            border: isMobile || bodyDark ? 'none' : '1px solid var(--border-subtle)',
             overflow: 'hidden',
           }}
             // <body> is translate="no" so a browser translator cannot break React's DOM (see
@@ -2653,6 +2066,7 @@ export default function MessagePane({ windowMessageId = null, onWindowClose = nu
         </div>
       )}
       </div>{/* end single scroll container */}
+      </SwipePager>
 
       {/* Mobile move-to-folder bottom sheet */}
       {showMovePicker && isMobile && (
@@ -2665,7 +2079,7 @@ export default function MessagePane({ windowMessageId = null, onWindowClose = nu
               backdropFilter: 'blur(4px)', WebkitBackdropFilter: 'blur(4px)',
             }}
           />
-          <div style={{
+          <div role="dialog" aria-label={t('contextMenu.moveToFolder')} style={{
             position: 'fixed', left: 0, right: 0, bottom: 0,
             zIndex: 3001,
             background: 'var(--bg-secondary)',
@@ -2694,89 +2108,47 @@ export default function MessagePane({ windowMessageId = null, onWindowClose = nu
                 }}
               />
             </div>
-            <div style={{ borderTop: '1px solid var(--border-subtle)', overflowY: 'auto', maxHeight: '60vh' }}>
+            <div style={{ borderTop: '1px solid var(--border-subtle)', overflowY: 'auto', maxHeight: descaleCss('60vh') }}>
               {movePickerLoading ? (
                 <div style={{ padding: '24px', textAlign: 'center', color: 'var(--text-tertiary)', fontSize: 13 }}>
                   {t('contextMenu.folders.loading')}
                 </div>
-              ) : movePickerFolders.length === 0 ? (
-                <div style={{ padding: '24px', textAlign: 'center', color: 'var(--text-tertiary)', fontSize: 13 }}>
-                  {t('contextMenu.folders.empty')}
-                </div>
-              ) : (() => {
-                const q = moveSearch.trim().toLowerCase();
-                if (q) {
-                  const filtered = movePickerFolders
-                    .filter(f => f.path !== message.folder && folderMatchesQuery(f, q));
-                  return filtered.length === 0 ? (
-                    <div style={{ padding: '24px', textAlign: 'center', color: 'var(--text-tertiary)', fontSize: 13 }}>
-                      {t('contextMenu.folders.empty')}
-                    </div>
-                  ) : filtered.map(f => (
-                    <button
-                      key={f.path}
-                      onClick={() => handleMoveToFolder(f.path)}
-                      style={{ display: 'flex', alignItems: 'center', gap: 14, width: '100%', minHeight: 48, padding: '0 20px', background: 'none', border: 'none', borderBottom: '1px solid var(--border-subtle)', color: 'var(--text-primary)', fontSize: 15, cursor: 'pointer', textAlign: 'left' }}
-                    >
-                      <span style={{ color: 'var(--text-tertiary)', flexShrink: 0 }}><FolderIcon specialUse={f.special_use} size={18} /></span>
-                      <FolderPathLabel folder={f} />
-                    </button>
-                  ));
-                }
-                return (
-                  <>
-                    {recentForMove.length > 0 && (
-                      <>
+              ) : (
+                <>
+                {moveSections.map((section, i) => {
+                  const heading = movePickerSectionHeading(section, t);
+                  return (
+                    <Fragment key={section.key}>
+                      {heading && (
                         <div style={{ padding: '8px 20px 4px', fontSize: 11, fontWeight: 600, color: 'var(--text-tertiary)', textTransform: 'uppercase', letterSpacing: '0.06em' }}>
-                          {t('contextMenu.folders.recent')}
+                          {heading}
                         </div>
-                        {recentForMove.map(f => (
+                      )}
+                      {section.rows.map(row => {
+                        const isAction = row.kind === 'action';
+                        const f = row.folder;
+                        return (
                           <button
-                            key={`recent-${f.path}`}
-                            onClick={() => handleMoveToFolder(f.path)}
+                            key={isAction ? `action-${row.item.key}` : f.path}
+                            onClick={isAction ? () => runMovePickerAction(row.item, closeMovePicker) : () => handleMoveToFolder(f.path)}
                             style={{ display: 'flex', alignItems: 'center', gap: 14, width: '100%', minHeight: 48, padding: '0 20px', background: 'none', border: 'none', borderBottom: '1px solid var(--border-subtle)', color: 'var(--text-primary)', fontSize: 15, cursor: 'pointer', textAlign: 'left' }}
                           >
-                            <span style={{ color: 'var(--text-tertiary)', flexShrink: 0 }}><FolderIcon specialUse={f.special_use} size={18} /></span>
-                            <FolderPathLabel folder={f} />
+                            <span style={{ color: 'var(--text-tertiary)', flexShrink: 0 }}>{isAction ? row.item.renderIcon(18) : <FolderIcon specialUse={f.special_use} size={18} />}</span>
+                            {isAction ? <FolderPathLabel label={row.item.label} /> : <FolderPathLabel folder={f} label={f.favoriteLabel} />}
                           </button>
-                        ))}
-                        <div style={{ height: 1, background: 'var(--border-subtle)', margin: '3px 0' }} />
-                      </>
-                    )}
-                    {favoritesForMove.length > 0 && (
-                      <>
-                        <div style={{ padding: '8px 20px 4px', fontSize: 11, fontWeight: 600, color: 'var(--text-tertiary)', textTransform: 'uppercase', letterSpacing: '0.06em' }}>
-                          {t('contextMenu.folders.favorites')}
-                        </div>
-                        {favoritesForMove.map(f => (
-                          <button
-                            key={`fav-${f.path}`}
-                            onClick={() => handleMoveToFolder(f.path)}
-                            style={{ display: 'flex', alignItems: 'center', gap: 14, width: '100%', minHeight: 48, padding: '0 20px', background: 'none', border: 'none', borderBottom: '1px solid var(--border-subtle)', color: 'var(--text-primary)', fontSize: 15, cursor: 'pointer', textAlign: 'left' }}
-                          >
-                            <span style={{ color: 'var(--text-tertiary)', flexShrink: 0 }}><FolderIcon specialUse={f.special_use} size={18} /></span>
-                            <FolderPathLabel folder={f} label={f.favoriteLabel} />
-                          </button>
-                        ))}
-                        <div style={{ height: 1, background: 'var(--border-subtle)', margin: '3px 0' }} />
-                      </>
-                    )}
-                    {movePickerFolders
-                      .filter(f => f.path !== message.folder)
-                      .map(f => (
-                        <button
-                          key={f.path}
-                          onClick={() => handleMoveToFolder(f.path)}
-                          style={{ display: 'flex', alignItems: 'center', gap: 14, width: '100%', minHeight: 48, padding: '0 20px', background: 'none', border: 'none', borderBottom: '1px solid var(--border-subtle)', color: 'var(--text-primary)', fontSize: 15, cursor: 'pointer', textAlign: 'left' }}
-                        >
-                          <span style={{ color: 'var(--text-tertiary)', flexShrink: 0 }}><FolderIcon specialUse={f.special_use} size={18} /></span>
-                          <FolderPathLabel folder={f} />
-                        </button>
-                      ))
-                    }
-                  </>
-                );
-              })()}
+                        );
+                      })}
+                      {i < moveSections.length - 1 && <div style={{ height: 6 }} />}
+                    </Fragment>
+                  );
+                })}
+                {moveFoldersEmpty && (
+                  <div style={{ padding: '24px', textAlign: 'center', color: 'var(--text-tertiary)', fontSize: 13 }}>
+                    {t('contextMenu.folders.empty')}
+                  </div>
+                )}
+                </>
+              )}
             </div>
           </div>
         </>
@@ -2929,29 +2301,3 @@ export default function MessagePane({ windowMessageId = null, onWindowClose = nu
     </div>
   );
 }
-
-function PaneBtn({ children, onClick, title, danger, style: extraStyle }) {
-  const [hov, setHov] = useState(false);
-  return (
-    <button
-      onClick={onClick}
-      title={title}
-      className="btn-press"
-      onMouseEnter={() => setHov(true)}
-      onMouseLeave={() => setHov(false)}
-      style={{
-        background: hov ? (danger ? 'rgba(248,113,113,0.1)' : 'var(--bg-tertiary)') : 'transparent',
-        border: '1px solid ' + (hov ? (danger ? 'rgba(248,113,113,0.3)' : 'var(--border)') : 'transparent'),
-        borderRadius: 6, padding: '6px 8px',
-        color: danger ? (hov ? 'var(--red)' : 'var(--text-tertiary)') : 'var(--text-secondary)',
-        cursor: 'pointer', fontSize: 13,
-        display: 'flex', alignItems: 'center', gap: 5,
-        transition: 'all 0.1s',
-        ...extraStyle,
-      }}
-    >
-      {children}
-    </button>
-  );
-}
-

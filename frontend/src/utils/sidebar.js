@@ -30,6 +30,29 @@ export function hasRenderedInbox(folders, {
   return !isHidden || Boolean(showingHidden);
 }
 
+// Hidden folders are kept per account as a list of paths in the user's preferences. A folder
+// deleted or renamed at the provider leaves its path in that list (#694), so the sidebar counts
+// and reveals only the hidden folders that still exist. The path itself is kept: a folder missing
+// from LIST is not proof it is gone for good (Gmail's "Show in IMAP" setting, a renamed folder
+// renamed back), and when it comes back it stays hidden, as the user left it.
+export function existingHiddenPaths(hiddenPaths, folders) {
+  if (!Array.isArray(hiddenPaths) || !Array.isArray(folders)) return [];
+  const present = new Set(folders.map(folder => folder?.path));
+  return hiddenPaths.filter(path => present.has(path));
+}
+
+// The hidden paths after MailFlow itself renames a folder (its subfolders move with it, as IMAP
+// RENAME moves them) or deletes one (newPath null: only that folder goes, as with IMAP DELETE).
+export function moveHiddenPaths(hiddenPaths, oldPath, newPath, folders = []) {
+  if (!Array.isArray(hiddenPaths)) return [];
+  if (newPath == null) return hiddenPaths.filter(path => path !== oldPath);
+  const prefix = oldPath + delimiterFor(folders);
+  return hiddenPaths.map(path => {
+    if (path === oldPath) return newPath;
+    return path.startsWith(prefix) ? newPath + path.slice(oldPath.length) : path;
+  });
+}
+
 export const FOLDER_ORDER_DRAG_TYPE = 'application/x-mailflow-folder-order';
 
 function delimiterFor(folders) {
@@ -181,6 +204,17 @@ export function buildFolderTree(folders, savedOrder = []) {
   return roots;
 }
 
+// The parent a folder is drawn under in the sidebar, as buildFolderTree places it: '' for the
+// top level. A special-use folder (Drafts, Sent, Trash...) is drawn at the top level wherever it
+// is on the server, as is a folder whose parent does not exist, so for Gmail's [Gmail]/Drafts that
+// is '', not '[Gmail]' (#801).
+function drawnParent(folderPath, folders, delimiter, knownPaths) {
+  const folder = folders.find(f => f?.path === folderPath);
+  if (isRootSpecialUse(folder)) return '';
+  const parentPath = folderParent(folderPath, delimiter);
+  return parentPath && parentPath !== folderPath && knownPaths.has(parentPath) ? parentPath : '';
+}
+
 export function reorderFolderPaths(
   folders,
   savedOrder,
@@ -193,11 +227,14 @@ export function reorderFolderPaths(
   const delimiter = delimiterFor(safeFolders);
   const current = normalizeFolderOrder(safeFolders, savedOrder);
   const known = new Set(current);
+  // Siblings as drawn, not as stored: the sidebar offers a drop between any two folders it shows
+  // side by side, and refusing one it offered did nothing, with no error (#801).
+  const drawn = new Set(folderPathsWithAncestors(safeFolders));
   if (
     draggedPath === targetPath
     || !known.has(draggedPath)
     || !known.has(targetPath)
-    || folderParent(draggedPath, delimiter) !== folderParent(targetPath, delimiter)
+    || drawnParent(draggedPath, safeFolders, delimiter, drawn) !== drawnParent(targetPath, safeFolders, delimiter, drawn)
   ) return null;
 
   const next = current.filter(folderPath => folderPath !== draggedPath);
@@ -206,6 +243,18 @@ export function reorderFolderPaths(
   return next.every((folderPath, index) => folderPath === current[index])
     ? null
     : next;
+}
+
+// The server moves a message within its own account, so one from another account dropped here
+// would land in a same-named folder of that account, or fail. Those stay where they are.
+export function splitMessageDrop(messages, targetAccountId, targetFolder) {
+  const moving = [];
+  let otherAccount = 0;
+  for (const message of messages) {
+    if (message.account_id !== targetAccountId) otherAccount++;
+    else if (message.folder !== targetFolder) moving.push(message);
+  }
+  return { moving, otherAccount };
 }
 
 export function folderDropPosition(clientY, rect) {

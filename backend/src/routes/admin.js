@@ -8,17 +8,24 @@ import { decrypt, encrypt } from '../services/encryption.js';
 import { validateHost, resolveForConnection } from '../services/hostValidation.js';
 import { createSmtpTransport } from '../services/smtpTransport.js';
 import { getConnectionPolicy, invalidateConnectionPolicyCache } from '../services/connectionPolicy.js';
+import {
+  invalidateApiTokenSettingsCache, revokedTokensNote, revokeProviderTokens, revokeTokensForPolicy,
+} from '../services/apiTokens.js';
 import { reloadAuthSettings } from '../services/authLimiter.js';
 import { imapManager } from '../index.js';
 import { stopCardavUser } from '../services/carddavSync.js';
 import { pluginRegistry } from '../plugins/registry.js';
 import { uuidParam } from '../utils/uuid.js';
 import { destroyUserSessions } from '../services/userSessions.js';
+import { passwordProblem } from '../services/accountRules.js';
+import { aiEnabledForNewUser } from '../services/aiNewUsers.js';
+import { listUserIdentities, removeIdentitiesForPasswordReset, unlinkUserIdentity } from '../services/userIdentities.js';
 
 const router = Router();
 router.use(requireAdmin);
 // Reject a malformed :id (user UUID) with a 400 before it reaches a uuid-typed query.
 router.param('id', uuidParam('id'));
+router.param('identityId', uuidParam('identityId'));
 
 // ── Users ──────────────────────────────────────────────────────────────────────
 
@@ -36,7 +43,7 @@ export async function listUsers(req, res) {
   const [result, countResult] = await Promise.all([
     query(
       `SELECT id, username, is_admin, totp_enabled, created_at, avatar, last_seen_at, recovery_email,
-              password_hash IS NOT NULL AS has_password
+              ai_enabled, password_hash IS NOT NULL AS has_password
          FROM users ORDER BY created_at ASC LIMIT $1 OFFSET $2`,
       [limit, offset],
     ),
@@ -53,6 +60,7 @@ export async function listUsers(req, res) {
       lastSeenAt: u.last_seen_at,
       recoveryEmail: u.recovery_email,
       hasPassword: u.has_password,
+      aiEnabled: u.ai_enabled,
     })),
     total: parseInt(countResult.rows[0].total),
   });
@@ -72,6 +80,8 @@ async function logAdminChange(req, eventType, target) {
   });
 }
 
+// Usually a recovery, for someone who has lost their authenticator, so their API tokens go too: they
+// may have gone with it, and the user makes new ones once they are back in (#617).
 export async function disableUserTotp(req, res) {
   const { id } = req.params;
   if (id === req.session.userId) {
@@ -79,8 +89,11 @@ export async function disableUserTotp(req, res) {
   }
   const target = await query('SELECT username FROM users WHERE id = $1', [id]);
   if (!target.rows.length) return res.status(404).json({ error: 'User not found' });
-  await query('UPDATE users SET totp_secret = NULL, totp_enabled = false WHERE id = $1', [id]);
-  console.log(`[admin] ${req.session.username} disabled 2FA for user ${target.rows[0].username} (${id})`);
+  const revoked = await withTransaction(async client => {
+    await client.query('UPDATE users SET totp_secret = NULL, totp_enabled = false WHERE id = $1', [id]);
+    return (await client.query('DELETE FROM api_tokens WHERE user_id = $1', [id])).rowCount;
+  });
+  console.log(`[admin] ${req.session.username} disabled 2FA for user ${target.rows[0].username} (${id})${revokedTokensNote(revoked)}`);
   await logAdminChange(req, 'admin_totp_disable', { id, username: target.rows[0].username });
   res.json({ ok: true });
 }
@@ -99,10 +112,10 @@ function normalizeUsername(raw) {
   return { username };
 }
 
-// Changes any of isAdmin, username and recoveryEmail; fields left out are not touched.
+// Changes any of isAdmin, aiEnabled, username and recoveryEmail; fields left out are not touched.
 export async function updateUser(req, res) {
   const { id } = req.params;
-  const { isAdmin, username, recoveryEmail } = req.body ?? {};
+  const { isAdmin, aiEnabled, username, recoveryEmail } = req.body ?? {};
 
   // Prevent removing your own admin status
   if (id === req.session.userId && isAdmin === false) {
@@ -117,6 +130,14 @@ export async function updateUser(req, res) {
     values.push(isAdmin);
     sets.push(`is_admin = $${values.length}`);
     changes.push(`is_admin=${isAdmin}`);
+  }
+  // Whether the user may use the instance's AI provider (#644). Takes effect on their next AI
+  // request: the AI routes read it from the database each time.
+  if (aiEnabled !== undefined) {
+    if (typeof aiEnabled !== 'boolean') return res.status(400).json({ error: 'aiEnabled must be true or false' });
+    values.push(aiEnabled);
+    sets.push(`ai_enabled = $${values.length}`);
+    changes.push(`ai_enabled=${aiEnabled}`);
   }
   let newUsername;
   if (username !== undefined) {
@@ -171,8 +192,9 @@ router.patch('/users/:id', updateUser);
 
 // Sets a user's password, for someone who has lost theirs and has no recovery email. It takes
 // away what a self-service reset does, and more: every session (an admin setting their own keeps
-// the session they are using), trusted devices, which skip the second factor, and any reset link
-// or login code already sent, which would otherwise still set a different password or sign in.
+// the session they are using), trusted devices, which skip the second factor, API tokens, any reset
+// link or login code already sent, which would otherwise still set a different password or sign
+// in, and, while password sign-in is on, linked single sign-on identities (#714).
 export async function setUserPassword(req, res) {
   const { id } = req.params;
   const { password } = req.body ?? {};
@@ -187,18 +209,86 @@ export async function setUserPassword(req, res) {
   if (!target.rows.length) return res.status(404).json({ error: 'User not found' });
 
   const hash = await bcrypt.hash(password, 12);
-  await withTransaction(async client => {
+  const removed = await withTransaction(async client => {
+    await client.query('SELECT 1 FROM users WHERE id = $1 FOR UPDATE', [id]);
     await client.query('UPDATE users SET password_hash = $1 WHERE id = $2', [hash, id]);
     await client.query('DELETE FROM trusted_devices WHERE user_id = $1', [id]);
     await client.query('DELETE FROM password_reset_tokens WHERE user_id = $1', [id]);
     await client.query('DELETE FROM email_otp_tokens WHERE user_id = $1', [id]);
+    // Identities before tokens: removing them reads the sign-in policy row shared, and an admin's
+    // policy change updates that row before it deletes tokens, so the two cannot wait on each other.
+    const removed = await removeIdentitiesForPasswordReset(client, id);
+    await client.query('DELETE FROM api_tokens WHERE user_id = $1', [id]);
+    return removed;
   });
   await destroyUserSessions(id, { exceptSessionId: id === req.session.userId ? req.sessionID : undefined });
   console.log(`[admin] ${req.session.username} set a new password for user ${target.rows[0].username} (${id})`);
   await logAdminChange(req, 'admin_password_set', { id, username: target.rows[0].username });
+  if (removed.length) console.log(`[admin] the new password removed ${removed.length} linked identity(s) of ${target.rows[0].username}: ${removed.map(i => i.provider_name).join(', ')}`);
+  await Promise.all(removed.map(() => logAdminChange(req, 'identity_unlinked', { id, username: target.rows[0].username })));
   res.json({ ok: true });
 }
 router.post('/users/:id/password', setUserPassword);
+
+// An admin adds a user with a username and password, for someone they set up themselves rather
+// than invite (#816). The same rules as registration; the new user is not an admin, and AI follows
+// the setting for new users. Refused while password sign-in is off, since the password could not
+// be used. Exported for admin.users.test.js.
+export async function createUser(req, res) {
+  const { username, error: nameProblem } = normalizeUsername(req.body?.username);
+  if (nameProblem) return res.status(400).json({ error: nameProblem });
+  const problem = passwordProblem(req.body?.password);
+  if (problem) return res.status(400).json({ error: problem });
+
+  const hash = await bcrypt.hash(req.body.password, 12);
+  let user;
+  try {
+    user = await withTransaction(async client => {
+      const { rows: [setting] } = await client.query(
+        "SELECT value FROM system_settings WHERE key = 'internal_auth_disabled' FOR SHARE");
+      if (setting?.value === 'true') return null;
+      const { rows: [created] } = await client.query(
+        'INSERT INTO users (username, password_hash, is_admin, ai_enabled) VALUES ($1, $2, false, $3) RETURNING id, username',
+        [username, hash, await aiEnabledForNewUser(client)]);
+      return created;
+    });
+  } catch (err) {
+    if (err.code === '23505') return res.status(409).json({ error: 'Username already taken' });
+    throw err;
+  }
+  if (!user) {
+    return res.status(409).json({ error: 'Password sign-in is turned off, so a password-only user could not sign in', code: 'password_sign_in_off' });
+  }
+  console.log(`[admin] ${req.session.username} added user ${user.username} (${user.id})`);
+  await logAdminChange(req, 'admin_user_create', { id: user.id, username: user.username });
+  res.status(201).json({ user: { id: user.id, username: user.username } });
+}
+router.post('/users', createUser);
+
+// A user's linked single sign-on identities, so an admin can see one the user didn't add (#714).
+export async function listIdentities(req, res) {
+  const target = await query('SELECT 1 FROM users WHERE id = $1', [req.params.id]);
+  if (!target.rows.length) return res.status(404).json({ error: 'User not found' });
+  res.json({ identities: await listUserIdentities({ query }, req.params.id) });
+}
+router.get('/users/:id/identities', listIdentities);
+
+// Removes one of a user's identities, unless the user could then no longer sign in.
+export async function unlinkIdentity(req, res) {
+  const { id, identityId } = req.params;
+  const target = await query('SELECT username FROM users WHERE id = $1', [id]);
+  if (!target.rows.length) return res.status(404).json({ error: 'User not found' });
+  const result = await withTransaction(client => unlinkUserIdentity(client, id, identityId));
+  if (result.notFound) return res.status(404).json({ error: 'Identity not found' });
+  if (result.lastSignIn) {
+    return res.status(400).json({ error: 'This is the user\'s only way to sign in. Set a password for them first, with password sign-in turned on.' });
+  }
+  await destroyUserSessions(id, { exceptSessionId: id === req.session.userId ? req.sessionID : undefined });
+  console.log(`[admin] ${req.session.username} unlinked ${result.identity.provider_name} identity ${result.identity.id} from user ${target.rows[0].username} (${id})${revokedTokensNote(result.revokedTokens)}`);
+  await logAdminChange(req, 'identity_unlinked', { id, username: target.rows[0].username });
+  res.json({ ok: true });
+}
+router.delete('/users/:id/identities/:identityId', unlinkIdentity);
 
 export async function deleteUser(req, res) {
   const { id } = req.params;
@@ -234,6 +324,63 @@ router.get('/settings', async (req, res) => {
   res.json({ settings });
 });
 
+// ── Business license notice ────────────────────────────────────────────────────
+
+// Admins of an instance that looks like a business (BUSINESS_NOTICE_MIN_USERS users, or single
+// sign-on configured) are asked once to consider the voluntary business license. Everything is
+// decided here from local data; nothing is sent anywhere. The answer is stored instance-wide, so
+// one admin's choice covers the others.
+const BUSINESS_NOTICE_KEY = 'business_notice';
+const BUSINESS_NOTICE_MIN_USERS = 3;
+const BUSINESS_NOTICE_MIN_AGE_DAYS = 14;
+const BUSINESS_NOTICE_REMIND_DAYS = 30;
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+// Stored value: 'licensed' | 'not_business' | 'later:<ISO date>' | absent
+export function businessNoticeDue(state, now = new Date()) {
+  if (!state) return true;
+  if (state === 'licensed' || state === 'not_business') return false;
+  const later = /^later:(.+)$/.exec(state);
+  if (later) {
+    const until = new Date(later[1]);
+    return Number.isNaN(until.getTime()) || until <= now;
+  }
+  return true;
+}
+
+export async function getBusinessNotice(req, res) {
+  const [setting, users, oidc] = await Promise.all([
+    query('SELECT value FROM system_settings WHERE key = $1', [BUSINESS_NOTICE_KEY]),
+    query('SELECT COUNT(*) AS total, MIN(created_at) AS first FROM users'),
+    query('SELECT COUNT(*) AS count FROM oidc_providers WHERE enabled = true'),
+  ]);
+  const total = parseInt(users.rows[0].total);
+  const first = users.rows[0].first ? new Date(users.rows[0].first) : null;
+  // A fresh install is still being tried out: wait until it has been in use for a while
+  const settled = first !== null && Date.now() - first.getTime() >= BUSINESS_NOTICE_MIN_AGE_DAYS * DAY_MS;
+  const looksLikeBusiness = total >= BUSINESS_NOTICE_MIN_USERS || parseInt(oidc.rows[0].count) > 0;
+  res.json({ show: looksLikeBusiness && settled && businessNoticeDue(setting.rows[0]?.value) });
+}
+
+const BUSINESS_NOTICE_CHOICES = new Set(['licensed', 'not_business', 'later']);
+
+export async function setBusinessNotice(req, res) {
+  const choice = req.body?.choice;
+  if (!BUSINESS_NOTICE_CHOICES.has(choice)) return res.status(400).json({ error: 'Invalid choice' });
+  const value = choice === 'later'
+    ? `later:${new Date(Date.now() + BUSINESS_NOTICE_REMIND_DAYS * DAY_MS).toISOString()}`
+    : choice;
+  await query(
+    `INSERT INTO system_settings (key, value, updated_at) VALUES ($1, $2, NOW())
+     ON CONFLICT (key) DO UPDATE SET value = $2, updated_at = NOW()`,
+    [BUSINESS_NOTICE_KEY, value],
+  );
+  res.json({ ok: true });
+}
+
+router.get('/business-notice', getBusinessNotice);
+router.post('/business-notice', setBusinessNotice);
+
 router.get('/auth-events', async (req, res) => {
   const limit = Math.min(parseInt(req.query.limit) || 100, 500);
   const offset = Math.max(parseInt(req.query.offset) || 0, 0);
@@ -251,7 +398,7 @@ router.get('/auth-events', async (req, res) => {
 router.patch('/settings', async (req, res) => {
   const { registration_open, internal_auth_disabled, auth_max_attempts, auth_window_minutes,
     allow_private_hosts, allow_insecure_tls, allow_nonstandard_ports,
-    mfa_enforcement, mfa_device_trust, custom_css, backup_include_mail } = req.body;
+    mfa_enforcement, mfa_device_trust, custom_css, backup_include_mail, api_tokens_enabled } = req.body;
   if (typeof registration_open === 'boolean') {
     await query(
       `INSERT INTO system_settings (key, value, updated_at)
@@ -259,6 +406,17 @@ router.patch('/settings', async (req, res) => {
        ON CONFLICT (key) DO UPDATE SET value = $1, updated_at = NOW()`,
       [registration_open ? 'true' : 'false']
     );
+  }
+  // Turning API tokens off refuses every token at once, and keeps them for when they come back on.
+  if (typeof api_tokens_enabled === 'boolean') {
+    await query(
+      `INSERT INTO system_settings (key, value, updated_at) VALUES ('api_tokens_enabled', $1, NOW())
+       ON CONFLICT (key) DO UPDATE SET value = $1, updated_at = NOW()`,
+      [api_tokens_enabled ? 'true' : 'false']
+    );
+    // Here as well as below: a later setting that is refused returns before the end.
+    invalidateApiTokenSettingsCache();
+    console.log(`[admin] ${req.session.username} turned API tokens ${api_tokens_enabled ? 'on' : 'off'}`);
   }
   if (typeof internal_auth_disabled === 'boolean') {
     if (internal_auth_disabled) {
@@ -284,13 +442,18 @@ router.patch('/settings', async (req, res) => {
         });
       }
     }
-    await query(
-      `INSERT INTO system_settings (key, value, updated_at)
-       VALUES ('internal_auth_disabled', $1, NOW())
-       ON CONFLICT (key) DO UPDATE SET value = $1, updated_at = NOW()`,
-      [internal_auth_disabled ? 'true' : 'false']
-    );
-    console.log(`[admin] ${req.session.username} set internal_auth_disabled=${internal_auth_disabled}`);
+    // With password sign-in off, only the single sign-on provider vouches for anyone, so a token
+    // confirmed any other way goes with the change (#617).
+    const revoked = await withTransaction(async client => {
+      await client.query(
+        `INSERT INTO system_settings (key, value, updated_at)
+         VALUES ('internal_auth_disabled', $1, NOW())
+         ON CONFLICT (key) DO UPDATE SET value = $1, updated_at = NOW()`,
+        [internal_auth_disabled ? 'true' : 'false']
+      );
+      return internal_auth_disabled ? revokeTokensForPolicy(client, 'ssoOnly') : 0;
+    });
+    console.log(`[admin] ${req.session.username} set internal_auth_disabled=${internal_auth_disabled}${revokedTokensNote(revoked)}`);
   }
   if (auth_max_attempts != null) {
     const val = parseInt(auth_max_attempts);
@@ -334,12 +497,16 @@ router.patch('/settings', async (req, res) => {
     if (!['off', 'required'].includes(mfa_enforcement)) {
       return res.status(400).json({ error: 'mfa_enforcement must be "off" or "required"' });
     }
-    await query(
-      `INSERT INTO system_settings (key, value, updated_at) VALUES ('mfa_enforcement', $1, NOW())
-       ON CONFLICT (key) DO UPDATE SET value = $1, updated_at = NOW()`,
-      [mfa_enforcement]
-    );
-    console.log(`[admin] ${req.session.username} set mfa_enforcement=${mfa_enforcement}`);
+    // Once two-factor is required, a token confirmed with only a password goes (#617).
+    const revoked = await withTransaction(async client => {
+      await client.query(
+        `INSERT INTO system_settings (key, value, updated_at) VALUES ('mfa_enforcement', $1, NOW())
+         ON CONFLICT (key) DO UPDATE SET value = $1, updated_at = NOW()`,
+        [mfa_enforcement]
+      );
+      return mfa_enforcement === 'required' ? revokeTokensForPolicy(client, 'mfaRequired') : 0;
+    });
+    console.log(`[admin] ${req.session.username} set mfa_enforcement=${mfa_enforcement}${revokedTokensNote(revoked)}`);
   }
   if (mfa_device_trust != null) {
     if (!['never', '7d', '30d', 'permanent'].includes(mfa_device_trust)) {
@@ -364,6 +531,7 @@ router.patch('/settings', async (req, res) => {
     console.log(`[admin] ${req.session.username} updated custom_css (${sanitized.length} chars)`);
   }
   invalidateConnectionPolicyCache();
+  invalidateApiTokenSettingsCache();
   res.json({ ok: true });
 });
 
@@ -643,14 +811,16 @@ router.get('/oidc', async (req, res) => {
     `SELECT id, name, slug, issuer_url, client_id, scopes, provisioning_mode,
             allowed_domains, enabled, require_email_verified, allow_insecure,
             admin_group_claim, admin_group_value, rp_initiated_logout, login_match_claim,
-            created_at, updated_at
+            idp_enforces_mfa, created_at, updated_at
      FROM oidc_providers ORDER BY name ASC`
   );
-  res.json({ providers: result.rows });
+  // The callback the backend sends to providers is built from APP_URL (routes/oidc.js), so the
+  // panel shows that one rather than the address it happens to be open at (#893).
+  res.json({ providers: result.rows, redirectBase: process.env.APP_URL || null });
 });
 
 router.post('/oidc', async (req, res) => {
-  const { name, slug, issuer_url, client_id, client_secret, scopes, provisioning_mode, allowed_domains, enabled, require_email_verified, allow_insecure, admin_group_claim, admin_group_value, rp_initiated_logout, login_match_claim } = req.body;
+  const { name, slug, issuer_url, client_id, client_secret, scopes, provisioning_mode, allowed_domains, enabled, require_email_verified, allow_insecure, admin_group_claim, admin_group_value, rp_initiated_logout, login_match_claim, idp_enforces_mfa } = req.body;
   if (!name || !slug || !issuer_url || !client_id || !client_secret) {
     return res.status(400).json({ error: 'name, slug, issuer_url, client_id and client_secret are required' });
   }
@@ -682,9 +852,9 @@ router.post('/oidc', async (req, res) => {
   }
   try {
     const result = await query(
-      `INSERT INTO oidc_providers (name, slug, issuer_url, client_id, client_secret, scopes, provisioning_mode, allowed_domains, enabled, require_email_verified, allow_insecure, admin_group_claim, admin_group_value, rp_initiated_logout, login_match_claim)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
-       RETURNING id, name, slug, issuer_url, client_id, scopes, provisioning_mode, allowed_domains, enabled, require_email_verified, allow_insecure, admin_group_claim, admin_group_value, rp_initiated_logout, login_match_claim`,
+      `INSERT INTO oidc_providers (name, slug, issuer_url, client_id, client_secret, scopes, provisioning_mode, allowed_domains, enabled, require_email_verified, allow_insecure, admin_group_claim, admin_group_value, rp_initiated_logout, login_match_claim, idp_enforces_mfa)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+       RETURNING id, name, slug, issuer_url, client_id, scopes, provisioning_mode, allowed_domains, enabled, require_email_verified, allow_insecure, admin_group_claim, admin_group_value, rp_initiated_logout, login_match_claim, idp_enforces_mfa`,
       [
         name.trim(), slug.trim(), issuer_url.trim(), client_id.trim(),
         encrypt(client_secret),
@@ -698,6 +868,7 @@ router.post('/oidc', async (req, res) => {
         admin_group_value?.trim() || null,
         rp_initiated_logout === true,
         loginMatchClaim,
+        idp_enforces_mfa === true,
       ]
     );
     res.json({ provider: result.rows[0] });
@@ -724,9 +895,9 @@ async function wouldLockOut(providerId) {
 
 router.patch('/oidc/:id', async (req, res) => {
   const { id } = req.params;
-  const { name, slug, issuer_url, client_id, client_secret, scopes, provisioning_mode, allowed_domains, enabled, require_email_verified, allow_insecure, admin_group_claim, admin_group_value, rp_initiated_logout, login_match_claim } = req.body;
+  const { name, slug, issuer_url, client_id, client_secret, scopes, provisioning_mode, allowed_domains, enabled, require_email_verified, allow_insecure, admin_group_claim, admin_group_value, rp_initiated_logout, login_match_claim, idp_enforces_mfa } = req.body;
 
-  const existingResult = await query('SELECT allow_insecure FROM oidc_providers WHERE id = $1', [id]);
+  const existingResult = await query('SELECT allow_insecure, issuer_url, client_id FROM oidc_providers WHERE id = $1', [id]);
   if (!existingResult.rows.length) return res.status(404).json({ error: 'Provider not found' });
   const existing = existingResult.rows[0];
 
@@ -738,6 +909,9 @@ router.patch('/oidc/:id', async (req, res) => {
     loginMatchClaimParam = c;
   }
 
+  if (enabled !== undefined && typeof enabled !== 'boolean') {
+    return res.status(400).json({ error: 'enabled must be true or false' });
+  }
   // Block disabling the last usable auth method.
   if (enabled === false) {
     const lockout = await wouldLockOut(id);
@@ -769,46 +943,59 @@ router.patch('/oidc/:id', async (req, res) => {
     ? encrypt(client_secret)
     : undefined;
   try {
-    const result = await query(
-      `UPDATE oidc_providers SET
-        name = COALESCE($2, name),
-        slug = COALESCE($3, slug),
-        issuer_url = COALESCE($4, issuer_url),
-        client_id = COALESCE($5, client_id),
-        client_secret = COALESCE($6, client_secret),
-        scopes = COALESCE($7, scopes),
-        provisioning_mode = COALESCE($8, provisioning_mode),
-        allowed_domains = CASE WHEN $9::text IS DISTINCT FROM '__keep__' THEN $9::text ELSE allowed_domains END,
-        enabled = COALESCE($10, enabled),
-        require_email_verified = COALESCE($11, require_email_verified),
-        allow_insecure = COALESCE($12, allow_insecure),
-        admin_group_claim = CASE WHEN $13::text IS DISTINCT FROM '__keep__' THEN $13::text ELSE admin_group_claim END,
-        admin_group_value = CASE WHEN $14::text IS DISTINCT FROM '__keep__' THEN $14::text ELSE admin_group_value END,
-        rp_initiated_logout = COALESCE($15, rp_initiated_logout),
-        login_match_claim = COALESCE($16, login_match_claim),
-        updated_at = NOW()
-       WHERE id = $1
-       RETURNING id, name, slug, issuer_url, client_id, scopes, provisioning_mode, allowed_domains, enabled, require_email_verified, allow_insecure, admin_group_claim, admin_group_value, rp_initiated_logout, login_match_claim`,
-      [
-        id,
-        name?.trim() || null,
-        slug?.trim() || null,
-        issuer_url?.trim() || null,
-        client_id?.trim() || null,
-        secretUpdate || null,
-        scopes?.trim() || null,
-        provisioning_mode || null,
-        allowed_domains !== undefined ? (allowed_domains?.trim() || null) : '__keep__',
-        enabled !== undefined ? enabled : null,
-        require_email_verified !== undefined ? require_email_verified : null,
-        allow_insecure !== undefined ? allow_insecure : null,
-        admin_group_claim !== undefined ? (admin_group_claim?.trim() || null) : '__keep__',
-        admin_group_value !== undefined ? (admin_group_value?.trim() || null) : '__keep__',
-        rp_initiated_logout !== undefined ? rp_initiated_logout : null,
-        loginMatchClaimParam,
-      ]
-    );
+    // A provider turned off, or pointed at another issuer or client, no longer vouches for the
+    // users it did, so the API tokens confirmed through it go with the change (#617). Deleting the
+    // provider deletes them by the foreign key.
+    const identityChanged = (!!issuer_url?.trim() && issuer_url.trim() !== existing.issuer_url)
+      || (!!client_id?.trim() && client_id.trim() !== existing.client_id);
+    let revoked = 0;
+    const result = await withTransaction(async client => {
+      const updated = await client.query(
+        `UPDATE oidc_providers SET
+          name = COALESCE($2, name),
+          slug = COALESCE($3, slug),
+          issuer_url = COALESCE($4, issuer_url),
+          client_id = COALESCE($5, client_id),
+          client_secret = COALESCE($6, client_secret),
+          scopes = COALESCE($7, scopes),
+          provisioning_mode = COALESCE($8, provisioning_mode),
+          allowed_domains = CASE WHEN $9::text IS DISTINCT FROM '__keep__' THEN $9::text ELSE allowed_domains END,
+          enabled = COALESCE($10, enabled),
+          require_email_verified = COALESCE($11, require_email_verified),
+          allow_insecure = COALESCE($12, allow_insecure),
+          admin_group_claim = CASE WHEN $13::text IS DISTINCT FROM '__keep__' THEN $13::text ELSE admin_group_claim END,
+          admin_group_value = CASE WHEN $14::text IS DISTINCT FROM '__keep__' THEN $14::text ELSE admin_group_value END,
+          rp_initiated_logout = COALESCE($15, rp_initiated_logout),
+          login_match_claim = COALESCE($16, login_match_claim),
+          idp_enforces_mfa = COALESCE($17, idp_enforces_mfa),
+          updated_at = NOW()
+         WHERE id = $1
+         RETURNING id, name, slug, issuer_url, client_id, scopes, provisioning_mode, allowed_domains, enabled, require_email_verified, allow_insecure, admin_group_claim, admin_group_value, rp_initiated_logout, login_match_claim, idp_enforces_mfa`,
+        [
+          id,
+          name?.trim() || null,
+          slug?.trim() || null,
+          issuer_url?.trim() || null,
+          client_id?.trim() || null,
+          secretUpdate || null,
+          scopes?.trim() || null,
+          provisioning_mode || null,
+          allowed_domains !== undefined ? (allowed_domains?.trim() || null) : '__keep__',
+          enabled !== undefined ? enabled : null,
+          require_email_verified !== undefined ? require_email_verified : null,
+          allow_insecure !== undefined ? allow_insecure : null,
+          admin_group_claim !== undefined ? (admin_group_claim?.trim() || null) : '__keep__',
+          admin_group_value !== undefined ? (admin_group_value?.trim() || null) : '__keep__',
+          rp_initiated_logout !== undefined ? rp_initiated_logout : null,
+          loginMatchClaimParam,
+          typeof idp_enforces_mfa === 'boolean' ? idp_enforces_mfa : null,
+        ]
+      );
+      if (updated.rows.length && (enabled === false || identityChanged)) revoked = await revokeProviderTokens(client, id);
+      return updated;
+    });
     if (!result.rows.length) return res.status(404).json({ error: 'Provider not found' });
+    if (revoked) console.log(`[admin] ${req.session.username} ${enabled === false ? 'turned off' : 'changed the issuer or client of'} SSO provider ${result.rows[0].slug}${revokedTokensNote(revoked)}`);
     res.json({ provider: result.rows[0] });
   } catch (err) {
     if (err.code === '23505') return res.status(409).json({ error: 'A provider with this slug already exists' });

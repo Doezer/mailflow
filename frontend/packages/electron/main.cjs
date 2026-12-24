@@ -2,10 +2,10 @@ const { app, BrowserWindow, Menu, Tray, nativeImage, ipcMain, shell, dialog, Not
 const { execFileSync, spawn, spawnSync } = require('child_process');
 const { createHash } = require('crypto');
 const fs = require('fs');
-const http = require('http');
 const https = require('https');
 const path = require('path');
 const { pathToFileURL } = require('url');
+const { sendMailFlowApiRequest } = require('./mailApi.cjs');
 const {
   createNavigationPolicy,
   hasMatchingMacTeam,
@@ -15,6 +15,7 @@ const {
   normalizeHost,
 } = require('./security.cjs');
 const { createNotificationRetainer } = require('./notificationRetainer.cjs');
+const { configureWindowOpening } = require('./windowOpening.cjs');
 
 // New-mail notifications stay referenced while they can be clicked (#587).
 const newMailNotifications = createNotificationRetainer();
@@ -569,33 +570,9 @@ function cleanNotificationText(value, fallback = '') {
   return `${text.slice(0, NEW_MAIL_NOTIFICATION_MAX_LENGTH - 1)}…`;
 }
 
-function requestMailFlowApi(url, { method, body } = {}) {
+function requestMailFlowApi(url, options) {
   return session.defaultSession.cookies.get({ url: readHost() })
-    .then((cookies) => new Promise((resolve, reject) => {
-      const parsedUrl = new URL(url);
-      const request = (parsedUrl.protocol === 'http:' ? http : https).request(parsedUrl, {
-        method,
-        headers: {
-          Accept: 'application/json',
-          Cookie: cookies.map((cookie) => `${cookie.name}=${cookie.value}`).join('; '),
-          ...(body ? { 'Content-Type': 'application/json' } : {}),
-        },
-      }, (response) => {
-        response.resume();
-        response.on('end', () => {
-          if (response.statusCode >= 200 && response.statusCode < 300) {
-            resolve();
-            return;
-          }
-
-          reject(new Error(`Mail action failed with status ${response.statusCode}`));
-        });
-      });
-
-      request.on('error', reject);
-      if (body) request.write(JSON.stringify(body));
-      request.end();
-    }));
+    .then((cookies) => sendMailFlowApiRequest(url, { ...options, cookies }));
 }
 
 function runBackgroundMailAction(action, messageId) {
@@ -1508,6 +1485,15 @@ function showContextMenu(webContents, params) {
   const hasImage = params.mediaType === 'image' && Boolean(params.srcURL);
 
   if (params.isEditable) {
+    if (params.misspelledWord && params.dictionarySuggestions?.length) {
+      for (const suggestion of params.dictionarySuggestions) {
+        template.push({
+          label: suggestion,
+          click: () => webContents.replaceMisspelling(suggestion),
+        });
+      }
+      template.push({ type: 'separator' });
+    }
     template.push(
       { label: 'Cut', role: 'cut' },
       { label: 'Copy', role: 'copy', enabled: hasSelection },
@@ -1711,12 +1697,10 @@ function createWindow() {
     mainWindow.show();
   });
 
-  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-    if (isAllowedExternalUrl(url)) {
-      shell.openExternal(url);
-    }
-
-    return { action: 'deny' };
+  configureWindowOpening(mainWindow.webContents, {
+    getHost: readHost,
+    isAllowedExternalUrl,
+    openExternal: (url) => shell.openExternal(url),
   });
 
   mainWindow.webContents.on('context-menu', (_event, params) => {

@@ -1,6 +1,7 @@
 import { useState, useEffect } from 'react';
 import { useTranslation } from 'react-i18next';
 import { spamApi } from '../utils/spamApi.js';
+import { descaleCss } from '../utils/uiScaleCss.js';
 
 // "Why was this marked as spam?" modal (v0.2) — shows the rule and ML
 // contributions that produced the verdict for a message. Opened from the
@@ -30,7 +31,7 @@ export default function SpamExplainModal({ messageId, onClose }) {
     border: '1px solid var(--border)',
     borderRadius: 14,
     maxWidth: 520, width: '100%',
-    maxHeight: '80vh', overflowY: 'auto',
+    maxHeight: descaleCss('80vh'), overflowY: 'auto',
     padding: 20,
     display: 'flex', flexDirection: 'column', gap: 12,
     color: 'var(--text-primary)',
@@ -42,7 +43,7 @@ export default function SpamExplainModal({ messageId, onClose }) {
       <div style={cardStyle} onClick={e => e.stopPropagation()} role="dialog" aria-modal="true">
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
           <h3 style={{ margin: 0, fontSize: 16 }}>{t('spam.explainTitle')}</h3>
-          <button type="button" onClick={onClose} aria-label={t('common.close')}
+          <button type="button" onClick={onClose} aria-label={t('window.close')} title={t('window.close')}
             style={{ border: 'none', background: 'none', cursor: 'pointer', color: 'var(--text-secondary)', fontSize: 18 }}>
             ✕
           </button>

@@ -11,11 +11,11 @@
 import crypto from 'crypto';
 import { readFileSync } from 'fs';
 import { query } from './db.js';
-import { redisClient } from './redis.js';
 import { loadAiConfig } from './aiProvider.js';
 import { getActivatedPlugins } from '../plugins/activation.js';
 import { getWarningsRaw, getConnectionStats, getSyncSignalsRaw } from './diagnosticsRing.js';
 import { getPerformanceSnapshot } from './performanceMetrics.js';
+import { scheduledSendReport } from './scheduledSendStatus.js';
 
 const packageMeta = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf-8'));
 const BACKEND_VERSION = (process.env.APP_VERSION || packageMeta.version || '0.0.0').replace(/^v[.]?/, '');
@@ -79,7 +79,7 @@ const PII_PATTERNS = [
   /\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b/,       // IPv4
   /\beyJ[\w-]+\.[\w-]+\.[\w-]+/,                  // JWT
   /\b[A-Fa-f0-9]{32,}\b/,                         // long hex (keys/tokens)
-  /(ghp_|gho_|sk-|xoxb-|Bearer\s+\S)/i,           // token prefixes
+  /(ghp_|gho_|sk-|xoxb-|mfat_|Bearer\s+\S)/i,     // token prefixes (mfat_: MailFlow API tokens)
 ];
 
 export function scrubReport(obj) {
@@ -185,8 +185,6 @@ export async function buildServerReport(userId, salt) {
 
   let dbOk = true;
   try { await query('SELECT 1'); } catch { dbOk = false; }
-  let redisOk = true;
-  try { await redisClient.ping(); } catch { redisOk = false; }
 
   // Recent categorized warnings, scoped to this user's accounts (account-less
   // server warnings are global). Account ids are hashed with the report salt.
@@ -213,9 +211,13 @@ export async function buildServerReport(userId, salt) {
       lastSeenAgeSeconds: Math.round((Date.now() - s.lastT) / 1000),
     }));
 
+  // Counts by status only (design 3.3). Absent when it cannot be read, as other optional parts are.
+  let scheduledSend = null;
+  try { scheduledSend = await scheduledSendReport(userId); } catch { /* leave null */ }
+
   return {
     versions: { backend: BACKEND_VERSION, gitSha: process.env.BUILD_SHA || 'dev' },
-    server: { uptimeSeconds: Math.round(process.uptime()), dbOk, redisOk },
+    server: { uptimeSeconds: Math.round(process.uptime()), dbOk },
     accounts,
     folders,
     counts: { unreadTotal, unreadByAccountRef },
@@ -224,5 +226,6 @@ export async function buildServerReport(userId, salt) {
     connection: getConnectionStats(),
     performance: getPerformanceSnapshot(),
     config: { aiEnabled, aiProvider, plugins },
+    scheduledSend,
   };
 }

@@ -1,5 +1,81 @@
+import { notifyMessageRowsDeleted } from './messageRowsDeleted.js';
 import { query } from './db.js';
+import { rememberDroppedRows } from './movedRowCarry.js';
 import { resolveArchiveFolder, isAllMailFolder, resolveTrashFolder, resolveAllTrashPaths, getDeleteStrategy, adjustFolderCounts } from '../utils/mailUtils.js';
+import { applyLabel } from './labels.js';
+
+// ── Apply label (D#751) ────────────────────────────────────────────────────────────────────────
+// A rule can file mail under a label by name, in any account: the name resolves, per account, to
+// a folder of that name in the account's own hierarchy ('Receipt', or 'INBOX.Receipt' on a server
+// that nests everything under INBOX), created the first time it is used, and the message is
+// COPIED there (labels.js), as GTD's labels are. On Gmail that copy is a real Gmail label.
+//
+// A label is applied before any rule moves the message (the forward barrier below covers it), and
+// a label that could not be applied keeps every move, archive or delete from taking the message
+// out of the inbox: it is still there for the next run, which applies the label once it can.
+// Each account's last failure is kept on the rule (label_failures) for the rule list to show.
+export const MAX_LABEL_NAME_LENGTH = 100;
+const hasControlCharacter = value => [...value].some(ch => ch.charCodeAt(0) < 0x20 || ch.charCodeAt(0) === 0x7f);
+
+// Why `name` cannot be a label, or null. '/' nests ('Receipts/2026'); IMAP's list wildcards and
+// control characters cannot be part of a folder name, and INBOX is not a label.
+export function labelNameError(name) {
+  const value = typeof name === 'string' ? name.trim() : '';
+  if (!value) return 'Apply label needs a label name';
+  if (value.length > MAX_LABEL_NAME_LENGTH) return `Label names can be at most ${MAX_LABEL_NAME_LENGTH} characters`;
+  if (/[*%\\]/.test(value) || hasControlCharacter(value)) return 'Label names cannot contain *, %, \\ or control characters';
+  const parts = value.split('/');
+  if (parts.some(part => !part.trim() || part === '.' || part === '..')) {
+    return 'Label names cannot start or end with /, or have an empty part';
+  }
+  if (parts[0].trim().toUpperCase() === 'INBOX') return 'A label cannot be named INBOX';
+  return null;
+}
+
+// The label's folder in this account, created if missing: once per run of the rules for each
+// account and label, a failure included, so a batch does not open a connection per message.
+function labelFolderFor(imapManager, account, name, resolverCache) {
+  const key = `label:${account.id}:${name}`;
+  if (!resolverCache[key]) {
+    resolverCache[key] = imapManager.ensureFolder(account, name, { resolvePath: true }).then(result => result.path);
+    resolverCache[key].catch(() => {});
+  }
+  return resolverCache[key];
+}
+
+// Each Apply label rule's outcome in this run, per account: { ok, error, subject }.
+function noteLabelOutcome(resolverCache, ruleId, accountId, outcome) {
+  const outcomes = (resolverCache.labelOutcomes ||= new Map());
+  const key = `${ruleId}:${accountId}`;
+  const seen = outcomes.get(key) || { ruleId, accountId, ok: 0 };
+  if (outcome.error) Object.assign(seen, { error: outcome.error, subject: outcome.subject, label: outcome.label });
+  else seen.ok += 1;
+  outcomes.set(key, seen);
+}
+
+// Keeps each rule's per-account failure: a failure in this run replaces it, a run that labelled
+// mail without one clears it. A rule without a failure on record and nothing failed is left alone.
+async function recordLabelOutcomes(rules, resolverCache) {
+  const outcomes = resolverCache.labelOutcomes;
+  if (!outcomes?.size) return;
+  for (const { ruleId, accountId, ok, error, subject, label } of outcomes.values()) {
+    const rule = rules.find(r => r.id === ruleId);
+    try {
+      if (error) {
+        const entry = { at: new Date().toISOString(), label, error: String(error).slice(0, 300), subject: String(subject || '').slice(0, 120) };
+        await query(
+          `UPDATE inbox_rules SET label_failures = jsonb_set(COALESCE(label_failures, '{}'), ARRAY[$2::text], $3::jsonb)
+           WHERE id = $1`,
+          [ruleId, accountId, JSON.stringify(entry)]
+        );
+      } else if (ok > 0 && rule?.label_failures && Object.hasOwn(rule.label_failures, accountId)) {
+        await query('UPDATE inbox_rules SET label_failures = label_failures - $2::text WHERE id = $1', [ruleId, accountId]);
+      }
+    } catch (err) {
+      console.error(`inboxRules: could not record the label outcome of rule ${ruleId}:`, err.message);
+    }
+  }
+}
 
 async function getRulesForAccount(userId, accountId) {
   const result = await query(
@@ -141,21 +217,26 @@ function evaluateRule(rule, msg) {
   return conditions.every(c => evaluateCondition(c, msg));
 }
 
-// Applies inbox rules to a batch of new INBOX messages. Returns { remaining, mutedIds }:
-//   remaining — messages still in INBOX after rules ran (moved/archived/deleted excluded)
-//   mutedIds  — IDs of remaining messages that had mark_read applied by a rule;
-//               the caller uses this to suppress sound/toast/push for silenced mail
+// Applies inbox rules to a batch of new INBOX messages. Returns { remaining, mutedIds, notifyMessages }:
+//   remaining      — messages still in INBOX after rules ran (moved/archived/deleted excluded)
+//   mutedIds       — IDs of remaining messages that had mark_read applied by a rule;
+//                    the caller uses this to suppress sound/toast/push for silenced mail
+//   notifyMessages — messages a rule with the "notify" action moved or archived out of the
+//                    Inbox (#588): filing mail used to make it silent, and these are alerted for
+//                    like inbox mail. Never mail a rule deleted. A notify rule also outranks a
+//                    mark_read rule's silencing for mail that stays in the Inbox.
 export async function applyInboxRules(messages, account, imapManager) {
-  if (!messages.length) return { remaining: messages, mutedIds: new Set() };
+  const none = () => ({ remaining: messages, mutedIds: new Set(), notifyMessages: [] });
+  if (!messages.length) return none();
 
   let rules;
   try {
     rules = await getRulesForAccount(account.user_id, account.id);
   } catch (err) {
     console.error('inboxRules: failed to load rules:', err.message);
-    return { remaining: messages, mutedIds: new Set() };
+    return none();
   }
-  if (!rules.length) return { remaining: messages, mutedIds: new Set() };
+  if (!rules.length) return none();
 
   // If any rule matches on body, batch-fetch body_text from DB (it's not on the
   // parsed message object — it was stored to DB during processMsg).
@@ -189,7 +270,13 @@ export async function applyInboxRules(messages, account, imapManager) {
   // Lazy resolver cache shared across the message loop. Populated on first actual use
   // inside applyAction so resolvers are never called for actions that are deduped or
   // skipped, but results are reused across messages to avoid N+1 DB queries.
-  const resolverCache = {};
+  // The folders a rule changed (#818): where each message it acted on was and is now, and the
+  // folders labels were copied into (resolverCache.countFolders, see apply_label). Their counts
+  // come from the server's STATUS, which otherwise reaches a folder only on its turn in the
+  // rotation: 10-30 minutes on an account with a hundred folders, all that time without the badge
+  // of the mail a rule filed there. A user's own move asks for them at once; so do the rules now.
+  const countFolders = new Set();
+  const resolverCache = { countFolders };
 
   const remaining = [...messages];
   const removedIds = new Set();
@@ -200,10 +287,15 @@ export async function applyInboxRules(messages, account, imapManager) {
   // IDs of remaining-in-INBOX messages that had mark_read applied by a rule.
   // Used by the caller to skip sound/toast/push for mail the user chose to silence.
   const mutedIds = new Set();
+  // Messages a matching rule asked to be notified about, and those a rule deleted (never alerted).
+  const notifyIds = new Set();
+  const deletedIds = new Set();
+  // The last rule that forwards or applies a label: moves from rules before it wait for it, so a
+  // forward or a label is never attempted on mail already moved out, and its failure can keep it.
   const lastForwardRuleIndex = rules.reduce(
     (lastIndex, rule, index) =>
       Array.isArray(rule.actions) &&
-      rule.actions.some(action => action?.type === 'forward')
+      rule.actions.some(action => action?.type === 'forward' || action?.type === 'apply_label')
         ? index
         : lastIndex,
     -1
@@ -212,9 +304,11 @@ export async function applyInboxRules(messages, account, imapManager) {
   for (const msg of messages) {
     const deferredDestinations = [];
     let forwardBarrierPassed = lastForwardRuleIndex === -1;
+    const startFolder = msg.folder;
 
     const executeNonForwardAction = async (action, ruleId, isDest) => {
       try {
+        const wasUnread = !(msg.isRead ?? msg.is_read);
         const acted = await applyAction(
           action,
           msg,
@@ -223,7 +317,15 @@ export async function applyInboxRules(messages, account, imapManager) {
           ruleId,
           resolverCache
         );
+        // Moved, archived or deleted, or unread mail marked read: the folder it left and the one
+        // it is in. Only a real change, so a run over mail the rules already handled (mail already
+        // read, already moved) asks for no count check; a label's folder is added in apply_label.
+        if (acted === true || (action.type === 'mark_read' && wasUnread)) {
+          if (startFolder) countFolders.add(startFolder);
+          if (msg.folder) countFolders.add(msg.folder);
+        }
         if (isDest && acted) removedIds.add(msg.id);
+        if (action.type === 'delete' && acted) deletedIds.add(msg.id);
         // mark_read: add to mutedIds so caller suppresses sound/push.
         // star: intentionally NOT muted — a star-only rule should still alert.
         if (action.type === 'mark_read') mutedIds.add(msg.id);
@@ -282,6 +384,21 @@ export async function applyInboxRules(messages, account, imapManager) {
         }
       }
 
+      // Then labels, still before anything can move the message. One that could not be applied
+      // blocks every destination for this message, as a failed forward does: it stays in the
+      // inbox for the next run to label.
+      for (const action of actions.filter(action => action.type === 'apply_label')) {
+        const label = typeof action.value === 'string' ? action.value.trim() : '';
+        try {
+          await applyAction(action, msg, account, imapManager, rule.id, resolverCache);
+          noteLabelOutcome(resolverCache, rule.id, account.id, { label });
+        } catch (err) {
+          destinationBlockedIds.add(msg.id);
+          noteLabelOutcome(resolverCache, rule.id, account.id, { error: err.message || 'Unknown error', subject: msg.subject, label });
+          console.error(`inboxRules: label "${label}" failed for msg ${msg.id}; destination actions suppressed:`, err.message);
+        }
+      }
+
       // Once no later rule can run a forward, release destinations queued by
       // higher-priority rules before continuing this rule's ordinary actions.
       // A matching stop_processing rule also makes all later rules unreachable.
@@ -294,7 +411,9 @@ export async function applyInboxRules(messages, account, imapManager) {
       }
 
       let destSeen = false;
-      for (const action of actions.filter(action => action.type !== 'forward')) {
+      for (const action of actions.filter(action => action.type !== 'forward' && action.type !== 'apply_label')) {
+        // "Notify me" does nothing to the message; it only marks it for an alert.
+        if (action.type === 'notify') { notifyIds.add(msg.id); continue; }
         const isDest = action.type === 'move' || action.type === 'archive' || action.type === 'delete';
         if (isDest && destSeen) continue;
         // Skip destination actions for already-relocated messages — the source UID no
@@ -318,10 +437,69 @@ export async function applyInboxRules(messages, account, imapManager) {
     await flushDeferredDestinations();
   }
 
+  await recordLabelOutcomes(rules, resolverCache);
+  if (countFolders.size) imapManager.scheduleCountRefresh?.(account.id, [...countFolders]);
+
+  // Asked for explicitly, so a notify rule's alert wins over a mark_read rule's silence.
+  for (const id of notifyIds) mutedIds.delete(id);
   return {
     remaining: remaining.filter(m => !removedIds.has(m.id)),
     mutedIds,
+    notifyMessages: messages.filter(m => notifyIds.has(m.id) && removedIds.has(m.id) && !deletedIds.has(m.id)),
   };
+}
+
+// What a sync alerts for (push, toast, sound) after the rules ran: new Inbox mail no rule silenced
+// with mark_read, and mail a "Notify me" rule filed elsewhere (#588). `send` is whether there is
+// anything to tell the client at all: new Inbox mail to list, or an alert.
+//
+// notificationsEnabled is the account's own toggle. When it is off, the account's new mail raises
+// no alert on any channel — push, desktop and in-app toast all read this one list — while the
+// inbox list, unread counts and rules keep working: `send` still fires so the client updates. An
+// explicit "Notify me" rule still alerts (its matches arrive as notifyMessages), so a muted work
+// account can still surface one specific sender.
+export function newMailAlerts({ remaining, mutedIds = new Set(), notifyMessages = [], notificationsEnabled = true }) {
+  const unmuted = notificationsEnabled ? remaining.filter(m => !mutedIds.has(m.id)) : [];
+  const alertMessages = [...unmuted, ...notifyMessages];
+  return { alertMessages, alertCount: alertMessages.length, send: remaining.length > 0 || notifyMessages.length > 0 };
+}
+
+// The Web Push payload for a sync's alerts. The notification's tag collapses arrivals into one
+// card for the latest message. `messageId` is sent only when the push is about that one message,
+// so the card's Mark as read / Archive buttons (#689) never act on one of several it summarizes.
+export function newMailPushPayload(alertMessages, alertCount) {
+  const latest = alertMessages[alertMessages.length - 1];
+  const payload = {
+    title: clip(latest.fromName || latest.fromEmail || 'New mail', PUSH_TITLE_CHARS),
+    body: alertCount === 1 ? clip(latest.subject || '(no subject)', PUSH_BODY_CHARS) : `${alertCount} new messages`,
+    icon: '/icon-512.png',
+    badge: '/badge-96.png',
+    // Fall back to the inbox if the id is somehow absent.
+    url: latest.id ? `/?m=${latest.id}` : '/',
+  };
+  if (alertCount === 1 && latest.id) payload.messageId = latest.id;
+  // Each message announced, with the folder it arrived in, so the service worker can tell when
+  // they have all been read, archived or deleted and take the card down (#865). The newest last;
+  // the oldest dropped first to keep the push well under the 4 KB push services accept. Measured
+  // in UTF-8 bytes over the whole payload: a non-ASCII folder name or sender takes up to 3 bytes a
+  // character, and a push over the limit is refused (413) and lost.
+  const messages = alertMessages.filter(m => m.id && m.folder).map(m => ({ id: m.id, folder: m.folder }));
+  const size = () => Buffer.byteLength(JSON.stringify({ ...payload, messages }), 'utf8');
+  while (messages.length && size() > PUSH_PAYLOAD_BYTES) messages.shift();
+  if (messages.length) payload.messages = messages;
+  return payload;
+}
+
+// UTF-8 bytes the payload may take before the sender adds unreadCount; push services accept about
+// 4 KB after encryption overhead. The title and body are clipped so they alone always fit with room.
+const PUSH_PAYLOAD_BYTES = 3000;
+const PUSH_TITLE_CHARS = 200;
+const PUSH_BODY_CHARS = 300;
+
+// Cuts by code point, so a clipped emoji or CJK character is never split in half.
+function clip(text, max) {
+  const chars = Array.from(String(text));
+  return chars.length > max ? `${chars.slice(0, max - 1).join('')}…` : chars.join('');
 }
 
 // Moves messages from blocked senders to trash before inbox rules run.
@@ -370,16 +548,14 @@ export async function applyBlockList(messages, account, imapManager) {
           const result = await imapManager.bulkMoveMessages(account, [msg.uid], msg.folder, strategy.destination);
           if (!result.failed?.length) {
             const newUid = result.uidMap?.get(Number(msg.uid));
+            const wasUnread = !(msg.isRead ?? msg.is_read);
+            await adjustFolderCounts(account.id, msg.folder, -1, wasUnread ? -1 : 0);
             if (newUid) {
               await query('UPDATE messages SET folder = $1, uid = $2 WHERE id = $3', [strategy.destination, newUid, msg.id]);
+              adjustFolderCounts(account.id, strategy.destination, 1, wasUnread ? 1 : 0);
             } else {
-              imapManager._guardMoveUid(account.id, strategy.destination, msg.uid);
-              await query('UPDATE messages SET folder = $1 WHERE id = $2', [strategy.destination, msg.id]);
-              setTimeout(() => imapManager._unguardMoveUid(account.id, strategy.destination, msg.uid), 10_000);
+              await dropMovedRow(imapManager, account, msg, strategy.destination);
             }
-            const wasUnread = !(msg.isRead ?? msg.is_read);
-            adjustFolderCounts(account.id, msg.folder, -1, wasUnread ? -1 : 0);
-            adjustFolderCounts(account.id, strategy.destination, 1, wasUnread ? 1 : 0);
           } else {
             remaining.push(msg);
           }
@@ -405,6 +581,17 @@ export async function applyBlockList(messages, account, imapManager) {
 // The categories a set_category action may assign; the same set PATCH /messages/:id/category takes.
 export const RULE_CATEGORIES = new Set(['primary', 'newsletter', 'promotion', 'automated', 'social']);
 
+// After a move that named no new uid: the source uid can belong to another message in the
+// destination (#665), so the row is dropped rather than kept on it, and a sync of the destination
+// files the message under its real uid. The destination's counts come from that sync.
+async function dropMovedRow(imapManager, account, msg, destination) {
+  const dropped = await query('DELETE FROM messages WHERE id = $1 RETURNING *', [msg.id]);
+  notifyMessageRowsDeleted(account, dropped.rows);
+  rememberDroppedRows(destination, dropped?.rows);
+  imapManager.syncFolderOnDemand(account, destination)
+    .catch(err => console.warn(`inboxRules: sync of ${destination} after a move without a new uid failed: ${err.message}`));
+}
+
 async function applyAction(action, msg, account, imapManager, ruleId, resolverCache = {}) {
   switch (action.type) {
     case 'forward': {
@@ -421,6 +608,26 @@ async function applyAction(action, msg, account, imapManager, ruleId, resolverCa
       });
     }
 
+    case 'apply_label': {
+      const name = typeof action.value === 'string' ? action.value.trim() : '';
+      const nameError = labelNameError(name);
+      if (nameError) throw new Error(nameError);
+      if (msg.uid == null) throw new Error('its place on the mail server is not known yet');
+      // The copy is recognized as already made by its Message-ID (labels.js), which a run of the
+      // rules over the inbox does not load. Without one there is no telling, and copying again on
+      // every run would pile up copies, so it is left unlabelled.
+      let messageId = msg.message_id ?? msg.messageId;
+      if (messageId === undefined) {
+        const { rows } = await query('SELECT message_id FROM messages WHERE id = $1', [msg.id]);
+        messageId = rows[0]?.message_id;
+      }
+      if (!messageId) throw new Error('it has no Message-ID, so MailFlow cannot tell whether it is already labelled');
+      const folder = await labelFolderFor(imapManager, account, name, resolverCache);
+      await applyLabel(imapManager, account, { uid: msg.uid, folder: msg.folder, message_id: messageId, account_id: account.id }, folder);
+      resolverCache.countFolders?.add(folder);
+      return false;
+    }
+
     case 'set_category': {
       // A MailFlow-side label, no IMAP call. Rules run after the ingest classifier, so the rule's
       // category wins, and it is stored as chosen ('primary' included) so Recategorize and a
@@ -435,6 +642,10 @@ async function applyAction(action, msg, account, imapManager, ruleId, resolverCa
         'UPDATE messages SET is_read = true, read_changed_at = NOW() WHERE id = $1',
         [msg.id]
       );
+      if (msg.uid == null) {
+        console.warn(`inboxRules: mark_read skipped for msg ${msg.id}: a move left its new uid unknown`);
+        break;
+      }
       imapManager.setFlag(account, msg.uid, msg.folder, '\\Seen', true).catch(err => {
         console.error('inboxRules: setFlag \\Seen failed:', err.message);
         // Durable retry so a later flag-sync pull can't silently revert the rule's effect.
@@ -457,6 +668,10 @@ async function applyAction(action, msg, account, imapManager, ruleId, resolverCa
         'UPDATE messages SET is_starred = true, star_changed_at = NOW() WHERE id = $1',
         [msg.id]
       );
+      if (msg.uid == null) {
+        console.warn(`inboxRules: star skipped for msg ${msg.id}: a move left its new uid unknown`);
+        break;
+      }
       imapManager.setFlag(account, msg.uid, msg.folder, '\\Flagged', true).catch(err => {
         console.error('inboxRules: setFlag \\Flagged failed:', err.message);
         // Durable retry so a later flag-sync pull can't silently revert the rule's effect.
@@ -472,6 +687,7 @@ async function applyAction(action, msg, account, imapManager, ruleId, resolverCa
       // correct slot even after we update msg.folder/uid for subsequent rules.
       const srcFolder = msg.folder;
       const srcUid = msg.uid;
+      if (srcUid == null) return false;
       // Guard the source UID before the IMAP move so reconcileDeletes cannot delete
       // the DB row if an EXPUNGE notification arrives while the move is in flight.
       imapManager._guardMoveUid(account.id, srcFolder, srcUid);
@@ -488,27 +704,21 @@ async function applyAction(action, msg, account, imapManager, ruleId, resolverCa
         // the destination's server UID set, and deletes the DB row — silently losing
         // the message.
         const newUid = moveResult.uidMap?.get(Number(srcUid));
+        const wasUnread = !(msg.isRead ?? msg.is_read);
+        await adjustFolderCounts(account.id, srcFolder, -1, wasUnread ? -1 : 0);
         if (newUid) {
           await query('UPDATE messages SET folder = $1, uid = $2 WHERE id = $3', [destFolder, newUid, msg.id]);
+          adjustFolderCounts(account.id, destFolder, 1, wasUnread ? 1 : 0);
+          // Update the in-memory msg so subsequent non-destination actions in later rules
+          // (e.g. mark_read) target the correct destination folder and uid rather than
+          // the now-stale INBOX values.
+          msg.folder = destFolder;
+          msg.uid = newUid;
         } else {
-          // Non-UIDPLUS server: DB will hold the stale source UID in the destination
-          // folder until the next sync corrects it. Guard the stale UID in the
-          // destination so reconcileDeletes does not treat it as an orphan in the
-          // meantime. The guard auto-expires after 10 s — well beyond the 1.5 s
-          // EXPUNGE debounce; a regular sync (~60 s) will update the UID before the
-          // next periodic reconcile (every 10 sync ticks, ~10 min).
-          imapManager._guardMoveUid(account.id, destFolder, srcUid);
-          await query('UPDATE messages SET folder = $1 WHERE id = $2', [destFolder, msg.id]);
-          setTimeout(() => imapManager._unguardMoveUid(account.id, destFolder, srcUid), 10_000);
+          await dropMovedRow(imapManager, account, msg, destFolder);
+          msg.folder = destFolder;
+          msg.uid = null;
         }
-        const wasUnread = !(msg.isRead ?? msg.is_read);
-        adjustFolderCounts(account.id, srcFolder, -1, wasUnread ? -1 : 0);
-        adjustFolderCounts(account.id, destFolder, 1, wasUnread ? 1 : 0);
-        // Update the in-memory msg so subsequent non-destination actions in later rules
-        // (e.g. mark_read) target the correct destination folder and uid rather than
-        // the now-stale INBOX values.
-        msg.folder = destFolder;
-        msg.uid = newUid || srcUid;
       } finally {
         imapManager._unguardMoveUid(account.id, srcFolder, srcUid);
       }
@@ -529,27 +739,30 @@ async function applyAction(action, msg, account, imapManager, ruleId, resolverCa
       if (!archiveFolder) return false;
       const srcFolder = msg.folder;
       const srcUid = msg.uid;
+      if (srcUid == null) return false;
       imapManager._guardMoveUid(account.id, srcFolder, srcUid);
       try {
         const archiveResult = await imapManager.bulkMoveMessages(account, [srcUid], srcFolder, archiveFolder);
         if (archiveResult.failed?.length) throw new Error(`IMAP archive failed for uid ${srcUid}`);
         const newArchiveUid = archiveResult.uidMap?.get(Number(srcUid));
         const wasUnread = !(msg.isRead ?? msg.is_read);
+        let removedRows;
         if (resolverCache.archiveIsAllMail) {
           // No sync loop maintains a messages row filed under All Mail — the message
           // vanishes from our view instead of getting re-homed there (see mail.js bulk-archive).
-          await query('DELETE FROM messages WHERE id = $1', [msg.id]);
+          const deletedRows = await query('DELETE FROM messages WHERE id = $1 RETURNING account_id, folder, thread_key', [msg.id]);
+          removedRows = deletedRows.rows;
         } else if (newArchiveUid) {
           await query('UPDATE messages SET folder = $1, uid = $2 WHERE id = $3', [archiveFolder, newArchiveUid, msg.id]);
         } else {
-          imapManager._guardMoveUid(account.id, archiveFolder, srcUid);
-          await query('UPDATE messages SET folder = $1 WHERE id = $2', [archiveFolder, msg.id]);
-          setTimeout(() => imapManager._unguardMoveUid(account.id, archiveFolder, srcUid), 10_000);
+          await adjustFolderCounts(account.id, srcFolder, -1, wasUnread ? -1 : 0);
+          await dropMovedRow(imapManager, account, msg, archiveFolder);
         }
-        adjustFolderCounts(account.id, srcFolder, -1, wasUnread ? -1 : 0);
-        if (!resolverCache.archiveIsAllMail) adjustFolderCounts(account.id, archiveFolder, 1, wasUnread ? 1 : 0);
+        if (resolverCache.archiveIsAllMail || newArchiveUid) await adjustFolderCounts(account.id, srcFolder, -1, wasUnread ? -1 : 0);
+        if (removedRows) notifyMessageRowsDeleted(account, removedRows);
+        if (!resolverCache.archiveIsAllMail && newArchiveUid) adjustFolderCounts(account.id, archiveFolder, 1, wasUnread ? 1 : 0);
         msg.folder = archiveFolder;
-        msg.uid = newArchiveUid || srcUid;
+        msg.uid = newArchiveUid || null;
       } finally {
         imapManager._unguardMoveUid(account.id, srcFolder, srcUid);
       }
@@ -569,25 +782,29 @@ async function applyAction(action, msg, account, imapManager, ruleId, resolverCa
       const strategy = getDeleteStrategy(msg.folder, trashFolder, allTrashPaths);
       if (strategy.action === 'no_trash') return false;
       if (strategy.action === 'move') {
-        imapManager._guardMoveUid(account.id, msg.folder, msg.uid);
+        const srcFolder = msg.folder;
+        const srcUid = msg.uid;
+        if (srcUid == null) return false;
+        imapManager._guardMoveUid(account.id, srcFolder, srcUid);
         try {
-          const deleteResult = await imapManager.bulkMoveMessages(account, [msg.uid], msg.folder, strategy.destination);
-          if (deleteResult.failed?.length) throw new Error(`IMAP delete-move failed for uid ${msg.uid}`);
-          const newDeleteUid = deleteResult.uidMap?.get(Number(msg.uid));
+          const deleteResult = await imapManager.bulkMoveMessages(account, [srcUid], srcFolder, strategy.destination);
+          if (deleteResult.failed?.length) throw new Error(`IMAP delete-move failed for uid ${srcUid}`);
+          const newDeleteUid = deleteResult.uidMap?.get(Number(srcUid));
+          const wasUnread = !(msg.isRead ?? msg.is_read);
+          await adjustFolderCounts(account.id, srcFolder, -1, wasUnread ? -1 : 0);
           if (newDeleteUid) {
             await query('UPDATE messages SET folder = $1, uid = $2 WHERE id = $3', [strategy.destination, newDeleteUid, msg.id]);
+            adjustFolderCounts(account.id, strategy.destination, 1, wasUnread ? 1 : 0);
           } else {
-            imapManager._guardMoveUid(account.id, strategy.destination, msg.uid);
-            await query('UPDATE messages SET folder = $1 WHERE id = $2', [strategy.destination, msg.id]);
-            setTimeout(() => imapManager._unguardMoveUid(account.id, strategy.destination, msg.uid), 10_000);
+            await dropMovedRow(imapManager, account, msg, strategy.destination);
           }
-          const wasUnread = !(msg.isRead ?? msg.is_read);
-          adjustFolderCounts(account.id, msg.folder, -1, wasUnread ? -1 : 0);
-          adjustFolderCounts(account.id, strategy.destination, 1, wasUnread ? 1 : 0);
+          msg.folder = strategy.destination;
+          msg.uid = newDeleteUid || null;
         } finally {
-          imapManager._unguardMoveUid(account.id, msg.folder, msg.uid);
+          imapManager._unguardMoveUid(account.id, srcFolder, srcUid);
         }
       } else if (strategy.action === 'expunge') {
+        if (msg.uid == null) return false;
         await imapManager.setFlag(account, msg.uid, msg.folder, '\\Deleted', true);
         await query('UPDATE messages SET is_deleted = true WHERE id = $1', [msg.id]);
         const wasUnread = !(msg.isRead ?? msg.is_read);

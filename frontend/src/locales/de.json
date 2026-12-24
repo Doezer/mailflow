@@ -36,6 +36,7 @@
     "signInWith": "Mit {{name}} anmelden",
     "inviteEmail": "Eingeladen als",
     "inviteExpired": "Dieser Einladungslink ist ungültig oder abgelaufen.",
+    "ssoSecondStepExpired": "Die Single-Sign-On-Anmeldung hat zu lange gedauert. Bitte melden Sie sich erneut an.",
     "ssoOnly": "Mit SSO anmelden",
     "ssoOnlyDesc": "Passwort-Login ist auf diesem Server deaktiviert.",
     "totp": {
@@ -50,6 +51,7 @@
     "emailOtp": {
       "title": "E-Mail prüfen",
       "desc": "Ein Bestätigungscode wurde an {{email}} gesendet",
+      "sendFailed": "Der Code an {{email}} konnte nicht gesendet werden. Versuchen Sie „Code erneut senden“ oder bitten Sie Ihren Administrator um einen Anmeldecode.",
       "codePh": "6-stelliger Code",
       "resend": "Code erneut senden",
       "sending": "Senden…",
@@ -130,6 +132,7 @@
       "keepEditing": "Weiter bearbeiten"
     },
     "draftHasAttachments": "Anhänge werden nicht mit Entwürfen gespeichert. Sie müssen beim erneuten Öffnen neu hinzugefügt werden.",
+    "dropToAttach": "Dateien zum Anhängen hier ablegen",
     "emptySubject": {
       "title": "Ohne Betreff senden?",
       "sendAnyway": "Trotzdem senden",
@@ -180,6 +183,8 @@
       "removeHighlight": "Hervorhebung entfernen",
       "fontDefault": "Standard",
       "moreFormatting": "Weitere Formatierung",
+      "directionLtr": "Von links nach rechts",
+      "directionRtl": "Von rechts nach links",
       "aiAssist": "KI-Assistent",
       "aiWriteDraft": "Entwurf schreiben",
       "aiImprove": "Verbessern",
@@ -189,7 +194,17 @@
       "aiApply": "Übernehmen",
       "aiDismiss": "Verwerfen",
       "aiGenerating": "Wird erstellt…",
-      "aiError": "KI-Fehler: {{message}}"
+      "aiError": "KI-Fehler: {{message}}",
+      "aiReply": "Mit KI antworten",
+      "aiReplyPlaceholder": "Was soll die Antwort sagen? Z. B. Entwurf freigeben",
+      "aiReplyInstruction": "Anweisung für die KI-Antwort",
+      "aiReplyGenerate": "Erstellen",
+      "aiReplyReading": "Unterhaltung wird gelesen…",
+      "aiReplyPartial": "Basiert auf dem neuesten Teil der Unterhaltung: Der Rest war zu lang, um ihn an die KI zu senden.",
+      "aiReplyLeftOut": "Basiert auf den {{count}} neuesten Nachrichten der Unterhaltung: Ältere wurden weggelassen.",
+      "aiTooLong": "Dieser Entwurf hat {{count}} Zeichen, mehr als die {{max}}, die die KI verarbeiten kann. Kürzen Sie ihn oder entfernen Sie den zitierten Text und versuchen Sie es erneut.",
+      "aiNotAllowed": "Ihr Administrator hat KI für Ihr Konto ausgeschaltet.",
+      "aiFeatureOff": "Ihr Administrator hat den KI-Schreibassistenten ausgeschaltet."
     },
     "priority": "Priorität",
     "priorityHigh": "Hohe Priorität",
@@ -198,7 +213,81 @@
     "recipientMenu": {
       "copy": "Adresse kopieren",
       "copyAll": "Alle in diesem Feld kopieren"
-    }
+    },
+    "scheduleSend": {
+      "title": "Später senden",
+      "tooltip": "Später senden (Strg+Umschalt+Eingabe)",
+      "tomorrowMorning": "Morgen früh",
+      "tomorrowAfternoon": "Morgen Nachmittag",
+      "mondayMorning": "Montag früh",
+      "pick": "Datum und Uhrzeit wählen",
+      "dateLabel": "Datum",
+      "timeLabel": "Uhrzeit",
+      "dateTimeLabel": "Datum und Uhrzeit",
+      "sendsAt": "Wird gesendet: {{when}}",
+      "timeZone": "Zeitzone: {{zone}}",
+      "schedule": "Senden planen",
+      "scheduledFor": "Geplant für {{when}}",
+      "change": "Ändern",
+      "changeTime": "Zeit ändern",
+      "errors": {
+        "invalid": "Gib ein Datum und eine Uhrzeit ein.",
+        "past": "Dieser Zeitpunkt ist schon vorbei.",
+        "tooSoon": "Wähle einen Zeitpunkt mindestens eine Minute ab jetzt.",
+        "tooFar": "Wähle einen Zeitpunkt innerhalb der nächsten 366 Tage.",
+        "clockBehind": "Die Uhr dieses Geräts geht {{minutes}} Min. nach gegenüber dem Server, laut dem es {{time}} ist.",
+        "clockAhead": "Die Uhr dieses Geräts geht {{minutes}} Min. vor gegenüber dem Server, laut dem es {{time}} ist.",
+        "holdLost": "Diese Nachricht wurde in einem anderen Fenster geöffnet und kann hier nicht mehr gespeichert werden. Dein Text bleibt hier zum Kopieren.",
+        "deletedElsewhere": "Diese Nachricht wurde an anderer Stelle gelöscht und kann hier nicht mehr gespeichert werden. Dein Text bleibt hier zum Kopieren.",
+        "sentElsewhere": "Diese Nachricht wurde aus einem anderen Fenster gesendet und kann hier nicht mehr gespeichert werden. Dein Text bleibt hier zum Kopieren.",
+        "versionConflict": "Diese Nachricht wurde an anderer Stelle geändert. Schließe sie und öffne sie erneut unter Geplant, um die neueste Fassung zu sehen.",
+        "notHeld": "Diese Nachricht ist hier nicht zum Bearbeiten geöffnet. Schließe sie und öffne sie erneut unter Geplant.",
+        "pickNewTime": "Der geplante Zeitpunkt ist vorbei. Wähle einen neuen.",
+        "failed": "Die Nachricht konnte nicht geplant werden.",
+        "tooMany": "Du hast bereits so viele geplante Nachrichten wie möglich. Sende oder lösche zuerst einige.",
+        "tooMuchStorage": "Deine geplanten Nachrichten belegen bereits den ganzen verfügbaren Platz. Sende oder lösche zuerst einige.",
+        "rateLimited": "Zu viele Nachrichten in kurzer Zeit geplant. Versuch es in einer Minute noch einmal.",
+        "payloadTooLarge": "Diese Nachricht ist zu groß zum Planen: Text und eingebettete Bilder brauchen zu viel Platz.",
+        "heldElsewhere": "Diese Nachricht ist in einem anderen Fenster geöffnet."
+      },
+      "edit": {
+        "update": "Aktualisieren",
+        "updating": "Wird gespeichert…",
+        "options": "Planungsoptionen",
+        "unschedule": "Planung aufheben (als Entwurf speichern)",
+        "unscheduleTitle": "Diese Nachricht in die Entwürfe verschieben?",
+        "unscheduleGo": "Als Entwurf speichern",
+        "unscheduled": "In die Entwürfe verschoben",
+        "unscheduleKept": "In den Entwürfen gespeichert, aber die geplante Nachricht ist weiter geplant: Dieses Fenster hatte sie nicht mehr. Lösche sie unter Geplant, wenn sie nicht gesendet werden soll.",
+        "closeTitle": "Änderungen an dieser geplanten Nachricht speichern?",
+        "saveChanges": "Änderungen speichern",
+        "discardChanges": "Änderungen verwerfen",
+        "switchBlocked": "Aktualisiere oder schließe zuerst die geplante Nachricht, die du bearbeitest.",
+        "sendNow": "Jetzt senden",
+        "pickNewTime": "Neuen Zeitpunkt wählen",
+        "keepPaused": "Pausiert lassen",
+        "dueTitle": "Diese Nachricht war fällig: {{when}}.",
+        "dueBody": "Wird sie jetzt geschlossen, bleibt sie pausiert und geht nie ohne dich raus.",
+        "keptPaused": "Pausiert. Setze sie unter Geplant fort, wenn sie gesendet werden soll.",
+        "heldElsewhereBody": "Bearbeite sie stattdessen hier, dann kann das andere Fenster sie nicht mehr speichern.",
+        "takeOver": "Stattdessen hier bearbeiten",
+        "close": "Schließen"
+      },
+      "confirm": {
+        "title": "Erneut planen?",
+        "go": "Trotzdem planen"
+      },
+      "laterToday": "Später heute",
+      "undoFailed": "Planung konnte nicht rückgängig gemacht werden",
+      "sendNow": {
+        "undone": "Nicht gesendet. Sie ist wieder unter Geplant, wie zuvor.",
+        "undoFailed": "Jetzt senden konnte nicht rückgängig gemacht werden"
+      },
+      "scheduleAnyway": "Trotzdem planen",
+      "undoFailedOpen": "Rückgängig fehlgeschlagen. Öffne sie unter Geplant."
+    },
+    "selectAccount": "Wähle ein Konto zum Senden",
+    "smtpAuthDisabled": "Microsoft hat das Senden aus Mail-Apps (SMTP) für dieses Konto abgeschaltet. Aus Outlook im Web kannst du weiterhin senden. Bei einem Geschäfts- oder Schulkonto kann dein Admin es wieder einschalten."
   },
   "message": {
     "find": {
@@ -221,6 +310,9 @@
     "noContent": "Kein Nachrichteninhalt gefunden.",
     "remoteImagesBlocked": "Externe Bilder wurden blockiert.",
     "loadImages": "Bilder laden",
+    "trackersBlocked_one": "{{count}} Tracker blockiert",
+    "trackersBlocked_other": "{{count}} Tracker blockiert",
+    "trackersBlockedHint": "Bilder, die dem Absender das Öffnen dieser E-Mail melden, wurden nicht geladen.",
     "allowSender": "Immer erlauben von {{email}}",
     "allowDomain": "Immer erlauben von @{{domain}}",
     "downloading": "Wird heruntergeladen…",
@@ -232,6 +324,8 @@
       "armed": "{{label}} — erneut klicken, um trotzdem herunterzuladen"
     },
     "downloadAll": "Alle herunterladen",
+    "attachmentsShowAll": "Alle {{count}} anzeigen",
+    "attachmentsShowLess": "Weniger anzeigen",
     "reply": "Antworten",
     "replyAll": "Allen antworten",
     "replyOptions": "Antwortoptionen",
@@ -241,7 +335,11 @@
     "delete": "Löschen",
     "downloadEml": "Als .eml herunterladen",
     "print": "Drucken",
+    "showDark": "Dunkel anzeigen",
+    "showOriginal": "Originalfarben anzeigen",
+    "cannotShowDark": "Diese E-Mail kann nicht dunkel angezeigt werden, ohne dass Text schwer lesbar wird",
     "printConversation": "Unterhaltung drucken",
+    "conversationActions": "Aktionen für die Unterhaltung",
     "preparingPrint": "Druck wird vorbereitet…",
     "more": "Mehr",
     "summarize": "Zusammenfassen",
@@ -250,10 +348,13 @@
     "aiActions": "KI-Aktionen",
     "manageAiActions": "Aktionen verwalten…",
     "aiRegenerate": "Neu generieren",
+    "aiTruncated": "Basiert auf den ersten {{percent}} % dieser E-Mail. Der Rest war zu lang für die KI.",
     "aiExpand": "Erweitern",
     "aiCollapse": "Einklappen",
     "aiCopy": "Kopieren",
     "aiCopied": "Kopiert",
+    "aiNotAllowed": "Ihr Administrator hat KI für Ihr Konto ausgeschaltet.",
+    "aiFeatureOff": "Ihr Administrator hat KI-Zusammenfassungen und -Aktionen ausgeschaltet.",
     "previousMessage": "Vorherige Nachricht",
     "nextMessage": "Nächste Nachricht",
     "archived": {
@@ -262,19 +363,26 @@
       "failBody": "Nachricht konnte nicht archiviert werden.",
       "noFolderTitle": "Kein Archivordner",
       "noFolderBody": "Kein Archivordner für dieses Konto konfiguriert. In Einstellungen → Konten → Ordnerzuordnungen festlegen.",
-      "conversationTitle": "Konversation archiviert"
+      "conversationTitle": "Konversation archiviert",
+      "nothingFromAccount": "In dieser Konversation gibt es nichts von diesem Konto zu archivieren",
+      "otherAccountMessage": "Nichts archiviert: Die geöffnete Nachricht gehört zu einem anderen Konto",
+      "otherAccountDraft": "Nichts archiviert: Der geöffnete Entwurf gehört zu einem anderen Konto"
     },
     "moved": {
       "title": "Nachricht verschoben",
       "failTitle": "Verschieben fehlgeschlagen",
       "failBody": "Nachricht konnte nicht verschoben werden.",
-      "conversationTitle": "Konversation verschoben"
+      "conversationTitle": "Konversation verschoben",
+      "nothingFromAccount": "In dieser Konversation gibt es nichts von diesem Konto zu verschieben",
+      "otherAccountDraft": "Nichts verschoben: Der geöffnete Entwurf gehört zu einem anderen Konto"
     },
     "snoozed": {
       "title": "Nachricht zurückgestellt",
       "failTitle": "Zurückstellen fehlgeschlagen",
       "failBody": "Diese Nachricht konnte nicht zurückgestellt werden.",
-      "conversationTitle": "Konversation zurückgestellt"
+      "conversationTitle": "Konversation zurückgestellt",
+      "nothingFromAccount": "In dieser Konversation gibt es nichts von diesem Konto zurückzustellen",
+      "nothingInConversation": "In dieser Konversation gibt es nichts zurückzustellen"
     },
     "whitelistFail": {
       "title": "Einstellung konnte nicht gespeichert werden",
@@ -286,6 +394,8 @@
       "button": "Abmelden",
       "done": "Erfolgreich abgemeldet.",
       "error": "Abmeldung fehlgeschlagen.",
+      "manual": "Abmeldeseite geöffnet. Bitte dort die Abmeldung bestätigen.",
+      "manualMailto": "Ihr Mailprogramm hat eine Abmelde-E-Mail geöffnet. Senden Sie sie ab, um die Abmeldung abzuschließen.",
       "moveToTrash": "In den Papierkorb verschieben"
     },
     "aiClassify": {
@@ -300,6 +410,8 @@
       "position": "{{current}} von {{total}}",
       "download": "Herunterladen",
       "print": "Drucken",
+      "printFailed": "Drucken nicht möglich",
+      "printLocked": "Passwortgeschützte PDFs lassen sich nicht aus der App drucken. Lade sie herunter und drucke sie aus einer anderen App.",
       "preparingPrint": "Wird vorbereitet… {{done}}/{{total}}",
       "close": "Schließen",
       "zoomIn": "Vergrößern",
@@ -313,6 +425,16 @@
       "passwordLabel": "PDF-Passwort",
       "passwordSubmit": "Öffnen",
       "passwordIncorrect": "Falsches Passwort. Versuchen Sie es erneut."
+    },
+    "unsnoozed": {
+      "title": "Zurückgeholt",
+      "failTitle": "Zurückholen fehlgeschlagen",
+      "failBody": "Die E-Mail bleibt zurückgestellt. Bitte erneut versuchen."
+    },
+    "snoozeChanged": {
+      "title": "Zurückgestellt bis {{when}}",
+      "failTitle": "Zeitpunkt konnte nicht geändert werden",
+      "failBody": "Der bisherige Zeitpunkt bleibt. Bitte erneut versuchen."
     }
   },
   "messageList": {
@@ -334,6 +456,8 @@
     "messagesPerPage": "Nachrichten pro Seite",
     "selectAll": "Alle auswählen",
     "deselectAll": "Alle abwählen",
+    "selectPage": "Diese Seite auswählen",
+    "selectLoaded": "Geladene Nachrichten auswählen",
     "starSelected": "Mit Stern versehen",
     "unstarSelected": "Stern entfernen",
     "markReadSelected": "Als gelesen markieren",
@@ -350,13 +474,18 @@
     "nextPage": "Weiter",
     "pageOf": "Seite {{current}} von {{total}}",
     "loadMore": "Mehr laden",
+    "loadMoreFailed": "Weitere Ergebnisse konnten nicht geladen werden.",
+    "resumeUpdating": "Wird aktualisiert…",
+    "resumeFailed": "Aktualisierung fehlgeschlagen. Wird automatisch erneut versucht.",
+    "resumeRetrying": "Erneuter Versuch…",
     "noMoreMessages": "Keine weiteren Nachrichten",
     "deleted": {
       "title": "Nachricht gelöscht",
       "body": "In den Papierkorb verschoben.",
       "failTitle": "Löschen fehlgeschlagen",
       "failBody": "Nachricht konnte nicht gelöscht werden.",
-      "conversationTitle": "Konversation gelöscht"
+      "conversationTitle": "Konversation gelöscht",
+      "nothingFromAccount": "In dieser Konversation gibt es nichts von diesem Konto zu löschen"
     },
     "draftBcc": {
       "failTitle": "Entwurf schreibgeschützt geöffnet",
@@ -375,7 +504,8 @@
       "title_other": "{{count}} Nachrichten verschoben",
       "failTitle": "Verschieben fehlgeschlagen",
       "failBody_one": "{{count}} Nachricht konnte nicht verschoben werden.",
-      "failBody_other": "{{count}} Nachrichten konnten nicht verschoben werden."
+      "failBody_other": "{{count}} Nachrichten konnten nicht verschoben werden.",
+      "otherAccount": "Nachrichten aus einem anderen Konto bleiben, wo sie sind: Sie lassen sich nur innerhalb ihres eigenen Kontos verschieben"
     },
     "bulkArchived": {
       "title_one": "{{count}} Nachricht archiviert",
@@ -396,7 +526,9 @@
     "pullToSync": "Zum Synchronisieren ziehen",
     "releaseToSync": "Loslassen zum Synchronisieren",
     "noSearchResults": "Keine Ergebnisse gefunden",
+    "searching": "Suche läuft…",
     "noSearchResultsDesc": "Keine Treffer für {{query}}",
+    "searchScopeNote": "Suche nur in \"{{folder}}\"",
     "searchFailed": "Suche fehlgeschlagen",
     "clearSearch": "Suche löschen",
     "searchHelp": {
@@ -432,6 +564,7 @@
       "failed": "Die Kategorie für diesen Absender konnte nicht gespeichert werden"
     },
     "changeLayout": "Layout ändern",
+    "layout": "Layout",
     "layouts": {
       "focused": {
         "label": "Fokussiert",
@@ -452,8 +585,33 @@
       "vertical": {
         "label": "Vertikale Teilung",
         "description": "Nachrichtenliste über dem Lesebereich"
+      },
+      "list": {
+        "label": "Liste zuerst",
+        "description": "Liste in voller Breite; eine Nachricht öffnet sich für sich"
       }
-    }
+    },
+    "snoozedUntil": "Zurückgestellt bis {{when}}",
+    "snoozedEmpty": "Nichts zurückgestellt",
+    "snoozedEmptyDesc": "Zurückgestellte E-Mails warten hier, bis sie wiederkommen.",
+    "menu": "Menü",
+    "sort": "Sortieren",
+    "sortBy": "Sortieren nach",
+    "sortDate": "Datum",
+    "sortSender": "Absender",
+    "sortSubject": "Betreff",
+    "sortNewestFirst": "Neueste zuerst",
+    "sortOldestFirst": "Älteste zuerst",
+    "sortAToZ": "A bis Z",
+    "sortZToA": "Z bis A",
+    "starredOnTop": "Markierte oben",
+    "sortReset": "Zurück zu Neueste zuerst",
+    "sortedBy": "Sortiert: {{order}}",
+    "sortSummary": "{{sort}}, {{dir}}",
+    "categoryCountTitle": "Nachrichten: {{total}} · Ungelesen: {{unread}}",
+    "emptyCategory": "Nichts in {{category}}",
+    "emptyCategoryOthers": "Andere Kategorien enthalten noch Nachrichten.",
+    "emptyCategoryNone": "Der Posteingang ist leer."
   },
   "lockScreen": {
     "subtitle": "Gib deine PIN zum Entsperren ein",
@@ -462,10 +620,17 @@
     "signOut": "Abmelden",
     "signingOut": "Wird abgemeldet…",
     "pinPlaceholder": "PIN eingeben",
-    "wrongPin": "Falsche PIN"
+    "wrongPin": "Falsche PIN",
+    "composeLostTitle": "Ihre Nachricht konnte nicht wiederhergestellt werden",
+    "composeLostBody": "Die Nachricht, die Sie beim Sperren von MailFlow geschrieben haben, konnte nicht erneut geladen werden. Unter Entwürfe finden Sie die zuletzt gespeicherte Version.",
+    "unlockRetry": "MailFlow ist nicht erreichbar. Prüfen Sie Ihre Verbindung und versuchen Sie es erneut."
   },
   "sidebar": {
     "allInboxes": "Alle Posteingänge",
+    "allSent": "Alle gesendeten",
+    "allDrafts": "Alle Entwürfe",
+    "allArchive": "Gesamtes Archiv",
+    "unifiedViews": "Posteingänge, Gesendet, Entwürfe oder Archiv aller Konten anzeigen",
     "compose": "Verfassen",
     "toggleSidebar": "Seitenleiste umschalten",
     "newFolder": "Neuer Ordner",
@@ -479,11 +644,12 @@
     "settings": "Einstellungen",
     "lock": "Sperren",
     "signOut": "Abmelden",
-    "connectionError": "Verbindungsfehler",
     "folderMenu": {
       "markAllRead": "Alle als gelesen markieren",
       "syncFolder": "Ordner synchronisieren",
       "renameFavorite": "Favorit umbenennen",
+      "favorite": "Zu Favoriten hinzufügen",
+      "unfavorite": "Aus Favoriten entfernen",
       "rename": "Umbenennen",
       "createSubfolder": "Unterordner erstellen",
       "hide": "Ordner ausblenden",
@@ -497,7 +663,8 @@
       "syncNow": "Jetzt synchronisieren",
       "syncFoldersNow": "Ordner jetzt synchronisieren",
       "settings": "Kontoeinstellungen",
-      "reconnect": "Neu verbinden",
+      "tryAgain": "Erneut versuchen",
+      "signInAgain": "Erneut anmelden",
       "moveUp": "Nach oben verschieben",
       "moveDown": "Nach unten verschieben",
       "moveFailed": "Sortierung konnte nicht geändert werden"
@@ -511,10 +678,147 @@
     "emptying": "„{{name}}” wird geleert…",
     "emptied": "Ordner geleert",
     "backToAccounts": "Zurück zu Konten",
-    "updateAvailable": "Update verfügbar: v{{version}}"
+    "updateAvailable": "Update verfügbar: v{{version}}",
+    "snoozed": "Zurückgestellt",
+    "scheduled": "Geplant",
+    "scheduledPending": "Warten auf den Versand: {{n}}",
+    "scheduledAttention": "Brauchen Aufmerksamkeit: {{n}}",
+    "favorites": "Favoriten",
+    "reorderFolder": "Ziehen, um den Ordner zu verschieben",
+    "draftsTotal": "Entwürfe: {{n}}"
+  },
+  "scheduled": {
+    "refresh": "Aktualisieren",
+    "loadFailed": "Die geplanten Nachrichten konnten nicht geladen werden.",
+    "empty": "Nichts geplant",
+    "emptyDesc": "Nutze „Später senden“ im Editor.",
+    "moreSent": "Ältere gesendete Nachrichten werden nicht angezeigt.",
+    "sentMessage": "Gesendete Nachricht",
+    "to": "An: {{names}}",
+    "toMore": "An: {{names}} +{{more}}",
+    "detail": "Angegebener Grund: {{detail}}",
+    "zoneTime": "{{time}} ({{zone}})",
+    "sections": {
+      "attention": "Braucht Aufmerksamkeit",
+      "scheduled": "Geplant",
+      "sent": "Gesendet",
+      "deleted": "Gelöscht"
+    },
+    "when": {
+      "today": "Heute {{time}}",
+      "tomorrow": "Morgen {{time}}",
+      "yesterday": "Gestern {{time}}"
+    },
+    "chip": {
+      "sending": "Wird gesendet",
+      "editing": "Wird bearbeitet",
+      "failed": "Fehlgeschlagen",
+      "paused": "Pausiert",
+      "uncertain": "Zustellung prüfen",
+      "sent": "Gesendet",
+      "sentLate": "Verspätet gesendet",
+      "retrying": "Neuer Versuch",
+      "deleted": "Gelöscht"
+    },
+    "reason": {
+      "overdue": "Sie war über 6 Stunden zu spät, deshalb hat MailFlow sie zurückgehalten. Sende sie jetzt oder wähle eine neue Zeit.",
+      "restored": "Sie wurde beim Wiederherstellen einer Sicherung pausiert.",
+      "editAbandoned": "Sie war zum Bearbeiten geöffnet, als sie fällig war.",
+      "accountDisabled": "Ihr Konto ist ausgeschaltet.",
+      "needsReauth": "Melde dich erneut beim Konto an, um sie zu senden.",
+      "user": "Du hast sie pausiert.",
+      "paused": "Sie ist pausiert.",
+      "smtpRejected": "Der Mailserver hat sie abgelehnt.",
+      "tooLarge": "Sie ist zu groß für den Mailserver.",
+      "config": "Die Sendeeinstellungen des Kontos müssen geprüft werden.",
+      "tls": "Die sichere Verbindung zum Mailserver ist fehlgeschlagen.",
+      "invalidMessage": "Die Nachricht konnte nicht zusammengestellt werden.",
+      "aliasMissing": "Die Adresse, von der sie gesendet werden sollte, gibt es nicht mehr.",
+      "decryptFailed": "Sie konnte auf diesem Server nicht entschlüsselt werden.",
+      "accountMissing": "Ihr Konto gibt es nicht mehr.",
+      "gaveUp": "Der Mailserver ist immer wieder ausgefallen, deshalb hat MailFlow aufgegeben.",
+      "failed": "Sie konnte nicht gesendet werden.",
+      "uncertain": "MailFlow wurde während des Sendens beendet. Sie wurde vielleicht zugestellt, vielleicht nicht. Sieh im Ordner „Gesendet“ nach.",
+      "retrying": "Der letzte Versuch ist fehlgeschlagen. Nächster Versuch: {{when}}.",
+      "deleted": "Kann bis {{when}} wiederhergestellt werden."
+    },
+    "sent": {
+      "markedSent": "Du hast sie als gesendet markiert.",
+      "late": "Verspätet gesendet: geplant für {{scheduled}}, gesendet {{sent}}.",
+      "lateOffline": "Verspätet gesendet: geplant für {{scheduled}}, gesendet {{sent}}, weil MailFlow offline war.",
+      "refused": "Vom Mailserver abgelehnt für: {{list}}",
+      "deferred": "Nicht zugestellt an {{list}}: Deren Server bat um einen späteren Versuch, und MailFlow versucht es nicht erneut. Sende sie ihnen noch einmal.",
+      "noSentFolder": "Es wurde keine Kopie gespeichert: Das Konto hat keinen Ordner „Gesendet“.",
+      "noSentCopy": "Im Ordner „Gesendet“ konnte keine Kopie gespeichert werden."
+    },
+    "a11y": {
+      "scheduledFor": "Geplant für {{when}}",
+      "sentAt": "Gesendet {{when}}",
+      "to": "an {{names}}",
+      "toMore": "an {{names}} und {{more}} weitere",
+      "subject": "Betreff {{subject}}"
+    },
+    "actions": {
+      "edit": "Bearbeiten",
+      "reschedule": "Neu planen",
+      "sendNow": "Jetzt senden",
+      "resume": "Fortsetzen",
+      "retry": "Erneut versuchen",
+      "sendAnyway": "Trotzdem senden",
+      "markSent": "Als gesendet markieren",
+      "cancel": "Löschen",
+      "delete": "Endgültig löschen",
+      "viewSent": "In „Gesendet“ ansehen",
+      "remove": "Aus der Liste entfernen",
+      "more": "Weitere Aktionen",
+      "menu": "Aktionen für die geplante Nachricht",
+      "restore": "Wiederherstellen"
+    },
+    "confirm": {
+      "uncertainTitle": "Sie wurde vielleicht schon zugestellt",
+      "uncertainBody": "MailFlow wurde während des Sendens beendet. Sieh zuerst im Ordner „Gesendet“ nach. Trotzdem noch einmal senden?",
+      "restoredTitle": "Durch eine Wiederherstellung pausiert",
+      "restoredBody": "Sie wurde beim Wiederherstellen einer Sicherung pausiert. Läuft der alte Server noch, sendet er sie vielleicht auch. Von hier senden?",
+      "restoredGo": "Von hier senden",
+      "sendAnywayTitle": "Noch einmal senden?",
+      "sendAnywayBody": "Sie wurde vielleicht schon zugestellt: MailFlow wurde während des Sendens beendet. Sieh zuerst im Ordner „Gesendet“ nach. Ging sie hinaus, bekommen die Empfänger sie zweimal.",
+      "markSentTitle": "Als gesendet markieren?",
+      "markSentBody": "Tu das, wenn du sie im Ordner „Gesendet“ gefunden hast. MailFlow löscht ihren Inhalt und sendet sie nie.",
+      "deleteTitle": "Endgültig löschen?",
+      "deleteBody": "Sie wird nicht gesendet und lässt sich nicht wiederherstellen."
+    },
+    "toast": {
+      "resumed": "Fortgesetzt. Sie wird jetzt gesendet.",
+      "sendingNow": "Sie wird jetzt gesendet.",
+      "markedSent": "Als gesendet markiert",
+      "deleted": "Geplante Nachricht gelöscht",
+      "deletedForGood": "Endgültig gelöscht",
+      "restored": "Wiederhergestellt",
+      "sent": "Geplante Nachricht gesendet",
+      "notSent": "Nicht gesendet: {{reason}}",
+      "open": "Öffnen",
+      "restoredPaused": "Wiederhergestellt und pausiert. Setze sie fort, wenn sie gesendet werden soll."
+    },
+    "errors": {
+      "needsReauth": "Melde dich zuerst erneut beim Konto an und setze sie dann fort.",
+      "accountDisabled": "Schalte das Konto zuerst wieder ein und setze sie dann fort.",
+      "undoExpired": "Zu spät zum Rückgängigmachen: Die Nachricht geht gerade hinaus.",
+      "notFound": "Diese geplante Nachricht gibt es nicht mehr.",
+      "sending": "Sie wird gerade gesendet.",
+      "aboutToSend": "Sie wird gleich gesendet.",
+      "sent": "Sie wurde bereits gesendet.",
+      "cancelled": "Sie wurde gelöscht.",
+      "editing": "Sie ist in einem anderen Fenster zum Bearbeiten geöffnet.",
+      "failed": "Die geplante Nachricht konnte nicht geändert werden.",
+      "restoreFailed": "Konnte nicht wiederhergestellt werden",
+      "restoreExpired": "Sie lässt sich nicht mehr wiederherstellen.",
+      "linkNotFound": "Diese geplante Nachricht wurde nicht gefunden."
+    },
+    "serverReply": "Antwort des Servers: {{detail}}"
   },
   "contextMenu": {
     "find": "Suchen",
+    "findAllBy": "Alle E-Mails suchen nach",
     "open": "Öffnen",
     "openInNewWindow": "In neuem Fenster öffnen",
     "markRead": "Als gelesen markieren",
@@ -533,7 +837,9 @@
       "threeHours": "In 3 Stunden",
       "tomorrowMorning": "Morgen früh",
       "nextWeek": "Nächste Woche",
-      "custom": "Benutzerdefiniert..."
+      "custom": "Benutzerdefiniert...",
+      "change": "Zeitpunkt ändern",
+      "unsnooze": "Zurückholen"
     },
     "copySubject": "Betreff kopieren",
     "copySender": "Absenderadresse kopieren",
@@ -570,7 +876,7 @@
       "error": "Nachricht konnte nicht etikettiert werden",
       "placeholder": "Ausgewählte Nachricht kopieren oder mit Label versehen…"
     },
-    "placeholder": "Aktionen suchen…",
+    "placeholder": "Aktionen und Ordner suchen…",
     "noResults": "Keine Aktionen gefunden",
     "hint": {
       "navigate": "navigieren",
@@ -583,7 +889,8 @@
       "settings": "Einstellungen öffnen",
       "themes": "Designs öffnen",
       "switchTheme": "Zu {{theme}} wechseln",
-      "accountInbox": "{{name}} — Posteingang"
+      "accountInbox": "{{name}} — Posteingang",
+      "goToFolder": "{{folder}} öffnen"
     }
   },
   "shortcuts": {
@@ -674,6 +981,14 @@
       "delete": {
         "label": "Löschen",
         "description": "Nachricht / Auswahl löschen"
+      },
+      "markSpam": {
+        "label": "Als Spam markieren",
+        "description": "Nachricht / Auswahl als Spam markieren"
+      },
+      "moveToFolder": {
+        "label": "Verschieben",
+        "description": "Nachricht / Auswahl in einen Ordner verschieben"
       },
       "toggleStar": {
         "label": "Markieren",
@@ -776,6 +1091,11 @@
     },
     "title": "Einstellungen",
     "close": "Schließen",
+    "behavior": {
+      "reading": "Lesen",
+      "writing": "Schreiben",
+      "sync": "Synchronisierung"
+    },
     "tabs": {
       "cleanup": "Aufräumen",
       "accounts": "Konten",
@@ -795,12 +1115,14 @@
       "antispam": "Antispam",
       "categories": "Kategorien",
       "rules": "Regeln",
-      "groupAccountMail": "Konto und Mail",
-      "groupDisplay": "Anzeige",
-      "groupSecurityIntegrations": "Sicherheit und Integrationen",
+      "groupMail": "Mail",
+      "groupPreferences": "Präferenzen",
+      "groupAiExtensions": "KI und Erweiterungen",
       "groupAdmin": "Administration",
+      "behavior": "Verhalten",
       "plugins": "Plugins",
-      "backup": "Sicherung"
+      "backup": "Sicherung",
+      "mailSignIn": "E-Mail-Anbieter"
     },
     "accounts": {
       "title": "E-Mail-Konten",
@@ -813,6 +1135,10 @@
       "editTitle": "Konto bearbeiten",
       "addTitle": "Konto hinzufügen",
       "color": "Kontofarbe",
+      "icon": "Symbol",
+      "iconNone": "Keins (Farbpunkt)",
+      "iconCustom": "Oder ein Emoji eingeben",
+      "iconHint": "Wird anstelle des Farbpunkts angezeigt.",
       "displayName": "Anzeigename",
       "displayNamePh": "z. B. Privates Gmail",
       "senderName": "Absendername",
@@ -852,7 +1178,8 @@
       "errorRequired": "E-Mail, Benutzername und IMAP-Host sind erforderlich",
       "errorPasswordRequired": "Für neue Konten ist ein Passwort erforderlich",
       "microsoftImapUnsupported": "Outlook.com / Hotmail erfordert OAuth2 (Modern Auth)",
-      "microsoftImapNote": "Microsoft hat die passwortbasierte IMAP-Anmeldung (Basic Auth) für persönliche Outlook.com-, Hotmail- und Live-Konten deaktiviert. Diese Konten lassen sich weiterhin über Microsoft OAuth2 (Modern Auth) verbinden – richten Sie dies unter Integrationen → Microsoft 365 / Outlook.com ein. Die Anmeldung per Gerätecode eignet sich am besten für persönliche Konten, und es wird kein App-Passwort benötigt.",
+      "microsoftImapNote": "Microsoft akzeptiert für Postfächer von Outlook.com, Hotmail, Live und MSN keine Passwörter mehr, und die Anmeldung mit Microsoft ist auf diesem Server nicht eingerichtet. Bitten Sie Ihren Administrator, sie unter E-Mail-Anbieter einzuschalten.",
+      "microsoftImapNoteReady": "Microsoft akzeptiert für Postfächer von Outlook.com, Hotmail, Live und MSN keine Passwörter mehr. Fügen Sie dieses Postfach stattdessen unter Konto hinzufügen mit „Mit Microsoft anmelden“ hinzu.",
       "reindex": "Für die Suche neu indizieren",
       "reindexing": "Nachrichten werden indiziert...",
       "reindexProgress": "{{synced}} / {{total}} Nachrichten indiziert",
@@ -862,6 +1189,9 @@
       "unifiedInboxSection": "Gemeinsamer Posteingang",
       "unifiedInboxEnabled": "Im gemeinsamen Posteingang anzeigen",
       "unifiedInboxEnabledDesc": "Nachrichten dieses Kontos in „Alle Posteingänge“, der gemeinsamen Suche und den Kategoriezählern anzeigen.",
+      "notificationsSection": "Benachrichtigungen",
+      "notificationsEnabled": "Benachrichtigungen bei neuer E-Mail",
+      "notificationsEnabledDesc": "Push-, Desktop- und In-App-Hinweise für neue E-Mails in diesem Konto anzeigen. Eine „Benachrichtigen“-Regel meldet sich auch dann, wenn dies aus ist.",
       "categorizationSection": "E-Mail-Kategorisierung",
       "categorizationEnabled": "Posteingang-Kategorisierung aktivieren",
       "categorizationEnabledDesc": "Eingehende E-Mails in Kategorie-Tabs einteilen. Standardmäßig deaktiviert.",
@@ -874,7 +1204,12 @@
       "trustedAuthservDetected": "In Ihren letzten Nachrichten gesehen (zum Übernehmen klicken):",
       "trustedAuthservDetectedNone": "Noch keine Daten — Nachrichten werden geprüft, sobald Antispam für dieses Konto aktiv ist.",
       "trustedAuthservWarn": "Vertrauen Sie nur einer ID, die Sie als empfangenden Server Ihres Anbieters erkennen.",
-      "enabledGlobally": "Global aktiviert"
+      "enabledGlobally": "Global aktiviert",
+      "microsoftImapNoteSignIn": "Microsoft akzeptiert für Postfächer von Outlook.com, Hotmail, Live und MSN keine Passwörter mehr. Melden Sie sich stattdessen mit Microsoft an: Ein App-Passwort ist nicht nötig.",
+      "deleteScheduled": "Geplante, noch nicht gesendete Nachrichten, die mit ihm gelöscht werden: {{n}}.",
+      "deleteTitle": "Konto entfernen?",
+      "deleteBody": "Alle synchronisierten Nachrichten dieses Kontos werden gelöscht. Das lässt sich nicht rückgängig machen.",
+      "deleteConfirm": "Entfernen"
     },
     "folderMappings": {
       "title": "Ordnerzuordnungen",
@@ -916,6 +1251,8 @@
     "appearance": {
       "title": "Darstellung",
       "description": "Ein Farbdesign für die Oberfläche auswählen",
+      "darkEmailBodies": "Dunkle E-Mail-Inhalte",
+      "darkEmailBodiesDesc": "In einem dunklen Design auch HTML-E-Mails dunkel anzeigen: mit dem eigenen dunklen Design des Absenders, wenn es eines gibt, sonst von MailFlow umgefärbt. Eine E-Mail bleibt wie gesendet, wenn sie das verlangt oder wenn Text dunkel schwer lesbar würde. Jede Nachricht lässt sich einzeln umschalten.",
       "typography": "Typografie",
       "typographyDescription": "Eine Schriftpaarung für die Oberfläche auswählen",
       "typographyLoading": "Schriften werden geladen…",
@@ -926,6 +1263,11 @@
       "layoutDescription": "Anordnung von Seitenleiste, Nachrichtenliste und Lesebereich auswählen",
       "language": "Sprache",
       "languageDescription": "Anzeigesprache der Oberfläche auswählen",
+      "timeFormat": "Zeitformat",
+      "timeFormatDesc": "Wählen Sie eine 12- oder 24-Stunden-Uhr, oder folgen Sie der Sprache.",
+      "timeFormatAuto": "Automatisch",
+      "timeFormat12": "12 Stunden",
+      "timeFormat24": "24 Stunden",
       "fontSize": "Schriftgröße",
       "fontSizeDescription": "Skaliert den Text der Oberfläche. 100 % ist der Standard.",
       "fontSizeReset": "Auf 100 % zurücksetzen",
@@ -937,6 +1279,8 @@
     },
     "messageList": {
       "autoOpenReplyDrafts": "Gespeicherte Antworten beim Auswählen von Posteingangsnachrichten automatisch öffnen",
+      "autosaveDrafts": "Entwürfe automatisch speichern",
+      "autosaveDraftsDesc": "Beim Schreiben die Nachricht bei jeder Pause und beim Wechsel zu etwas anderem in den Entwürfen speichern. Ist dies aus, wird eine Nachricht nur mit „Entwurf speichern“ gespeichert oder wenn eine andere Nachricht begonnen wird. Ein Browser fragt nach, bevor er eine Seite mit ungespeichertem Text schließt, aber auf einem Telefon oder in der MailFlow-App kann eine ungespeicherte Nachricht verloren gehen.",
       "title": "Nachrichtenliste",
       "senderFavicons": "Absender-Favicons",
       "senderFaviconsDesc": "Website-Symbole für Absender ohne Kontaktfoto anzeigen. An Twenty Icons wird nur die Domain des Absenders gesendet, niemals die vollständige E-Mail-Adresse.",
@@ -963,6 +1307,8 @@
       "swipeReplyDesc": "Antwort-Editor öffnen",
       "swipeReplyAll": "Allen antworten",
       "swipeReplyAllDesc": "Allen-antworten-Editor öffnen",
+      "swipeSnooze": "Zurückstellen",
+      "swipeSnoozeDesc": "Zeitpunkt wählen, zu dem die Nachricht zurückkommt",
       "swipeDisabled": "Deaktiviert",
       "swipeDisabledDesc": "Diese Wischrichtung deaktivieren",
       "syncFrequency": "E-Mail-Synchronisierungshäufigkeit",
@@ -1012,6 +1358,9 @@
       "markReadDelayLabel": "Verzögerung",
       "markReadDelaySeconds": "{{count}} Sekunde",
       "markReadDelaySeconds_other": "{{count}} Sekunden",
+      "undoSend": "Senden rückgängig",
+      "undoSendDesc": "Wie lange eine gesendete Nachricht zurückgenommen werden kann. Aus sendet sie sofort.",
+      "undoSendOff": "Aus",
       "hoverQuickActionsMode": "Schnellaktionen beim Hover",
       "hoverQuickActionsOff": "Aus",
       "hoverQuickActionsOffDesc": "Schnellaktionen ausblenden, bis das Kontextmenü oder Tastenkürzel verwendet werden.",
@@ -1064,11 +1413,19 @@
       "notSupported": "Push-Benachrichtigungen werden in diesem Browser nicht unterstützt.",
       "iosHint": "Um Push-Benachrichtigungen auf iOS zu erhalten, MailFlow zuerst zum Home-Bildschirm hinzufügen: Teilen-Schaltfläche antippen, dann „Zum Home-Bildschirm”.",
       "notConfigured": "Push-Benachrichtigungen sind auf diesem Server nicht konfiguriert. VAPID-Schlüssel zur .env-Datei hinzufügen, um sie zu aktivieren.",
-      "loading": "Bitte warten…"
+      "loading": "Bitte warten…",
+      "failed": {
+        "permission": "Benachrichtigungen wurden nicht erlaubt. Erneut auf Aktivieren klicken und Zulassen wählen, oder Benachrichtigungen für diese Seite in den Browsereinstellungen erlauben.",
+        "brave": "Brave schaltet Push-Benachrichtigungen standardmäßig aus. brave://settings/privacy öffnen, die Nutzung von Google-Diensten für Push-Nachrichten einschalten, Brave neu starten und erneut auf Aktivieren klicken.",
+        "timeout": "Der Push-Dienst des Browsers hat nicht innerhalb von 30 Sekunden geantwortet. Ein VPN, eine Firewall oder eine Datenschutz-Erweiterung blockiert ihn möglicherweise.",
+        "service": "Der Push-Dienst des Browsers hat das Abonnement abgelehnt ({{detail}}). Ein VPN, eine Firewall oder eine Datenschutz-Erweiterung blockiert ihn möglicherweise. Ein Neustart des Browsers kann helfen.",
+        "server": "MailFlow konnte das Abonnement nicht einrichten ({{detail}}). Bitte gleich noch einmal versuchen.",
+        "other": "Push-Benachrichtigungen konnten nicht aktiviert werden ({{detail}})."
+      }
     },
     "security": {
       "title": "Sicherheit",
-      "description": "Zwei-Faktor-Authentifizierung für dein Konto verwalten.",
+      "description": "Zwei-Faktor-Authentifizierung und API-Tokens für dein Konto verwalten.",
       "totpTitle": "Authenticator-App",
       "totpNotConfigured": "Nicht konfiguriert",
       "totpEnabled": "Aktiviert",
@@ -1083,7 +1440,7 @@
       "totpVerifyButton": "2FA aktivieren",
       "totpVerifyLoading": "Wird überprüft…",
       "totpBack": "← Zurück",
-      "totpDisableInstructions": "Passwort eingeben, um die Zwei-Faktor-Authentifizierung zu deaktivieren.",
+      "totpDisableInstructions": "Passwort eingeben, um die Zwei-Faktor-Authentifizierung zu deaktivieren. Auch die API-Tokens, die du mit deiner Authenticator-App bestätigt hast, werden gelöscht.",
       "totpDisablePh": "Dein Passwort",
       "totpDisableConfirm": "2FA deaktivieren",
       "totpDisableLoading": "Wird deaktiviert…",
@@ -1094,9 +1451,18 @@
       "ssoLink": "{{provider}} verknüpfen",
       "ssoUnlink": "Verknüpfung aufheben",
       "ssoUnlinkTitle": "{{provider}} trennen?",
-      "ssoUnlinkBody": "Du kannst dich nicht mehr mit diesem Anbieter anmelden. Stelle sicher, dass du eine andere Anmeldemöglichkeit hast.",
+      "ssoUnlinkBody": "Du kannst dich nicht mehr mit diesem Anbieter anmelden. Stelle sicher, dass du eine andere Anmeldemöglichkeit hast. Ist es deine letzte Identität bei diesem Anbieter, werden auch die darüber bestätigten API-Tokens gelöscht.",
       "ssoUnlinkConfirm": "Verbindung trennen",
       "ssoNoProviders": "Auf diesem Server sind keine SSO-Anbieter konfiguriert.",
+      "ssoLinkConfirmPassword": "Gib dein Passwort ein, um {{provider}} zu verknüpfen.",
+      "ssoLinkConfirmTotp": "Gib den Code aus deiner Authenticator-App ein, um {{provider}} zu verknüpfen.",
+      "ssoLinkConfirmOidc": "Melde dich erneut per SSO an, um zu bestätigen, dass du es bist, und verknüpfe {{provider}} dann von hier aus.",
+      "ssoLinkConfirmOidcButton": "Mit {{provider}} bestätigen",
+      "ssoLinkConfirmNoProvider": "Dein Konto hat keine SSO-Identität zum Bestätigen und keine Passwort-Anmeldung. Wende dich an einen Administrator.",
+      "ssoLinkConfirmTotpSetup": "Dieser Server verlangt Zwei-Faktor-Authentifizierung. Richte oben eine Authenticator-App ein, bevor du verknüpfst.",
+      "ssoLinkConfirmed": "Per SSO bestätigt bis {{time}}. Du kannst jetzt einen weiteren Anbieter verknüpfen.",
+      "ssoLinkContinue": "Weiter",
+      "ssoLinkChecking": "Wird geprüft…",
       "loginProtectionTitle": "Anmeldeschutz",
       "loginProtectionDesc": "Fehlgeschlagene Anmeldeversuche von einer einzelnen IP-Adresse, bevor sie vorübergehend gesperrt wird.",
       "maxAttempts": "Maximale Versuche",
@@ -1125,6 +1491,12 @@
       "eventAdminUserUpdate": "Konto bearbeitet",
       "eventAdminTotpDisable": "2FA deaktiviert",
       "eventAdminUserDelete": "Konto gelöscht",
+      "eventIdentityLinked": "SSO-Konto verknüpft",
+      "eventIdentityUnlinked": "SSO-Konto getrennt",
+      "eventApiTokenCreated": "API-Token erstellt",
+      "eventApiTokenRevoked": "API-Token widerrufen",
+      "eventApiTokenAuthFail": "Ungültiges API-Token",
+      "eventAdminSignInCode": "Anmeldecode ausgestellt",
       "byActor": "von {{actor}}",
       "qrCodeAlt": "QR-Code",
       "mailPolicyTitle": "Verbindungsrichtlinie für Mailserver",
@@ -1136,7 +1508,7 @@
       "allowNonstandardPorts": "Nicht-standardmäßige Ports erlauben",
       "allowNonstandardPortsDesc": "Erlaubt beliebige IMAP- oder SMTP-Ports, nicht nur 143/993 (IMAP) und 465/587 (SMTP). Erforderlich für Server wie protonmail-bridge, die andere Ports verwenden.",
       "mfaEnforcementTitle": "MFA-Durchsetzung",
-      "mfaEnforcementDesc": "Alle Benutzer müssen sich beim Anmelden mit einem zweiten Faktor verifizieren.",
+      "mfaEnforcementDesc": "Alle Benutzer müssen sich beim Anmelden mit einem zweiten Faktor verifizieren. Beim Aktivieren werden API-Tokens gelöscht, die nur mit einem Passwort bestätigt wurden. Das gilt auch für Single Sign-On, sofern der Anbieter nicht so eingestellt ist, dass er MFA selbst erzwingt.",
       "mfaEnforcementOff": "Optional",
       "mfaEnforcementRequired": "Pflicht",
       "mfaDeviceTrustTitle": "Gerätevertrauen",
@@ -1147,8 +1519,81 @@
       "mfaDeviceTrustForever": "Dauerhaft",
       "mfaSsoLockedNotice": "MFA-Durchsetzung ist nicht anwendbar, wenn die Passwortanmeldung deaktiviert ist. Benutzer authentifizieren sich über SSO, das seine eigenen MFA-Anforderungen verwaltet.",
       "recoveryEmailTitle": "Wiederherstellungs-E-Mail",
-      "recoveryEmailDesc": "Erhalten Sie einen Anmeldecode per E-Mail, wenn Sie den Zugang zur Authentifizierungs-App verlieren.",
-      "recoveryEmailPh": "ihre@email.de"
+      "recoveryEmailDesc": "Hierhin gehen Links zum Zurücksetzen des Passworts und Anmeldecodes, wenn die Zwei-Faktor-Authentifizierung vorgeschrieben ist und Sie keine Authenticator-App haben. Ein Code ersetzt nie eine Authenticator-App; wenn Sie Ihre verlieren, kann ein Administrator sie ausschalten.",
+      "recoveryEmailPh": "ihre@email.de",
+      "recoveryConfirmPassword": "Bestätigen Sie die Änderung mit Ihrem Passwort",
+      "recoveryConfirmTotp": "Bestätigen Sie die Änderung mit Ihrem aktuellen Zwei-Faktor-Code",
+      "recoveryConfirmOidc": "Bestätigen Sie die Änderung zuerst per Single Sign-On. Die Schaltfläche führt Sie zum Anbieter, wo Sie sich erneut anmelden, und dann zum Speichern hierher zurück.",
+      "recoveryLoadFailed": "Ihre Wiederherstellungs-E-Mail konnte nicht geladen werden. Laden Sie die Seite neu, um sie zu ändern.",
+      "password": {
+        "title": "Passwort",
+        "description": "Wenn Sie Ihr Passwort ändern, werden Sie überall sonst abgemeldet. API-Tokens und verknüpfte Single-Sign-On-Anbieter funktionieren weiter: Entfernen Sie sie, wenn Sie vermuten, dass jemand anderes Ihr Passwort kennt.",
+        "ssoOnly": "Sie melden sich per Single Sign-On an, daher gibt es kein MailFlow-Passwort zu ändern.",
+        "current": "Aktuelles Passwort",
+        "new": "Neues Passwort",
+        "confirm": "Neues Passwort bestätigen",
+        "save": "Passwort ändern",
+        "saving": "Wird geändert…",
+        "changed": "Passwort geändert. Ihre anderen Sitzungen wurden abgemeldet.",
+        "tooShort": "Das neue Passwort muss mindestens 8 Zeichen lang sein.",
+        "tooLong": "Das neue Passwort ist zu lang (höchstens 72 Byte).",
+        "mismatch": "Die neuen Passwörter stimmen nicht überein.",
+        "wrongCurrent": "Das aktuelle Passwort ist falsch.",
+        "tooMany": "Zu viele Versuche. Versuchen Sie es in ein paar Minuten erneut.",
+        "failed": "Das Passwort konnte nicht geändert werden."
+      },
+      "eventAdminUserCreate": "Benutzer hinzugefügt",
+      "eventPasswordChanged": "Passwort geändert",
+      "eventPasswordChangeFail": "Fehlgeschlagene Passwortänderung"
+    },
+    "apiTokens": {
+      "title": "API-Tokens",
+      "description": "Mit Tokens können Skripte und Tools wie ein MCP-Server MailFlow ohne dein Passwort nutzen. Ein Token kann nur, was seine Berechtigungen erlauben, und kann niemals senden, löschen oder Einstellungen ändern.",
+      "loadFailed": "Die API-Tokens konnten nicht geladen werden: {{message}}",
+      "disabledNotice": "API-Tokens sind auf diesem Server ausgeschaltet. Ein Administrator muss sie einschalten, bevor du eines erstellen kannst.",
+      "disabledNoticeAdmin": "API-Tokens sind auf diesem Server ausgeschaltet. Schalte sie mit dem Schalter oben ein, um eines zu erstellen.",
+      "serverSwitchLabel": "API-Tokens auf diesem Server erlauben",
+      "serverSwitchDesc": "Standardmäßig aus. Beim Ausschalten funktionieren die Tokens aller Benutzer sofort nicht mehr, werden aber nicht gelöscht.",
+      "newToken": "Neues Token",
+      "nameLabel": "Bezeichnung",
+      "namePh": "z. B. MCP-Server auf dem Arbeits-PC",
+      "scopesLabel": "Berechtigungen",
+      "scopeReadLabel": "Lesen",
+      "scopeReadDesc": "Deine E-Mails auflisten, lesen und durchsuchen.",
+      "scopeOrganizeLabel": "Organisieren",
+      "scopeOrganizeDesc": "Als gelesen markieren, mit Stern versehen, archivieren, verschieben, zurückstellen und Kategorien setzen. In den Papierkorb oder den Spam-Ordner lässt sich nichts verschieben.",
+      "scopeDraftLabel": "Entwürfe",
+      "scopeDraftDesc": "Neue Entwürfe speichern, die du selbst prüfst und sendest.",
+      "scopeAttachmentsLabel": "Anhänge",
+      "scopeAttachmentsDesc": "Die Dateien herunterladen, die deinen E-Mails angehängt sind, einzeln und bis zu 50 MB pro Datei.",
+      "readLocked": "Organisieren, Entwürfe und Anhänge brauchen Lesen, um Nachrichten zu finden, daher bleibt Lesen an.",
+      "readWarning": "Lesen sieht jede Nachricht vollständig, auch Links zum Zurücksetzen von Passwörtern und Anmeldecodes anderer Dienste. Gib ein Token nur Tools, denen du vertraust.",
+      "expiryLabel": "Läuft ab nach",
+      "totpLabel": "Mit dem Code aus deiner Authenticator-App bestätigen",
+      "passwordLabel": "Mit deinem Passwort bestätigen",
+      "reauthOidcHint": "Bestätige dich zuerst per SSO. Die Schaltfläche „Bestätigen“ schickt dich zum Anbieter, damit du dich erneut anmeldest; jede Bestätigung ergibt ein Token, gilt 10 Minuten und setzt voraus, dass der Anbieter den Zeitpunkt dieser Anmeldung (auth_time) mitsendet. Ein so bestätigtes Token gilt höchstens 30 Tage.",
+      "reauthOidcButton": "Mit {{provider}} bestätigen",
+      "reauthOidcDone": "Per SSO bestätigt bis {{time}}.",
+      "reauthOidcNoProvider": "Für ein Token brauchst du eine aktuelle Anmeldung per SSO, aber mit deinem Konto ist keine SSO-Identität verknüpft, mit der du dich anmelden kannst, und die Passwort-Anmeldung ist aus. Wende dich an einen Administrator.",
+      "createButton": "Token erstellen",
+      "creating": "Wird erstellt…",
+      "createdTitle": "Token „{{name}}“ erstellt",
+      "secretWarning": "Kopiere es jetzt und bewahre es sicher auf. Es wird nicht noch einmal angezeigt.",
+      "copied": "Kopiert",
+      "done": "Fertig",
+      "listEmpty": "Du hast keine API-Tokens.",
+      "maxReached": "Du hast {{max}} Tokens, mehr sind nicht erlaubt. Widerrufe eines, um ein neues zu erstellen.",
+      "totpSetupNotice": "Dieser Server verlangt Zwei-Faktor-Authentifizierung. Richte oben eine Authenticator-App ein, um API-Tokens zu erstellen.",
+      "createdAt": "Erstellt am {{date}}",
+      "expiresAt": "Läuft am {{date}} ab",
+      "expired": "Abgelaufen",
+      "lastUsedAt": "Zuletzt verwendet am {{date}}",
+      "lastUsedFrom": "Zuletzt verwendet am {{date}} von {{ip}}",
+      "neverUsed": "Nie verwendet",
+      "revokeButton": "Widerrufen",
+      "revokeAsk": "Dieses Token widerrufen? Alles, was es nutzt, funktioniert sofort nicht mehr.",
+      "revokeYes": "Ja, widerrufen",
+      "revoking": "Wird widerrufen…"
     },
     "privacy": {
       "title": "Datenschutz",
@@ -1182,6 +1627,12 @@
       "adminBadge": "Admin",
       "makeAdmin": "Zum Admin machen",
       "removeAdmin": "Admin-Rechte entfernen",
+      "aiOn": "KI an",
+      "aiOff": "KI aus",
+      "aiAccessLabel": "KI für {{username}}",
+      "aiOnHint": "Dieser Benutzer kann den KI-Assistenten verwenden. Ausgeschaltet werden seine KI-Anfragen abgelehnt: Schreibassistent, Zusammenfassungen, KI-Aktionen und KI-Kategorisierung.",
+      "aiOffHint": "Dieser Benutzer kann den KI-Assistenten nicht verwenden. Einschalten, um es zu erlauben.",
+      "aiToggleFailed": "KI-Zugriff für {{username}} konnte nicht geändert werden",
       "disable2fa": "2FA deaktivieren",
       "deleteUser": "Benutzer löschen",
       "registrationOpen": "Offene Registrierung",
@@ -1210,7 +1661,7 @@
       "deleteConfirmBody": "Dieses Benutzerkonto wird dauerhaft gelöscht. Dies kann nicht rückgängig gemacht werden.",
       "deleteConfirmLabel": "Benutzer löschen",
       "disable2faConfirmTitle": "2FA für „{{username}}” deaktivieren?",
-      "disable2faConfirmBody": "Dies entfernt die Anforderung der Authenticator-App. Der Benutzer kann sie selbst wieder aktivieren.",
+      "disable2faConfirmBody": "Dies entfernt die Anforderung der Authenticator-App. Der Benutzer kann sie selbst wieder aktivieren. Auch die API-Tokens des Benutzers werden gelöscht.",
       "disable2faConfirmLabel": "2FA deaktivieren",
       "lastSeen": "Zuletzt aktiv {{when}}",
       "neverSeen": "Nie angemeldet",
@@ -1221,15 +1672,30 @@
       "recoveryEmail": "Wiederherstellungs-E-Mail",
       "recoveryEmailHint": "Erhält den Link „Passwort vergessen?“. Leer lassen, um sie zu entfernen.",
       "newPassword": "Neues Passwort",
-      "newPasswordHint": "Leer lassen, um das aktuelle zu behalten. Beim Speichern eines neuen wird der Benutzer auf allen Geräten abgemeldet.",
-      "newPasswordHintSelf": "Leer lassen, um das aktuelle zu behalten. Ihre anderen Geräte werden abgemeldet; dieses bleibt angemeldet.",
+      "newPasswordHint": "Leer lassen, um das aktuelle zu behalten. Beim Speichern eines neuen wird der Benutzer auf allen Geräten abgemeldet. Auch die API-Tokens des Benutzers werden gelöscht.",
+      "newPasswordHintSelf": "Leer lassen, um das aktuelle zu behalten. Ihre anderen Geräte werden abgemeldet; dieses bleibt angemeldet. Auch Ihre API-Tokens werden gelöscht.",
+      "newPasswordRemovesIdentities": "Solange die Anmeldung mit Passwort aktiv ist, trennt ein neues Passwort auch die Single-Sign-On-Konten unten.",
+      "identitiesTitle": "Single Sign-On",
+      "identitiesHint": "Konten bei einem Anmeldeanbieter, mit denen sich dieser Benutzer anmelden kann. Trennen Sie eines, das er nicht kennt; dabei wird er auch überall abgemeldet.",
+      "identityLastUsed": "Zuletzt verwendet {{when}}",
+      "identityNeverUsed": "Noch nicht zur Anmeldung verwendet",
+      "unlinkIdentity": "Trennen",
+      "unlinkIdentityConfirm": "Trennen bestätigen",
+      "identityUnlinkFailed": "Trennen fehlgeschlagen: {{message}}",
       "confirmPassword": "Neues Passwort bestätigen",
       "passwordTooShort": "Das Passwort muss mindestens 8 Zeichen lang sein.",
       "passwordMismatch": "Die Passwörter stimmen nicht überein.",
       "usernameTaken": "Dieser Benutzername ist bereits vergeben.",
       "invalidEmail": "Diese E-Mail-Adresse ist ungültig.",
       "saveFailed": "Speichern fehlgeschlagen: {{message}}",
-      "passwordNotSet": "Die anderen Änderungen wurden gespeichert, aber das Passwort wurde nicht gesetzt: {{message}}"
+      "passwordNotSet": "Die anderen Änderungen wurden gespeichert, aber das Passwort wurde nicht gesetzt: {{message}}",
+      "addUserTitle": "Benutzer hinzufügen",
+      "addUserDescription": "Ein Konto mit Benutzername und Passwort anlegen, ohne Einladung. Das Passwort lässt sich unter Einstellungen > Sicherheit ändern.",
+      "addUserUsername": "Benutzername",
+      "addUserPassword": "Passwort (mindestens 8 Zeichen)",
+      "addUserButton": "Benutzer hinzufügen",
+      "addUserSaving": "Wird hinzugefügt…",
+      "addUserDone": "{{username}} hinzugefügt. Die Anmeldung ist jetzt möglich."
     },
     "ai": {
       "title": "KI-Assistent",
@@ -1241,9 +1707,20 @@
       "apiKeyPh": "Leer lassen für lokale Anbieter (z.B. Ollama)",
       "model": "Modell",
       "modelPh": "z.B. llama3, gpt-4o",
+      "extraHeaders": "Zusätzliche Anfrage-Header",
+      "extraHeadersHelp": "Für ein Gateway oder einen Proxy vor dem Anbieter, der einen eigenen Header braucht, etwa cf-aig-authorization. Die Werte werden verschlüsselt gespeichert.",
+      "headerName": "Header-Name",
+      "headerNamePh": "z.B. cf-aig-authorization",
+      "headerValue": "Wert",
+      "headerValueFor": "Wert von {{name}}",
+      "removeHeader": "{{name}} entfernen",
+      "addHeader": "Header hinzufügen",
       "features": "Funktionen",
       "featureCompose": "Schreibassistent (Entwurf & Verbesserung)",
       "featureSummarize": "E-Mail-Zusammenfassung",
+      "access": "Zugriff",
+      "newUsersEnabled": "KI für neue Benutzer erlauben",
+      "newUsersEnabledHint": "Gilt für Konten, die ab jetzt erstellt werden. Bestehende Benutzer behalten ihre eigene Einstellung, die Sie in der Benutzerliste ändern können.",
       "saved": "KI-Konfiguration gespeichert.",
       "testOk": "Erfolgreich verbunden.",
       "testFail": "Verbindung fehlgeschlagen",
@@ -1371,7 +1848,7 @@
     },
     "sso": {
       "title": "Single Sign-On",
-      "description": "Externe OIDC-Anbieter konfigurieren, damit Benutzer sich mit ihren Organisationskonten anmelden können.",
+      "description": "Wie sich Personen bei MailFlow selbst anmelden, über den Identitätsanbieter deiner Organisation (OIDC). Postfächer verbinden findest du unter E-Mail-Anbieter.",
       "passwordLoginTitle": "Passwort-Login",
       "passwordLoginDesc": "Wenn deaktiviert, können Benutzer sich nur über SSO anmelden. Erfordert mindestens einen aktivierten SSO-Anbieter und das Admin-Konto muss mit einer SSO-Identität verknüpft sein.",
       "passwordLoginEnabled": "Passwort-Login ist aktiviert",
@@ -1379,7 +1856,7 @@
       "passwordLoginEnabledDesc": "Benutzer können sich mit Benutzername und Passwort anmelden",
       "passwordLoginDisabledDesc": "Benutzer müssen sich über SSO anmelden",
       "passwordLoginDisableTitle": "Passwort-Login deaktivieren?",
-      "passwordLoginDisableMsg": "Benutzer können sich nur noch über SSO anmelden. Falls der SSO-Anbieter nicht verfügbar ist, ist direkter Datenbankzugriff erforderlich, um den Passwort-Login wieder zu aktivieren.",
+      "passwordLoginDisableMsg": "Benutzer können sich nur noch über SSO anmelden. Falls der SSO-Anbieter nicht verfügbar ist, ist direkter Datenbankzugriff erforderlich, um den Passwort-Login wieder zu aktivieren. API-Tokens, die nicht per SSO bestätigt wurden, werden gelöscht.",
       "passwordLoginDisableConfirm": "Passwort-Login deaktivieren",
       "empty": "Noch keine SSO-Anbieter konfiguriert.",
       "addProvider": "+ SSO-Anbieter hinzufügen",
@@ -1392,6 +1869,7 @@
       "slug": "Slug (URL-Bezeichner)",
       "slugPh": "z. B. unternehmen",
       "slugRedirectUri": "Weiterleitungs-URI: {{uri}}",
+      "appUrlMismatch": "Diese Seite ist unter {{here}} geöffnet, die Anmeldung schickt Anbietern aber Callback-Adressen unter APP_URL ({{appUrl}}). Die Weiterleitungs-URIs unten verwenden APP_URL. Registriere diese beim Anbieter oder setze APP_URL auf die Adresse, die genutzt wird.",
       "issuerUrl": "Aussteller-URL",
       "issuerUrlPh": "https://accounts.google.com",
       "clientId": "Client-ID",
@@ -1427,6 +1905,8 @@
       "allowInsecureDesc": "Umgeht die Host-Validierung und TLS-Zertifikatsprüfungen. Nur für LAN-seitige Anbieter (z. B. pocketid.internal) verwenden. Nicht empfohlen für internetfähige Deployments.",
       "rpLogout": "SSO-Abmeldung (RP-initiated)",
       "rpLogoutDesc": "Beim Abmelden wird die Sitzung auch bei diesem Anbieter beendet, indem zu dessen end-session endpoint weitergeleitet wird, nicht nur das MailFlow-Cookie. Erfordert, dass der Anbieter einen end_session_endpoint bereitstellt und dass die MailFlow-Anmelde-URL (…/login) als post-logout redirect URI registriert ist.",
+      "idpEnforcesMfa": "Anbieter erzwingt MFA",
+      "idpEnforcesMfaDesc": "Nur einschalten, wenn dieser Anbieter bei jeder Anmeldung bereits einen zweiten Faktor verlangt. Seine Anmeldungen überspringen dann den zweiten Schritt von MailFlow: den Code aus der Authenticator-App des Benutzers und die MFA-Pflicht unter Sicherheit.",
       "adminGroupClaim": "Admin-Gruppenanspruch",
       "adminGroupClaimPh": "groups",
       "adminGroupClaimDesc": "Name des JWT-Claims, der die Gruppen des Benutzers enthält (z. B. groups). Leer lassen, um gruppenbasierte Admin-Zuweisung zu deaktivieren.",
@@ -1439,22 +1919,14 @@
     "integrations": {
       "title": "Integrationen",
       "loading": "Lädt…",
-      "tabEmailProviders": "E-Mail-Anbieter",
-      "tabApps": "Anwendungen",
       "microsoft": {
-        "title": "Microsoft 365 / Outlook.com",
-        "description": "OAuth2 für Geschäfts-, Schul- oder persönliche Microsoft-Konten (Outlook.com, Hotmail)",
-        "configured": "Konfiguriert",
-        "notConfigured": "Nicht konfiguriert",
-        "redirecting": "Weiterleitung…",
-        "connect": "Microsoft-Konto verbinden",
         "setupTitle": "Azure App-Registrierung einrichten",
         "step1": "Zu portal.azure.com → Microsoft Entra ID → App-Registrierungen → Neue Registrierung. Unter \"Unterstützte Kontotypen\" die Option \"Konten in einem beliebigen Organisationsverzeichnis und persönliche Microsoft-Konten\" wählen, um Outlook.com/Hotmail-Anmeldungen zu erlauben",
         "step2": "Weiterleitungs-URI-Typ auf Web setzen und unten angegebene URI einfügen",
         "step3": "API-Berechtigungen → Berechtigung hinzufügen → Von meiner Organisation verwendete APIs (falls nicht aufgeführt, nach \"Exchange\" suchen) → Office 365 Exchange Online → Delegiert → IMAP.AccessAsUser.All und SMTP.Send",
         "step4": "API-Berechtigungen → Berechtigung hinzufügen → Microsoft Graph → Delegiert → offline_access, openid, email, profile",
-        "step5": "Auf \"Administratorzustimmung erteilen\" klicken (nur für Organisations-/Geschäftskonten — persönliche Konten überspringen diesen Schritt)",
-        "step6": "Zertifikate & Geheimnisse → Neues Clientgeheimnis — den Wert kopieren (nicht die ID)",
+        "step5": "Auf \"Administratorzustimmung erteilen\" klicken (nur für Organisations-/Geschäftskonten, persönliche Konten überspringen diesen Schritt)",
+        "step6": "Zertifikate & Geheimnisse → Neues Clientgeheimnis: den Wert kopieren (nicht die ID)",
         "clientId": "Anwendungs-(Client-)ID",
         "clientIdPh": "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx",
         "tenantId": "Verzeichnis-(Mandanten-)ID",
@@ -1465,30 +1937,13 @@
         "redirectUri": "Weiterleitungs-URI",
         "redirectUriNote": "Muss genau der in Azure registrierten Weiterleitungs-URI entsprechen. Vorschlag: {{uri}}",
         "save": "Konfiguration speichern",
-        "savedNote": "Konfiguration gespeichert. Auf \"Konto verbinden\" klicken zum Autorisieren.",
-        "connectedNote": "Microsoft 365-Konto erfolgreich verbunden! Im Konten-Tab nachsehen.",
-        "userNoteConfigured": "Ihr Administrator hat die Microsoft-365-Anmeldung eingerichtet. Verbinden Sie unten Ihr Outlook.com-, Hotmail- oder Microsoft-365-Konto.",
-        "userNoteNotConfigured": "Die Microsoft-365-Anmeldung wurde noch nicht von einem Administrator eingerichtet. Bitte bitten Sie Ihren Administrator, sie zu konfigurieren.",
-        "remove": "Entfernen",
-        "deviceCodeTitle": "Mit Gerätecode verbinden",
-        "deviceCodeNote": "Keine Weiterleitungs-URI oder Client-Secret erforderlich. In Azure unter Authentifizierung 'Öffentliche Clientflows zulassen' auf Ja setzen. Ideal für persönliche Outlook.com / Hotmail-Konten.",
-        "deviceCodeStart": "Gerätecode-Flow starten",
-        "deviceCodeInstructions": "Besuche den Link unten auf einem beliebigen Gerät und gib den Code ein, um MailFlow zu autorisieren:",
-        "deviceCodeVisit": "Besuche:",
-        "deviceCodeEnter": "Code eingeben:",
-        "deviceCodeWaiting": "Warte auf Autorisierung…",
-        "deviceCodeExpired": "Code abgelaufen. Erneut starten.",
-        "deviceCodeDeclined": "Autorisierung wurde abgelehnt.",
-        "deviceCodeError": "Ein Fehler ist aufgetreten. Bitte erneut versuchen.",
-        "deviceCodeCancel": "Abbrechen"
+        "remove": "Entfernen"
       },
       "google": {
         "title": "Gmail / Google Workspace",
         "description": "OAuth2 für Gmail- und Google-Workspace-Postfächer — erforderlich, wenn ein Administrator App-Passwörter deaktiviert hat",
         "configured": "Konfiguriert",
         "notConfigured": "Nicht konfiguriert",
-        "redirecting": "Weiterleitung…",
-        "connect": "Google-Konto verbinden",
         "setupTitle": "Einrichtung des Google-Cloud-OAuth-Clients",
         "step1": "Öffnen Sie console.cloud.google.com und wählen (oder erstellen) Sie ein Projekt. Melden Sie sich bei einer Workspace-Domain mit einem Konto dieser Domain an, damit das Projekt zur Organisation gehört",
         "step2": "APIs & Dienste → Bibliothek → Gmail API aktivieren",
@@ -1502,10 +1957,6 @@
         "redirectUri": "Weiterleitungs-URI",
         "redirectUriNote": "Diese muss exakt einer autorisierten Weiterleitungs-URI des OAuth-Clients entsprechen. Vorschlag: {{uri}}",
         "save": "Konfiguration speichern",
-        "savedNote": "Konfiguration gespeichert. Klicken Sie auf „Google-Konto verbinden“, um zu autorisieren.",
-        "connectedNote": "Google-Konto erfolgreich verbunden! Siehe Tab „Konten“.",
-        "userNoteConfigured": "Ihr Administrator hat die Google-Anmeldung eingerichtet. Verbinden Sie unten Ihr Gmail- oder Google-Workspace-Konto.",
-        "userNoteNotConfigured": "Die Google-Anmeldung wurde noch nicht von einem Administrator eingerichtet. Bitte wenden Sie sich an Ihren Administrator.",
         "remove": "Entfernen"
       },
       "todoist": {
@@ -1552,6 +2003,10 @@
       "title": "SSO-Identität verknüpft",
       "body": "Dein Konto ist jetzt mit dem SSO-Anbieter verknüpft."
     },
+    "ssoReauth": {
+      "title": "Per SSO bestätigt",
+      "body": "In den nächsten 10 Minuten kannst du ein API-Token erstellen oder ein weiteres SSO-Konto verknüpfen."
+    },
     "ssoError": {
       "title": "SSO-Fehler"
     },
@@ -1565,7 +2020,17 @@
       "sourceCode": "Quellcode",
       "sponsor": "Entwicklung unterstützen",
       "kofi": "Ko-fi",
-      "githubSponsors": "GitHub Sponsors"
+      "githubSponsors": "GitHub Sponsors",
+      "businessLicense": "Business-Lizenz",
+      "sponsorBlurb": "MailFlow wird von einer einzelnen Person entwickelt und gepflegt. Sponsoring finanziert die Zeit für Fehlerbehebungen, Reviews und Releases."
+    },
+    "businessNotice": {
+      "title": "Nutzen Sie MailFlow im Unternehmen?",
+      "body": "MailFlow ist unter der AGPL kostenlos und wird von einer einzelnen Person entwickelt. Unternehmen, die darauf angewiesen sind, bitten wir um eine Business-Lizenz für 100 $ pro Instanz und Jahr, zzgl. Steuern. Sie ist freiwillig, und MailFlow prüft sie nicht.",
+      "learnMore": "Business-Lizenz ansehen",
+      "haveOne": "Haben wir bereits",
+      "notBusiness": "Kein Unternehmen",
+      "later": "Später erinnern"
     },
     "rules": {
       "conditionLogicOr": "eine Bedingung (ODER)",
@@ -1601,6 +2066,15 @@
       "actionForward": "Weiterleiten an",
       "actionForwardPlaceholder": "empfaenger@example.com",
       "actionSetCategory": "Kategorie festlegen",
+      "actionNotify": "Benachrichtigen",
+      "actionNotifyHint": "Auch benachrichtigen, wenn die Regel die E-Mail verschiebt oder als gelesen markiert.",
+      "actionApplyLabel": "Label vergeben",
+      "actionApplyLabelPlaceholder": "Labelname, z.B. Belege",
+      "actionApplyLabelHint": "Kopiert die Nachricht in jedem Konto in einen Ordner dieses Namens, der beim ersten Mal angelegt wird. Verschieben, Archivieren oder Löschen wartet, bis das Label gesetzt ist.",
+      "errorLabelEmpty": "Gib einen Labelnamen ein.",
+      "errorLabelInvalid": "Labelnamen dürfen kein *, % oder \\ enthalten, nicht mit / beginnen oder enden, nicht INBOX heißen und höchstens 100 Zeichen lang sein.",
+      "labelFailed": "„{{label}}“ konnte in {{account}} nicht vergeben werden ({{when}}): {{error}}",
+      "labelFailedRetry": "Führe die Regeln erneut aus, um es nochmal zu versuchen.",
       "actionSetCategorySelect": "Kategorie auswählen…",
       "nameLabel": "Regelname",
       "editButton": "Bearbeiten",
@@ -1630,7 +2104,8 @@
       "subTabRules": "Regeln",
       "subTabBlockList": "Blockliste",
       "actionMoveSelectFolder": "Ordner auswählen…",
-      "actionMoveRequiresAccount": "Erfordert ein bestimmtes Konto"
+      "actionMoveRequiresAccount": "Erfordert ein bestimmtes Konto",
+      "subTabServerFilters": "Serverfilter"
     },
     "blockList": {
       "description": "E-Mails von blockierten Absendern werden automatisch in den Papierkorb verschoben.",
@@ -1666,6 +2141,16 @@
       "autoLockOff": "Aus",
       "autoLockMin": "{{n}} Min."
     },
+    "session": {
+      "title": "Angemeldet bleiben",
+      "description": "Wie lange dieses Konto auf einem Gerät angemeldet bleibt, das du nicht mehr benutzt. Jeder Besuch startet die Frist neu.",
+      "days_one": "{{count}} Tag",
+      "days_other": "{{count}} Tage",
+      "default_one": "Standard ({{count}} Tag)",
+      "default_other": "Standard ({{count}} Tage)",
+      "saved": "Gespeichert",
+      "failed": "Speichern fehlgeschlagen"
+    },
     "backup": {
       "title": "Sicherung und Wiederherstellung",
       "intro": "Eine Sicherung enthält die Daten dieses MailFlow: Benutzer, E-Mail-Konten, Regeln, Kontakte, Einstellungen, Plugin-Daten und Antispam-Training. Zwischengespeicherte E-Mails werden nach einer Wiederherstellung erneut von Ihren Mailservern geladen, sofern Sie sie nicht einschließen. Was in .env steht, enthält die Datei nicht: Ein neuer Server braucht denselben ENCRYPTION_KEY und, falls dort gesetzt, dieselben VAPID-Schlüssel und OAuth-Client-Einstellungen.",
@@ -1675,7 +2160,7 @@
       "includeMailSaveError": "Die Einstellung konnte nicht gespeichert werden.",
       "create": "Sicherung herunterladen",
       "restoreTitle": "Sicherung wiederherstellen",
-      "restoreIntro": "Beim Wiederherstellen werden alle Benutzer, Konten, Einstellungen und zwischengespeicherten Nachrichten auf diesem Server durch den Inhalt der Datei ersetzt. MailFlow startet anschließend neu. Wer kein Konto in der Sicherung hat, wird abgemeldet, und es gelten die Passwörter aus der Sicherung.",
+      "restoreIntro": "Beim Wiederherstellen werden alle Benutzer, Konten, Einstellungen und zwischengespeicherten Nachrichten auf diesem Server durch den Inhalt der Datei ersetzt. MailFlow startet anschließend neu. Wer kein Konto in der Sicherung hat, wird abgemeldet, und es gelten die Passwörter aus der Sicherung. Eine Wiederherstellung entfernt außerdem alle API-Tokens; Tools, die eines genutzt haben, brauchen ein neues.",
       "versionNote": "Eine Sicherung lässt sich nur mit einer MailFlow-Version wiederherstellen, die dasselbe Datenbankschema hat wie die Version, die sie erstellt hat. Ist das Schema dieser Version neuer, stellen Sie die Sicherung mit der Version wieder her, die sie erstellt hat, und aktualisieren dann.",
       "chooseFile": "Sicherungsdatei auswählen",
       "restore": "Wiederherstellen…",
@@ -1697,6 +2182,10 @@
       "empty": "In dieser Version sind keine Plugins verfügbar.",
       "error": "Das Plugin konnte nicht aktualisiert werden. Bitte versuchen Sie es erneut.",
       "configureIn": "Optionen in {{location}} konfigurieren"
+    },
+    "adminOnly": {
+      "badge": "Admin",
+      "hint": "Nur Admins sehen dies. Es gilt für alle auf diesem Server."
     }
   },
   "blockList": {
@@ -1774,7 +2263,9 @@
     "noRulesFired": "Keine Regeln ausgelöst",
     "mlTokensTitle": "Wichtigste Token",
     "noMlTokens": "Keine ML-Token",
-    "conversationMovedToSpam": "Konversation in Spam verschoben"
+    "conversationMovedToSpam": "Konversation in Spam verschoben",
+    "nothingFromAccount": "In dieser Konversation gibt es nichts von diesem Konto als Spam zu markieren",
+    "nothingInConversation": "In dieser Konversation gibt es nichts als Spam zu markieren"
   },
   "contacts": {
     "title": "Kontakte",
@@ -1840,6 +2331,7 @@
     "show": "Rechte Seitenleiste einblenden"
   },
   "gtd": {
+    "oldestLabeledAge": "{{state}}: Alter der ältesten Nachricht mit diesem Label (Tage): {{count}}",
     "title": "GTD",
     "inbox": "Posteingang",
     "waiting": "Wartet",
@@ -1853,14 +2345,18 @@
     "tabEmpty": "Noch nichts hier",
     "removeFrom": "Aus {{state}} entfernen",
     "classified": "Label angewendet",
+    "classifiedMany": "{{count}} als {{state}} markiert",
+    "classifiedSome": "{{count}} von {{total}} als {{state}} markiert",
     "classifyFailed": "Label konnte nicht angewendet werden",
     "undoFailed": "Label konnte nicht rückgängig gemacht werden",
     "removed": "Label entfernt",
     "removeFailed": "Label konnte nicht entfernt werden",
     "onlyCopy": "Dies ist die einzige Kopie der Nachricht. Das Entfernen der Markierung würde sie löschen. Archivieren oder verschieben Sie sie stattdessen.",
+    "labelChanged": "Diese Markierung hat sich auf dem Server geändert und wurde nicht entfernt. Aktualisieren Sie und versuchen Sie es erneut.",
     "done": "Als erledigt markieren",
     "doneFailed": "Konnte nicht als erledigt markiert werden",
     "doneArchiveFailed": "Als erledigt markiert, aber Archivieren fehlgeschlagen – noch im Posteingang",
+    "doneThreadRemains": "Einige Nachrichten dieser Konversation konnten nicht entfernt werden, daher bleibt sie in ihrem GTD-Bereich",
     "state": {
       "todo": "Aufgabe",
       "watch": "Beobachten",
@@ -1893,5 +2389,309 @@
     "trash": "Papierkorb",
     "spam": "Spam",
     "archive": "Archiv"
+  },
+  "accountErrors": {
+    "label": {
+      "turnOnImap": "IMAP einschalten",
+      "imapOff": "IMAP ist aus",
+      "signInAgain": "Erneut anmelden",
+      "cantConnect": "Keine Verbindung",
+      "openRow": "Zeigen, was nicht stimmt und wie es sich beheben lässt"
+    },
+    "imapOffPersonal": {
+      "title": "Outlook.com sperrt E-Mail-Apps",
+      "body": "Microsoft hat Sie angemeldet, aber IMAP ist für dieses Postfach ausgeschaltet. So schalten Sie es ein:",
+      "step1": "Öffnen Sie Outlook.com und melden Sie sich an.",
+      "step2": "Gehen Sie zu Einstellungen > E-Mail > Weiterleitung und IMAP.",
+      "step3": "Schalten Sie „Geräten und Apps die Verwendung von IMAP erlauben“ ein und wählen Sie Speichern.",
+      "outro": "Kommen Sie dann hierher zurück und wählen Sie Erneut versuchen."
+    },
+    "imapOffWork": {
+      "title": "IMAP ist für dieses Postfach ausgeschaltet",
+      "body": "Microsoft hat Sie angemeldet, aber Ihre Organisation hat IMAP für {{email}} ausgeschaltet. Bitten Sie Ihre IT-Abteilung, es einzuschalten, und wählen Sie dann Erneut versuchen."
+    },
+    "signIn": {
+      "title": "Erneut bei Microsoft anmelden",
+      "titleGoogle": "Erneut bei Google anmelden",
+      "body": "Die gespeicherte Anmeldung von MailFlow für dieses Konto funktioniert nicht mehr. Das passiert nach einer Passwortänderung, nach längerer Nichtnutzung oder wenn der Zugriff in Ihren Kontoeinstellungen entfernt wurde."
+    },
+    "appConfig": {
+      "title": "Die Anmeldung für dieses Konto ist nicht richtig eingerichtet",
+      "bodyUser": "Der E-Mail-Anbieter hat die App abgelehnt, mit der sich MailFlow anmeldet. Bitten Sie Ihren Administrator, die Anmeldeeinstellungen zu prüfen.",
+      "bodyAdmin": "Der E-Mail-Anbieter hat die App abgelehnt, mit der sich MailFlow anmeldet. Prüfen Sie ihre Einstellungen unter E-Mail-Anbieter. Unter Einzelheiten steht, was der Anbieter gemeldet hat."
+    },
+    "authFailed": {
+      "title": "Der Server hat das Passwort abgelehnt",
+      "body": "Der Mailserver hat den Benutzernamen oder das Passwort für dieses Konto nicht akzeptiert. Wenn Sie Ihr Passwort geändert haben oder ein App-Passwort verwenden, aktualisieren Sie es über Konto bearbeiten."
+    },
+    "connection": {
+      "title": "MailFlow kann keine Verbindung zu diesem Konto herstellen",
+      "body": "MailFlow versucht es weiter von selbst. Unter Einzelheiten steht, was der Server gemeldet hat."
+    },
+    "action": {
+      "openOutlook": "Outlook.com öffnen",
+      "retry": "Erneut versuchen",
+      "signIn": "Erneut anmelden",
+      "edit": "Konto bearbeiten"
+    },
+    "details": "Einzelheiten",
+    "wrongAccount": "Sie haben sich als {{signedInAs}} angemeldet, nicht als {{expected}}. Melden Sie sich mit {{expected}} an, um dieses Konto zu reparieren.",
+    "signInDialog": {
+      "title": "Erneut anmelden",
+      "body": "Melden Sie sich als {{email}} an, um dieses Konto wieder zu verbinden.",
+      "success": "Angemeldet. MailFlow verbindet dieses Konto neu.",
+      "continueGoogle": "Weiter zu Google",
+      "waitingGoogle": "Schließen Sie die Anmeldung auf der Google-Seite ab und kommen Sie dann hierher zurück."
+    },
+    "signInFailed": "Die Anmeldung hat nicht funktioniert",
+    "signInFailedBody": "Beginnen Sie erneut beim Konto unter Einstellungen > Konten."
+  },
+  "addAccount": {
+    "title": "E-Mail-Konto hinzufügen",
+    "emailLabel": "Ihre E-Mail-Adresse",
+    "continue": "Weiter",
+    "invalidEmail": "Geben Sie eine E-Mail-Adresse wie du@example.com ein.",
+    "orChoose": "Oder wählen Sie Ihren Anbieter",
+    "tile": {
+      "outlook": "Outlook.com, Hotmail, Live, MSN",
+      "outlookSub": "Mit Microsoft anmelden",
+      "work": "Microsoft 365 (Arbeit oder Schule)",
+      "workSub": "Mit dem Microsoft-Konto Ihrer Organisation anmelden",
+      "gmail": "Gmail",
+      "gmailSub": "App-Passwort verwenden",
+      "gmailSignIn": "Mit Google anmelden",
+      "yahoo": "Yahoo Mail",
+      "yahooSub": "App-Passwort verwenden",
+      "icloud": "iCloud Mail",
+      "icloudSub": "App-spezifisches Passwort verwenden",
+      "other": "Andere (IMAP)",
+      "otherSub": "Servereinstellungen eingeben"
+    },
+    "personalOff": "Auf diesem Server nicht verfügbar.",
+    "workOff": "Auf diesem Server nicht verfügbar.",
+    "openSettings": "E-Mail-Anbieter-Einstellungen öffnen"
+  },
+  "msSignIn": {
+    "titlePersonal": "Mit Microsoft anmelden",
+    "titleWork": "Mit Ihrem Arbeits- oder Schulkonto anmelden",
+    "beforeTitle": "Bevor Sie beginnen",
+    "beforeBody": "Outlook.com muss E-Mail-Apps erlauben. Falls Sie das noch nie getan haben:",
+    "step1": "Öffnen Sie die Anmeldeseite von Microsoft.",
+    "step1Button": "Microsoft-Anmeldung öffnen",
+    "step2": "Geben Sie dort diesen Code ein und folgen Sie den Schritten auf der Microsoft-Seite.",
+    "copy": "Code kopieren",
+    "copied": "Kopiert",
+    "waiting": "Warten, bis Sie die Anmeldung auf der Microsoft-Seite abgeschlossen haben…",
+    "starting": "Code wird von Microsoft abgerufen…",
+    "checking": "Es wird geprüft, ob MailFlow Ihr Postfach erreicht…",
+    "connected": "{{email}} ist verbunden. Ihre E-Mails werden jetzt synchronisiert.",
+    "stillConnecting": "Als {{email}} angemeldet. MailFlow stellt die Verbindung noch her und versucht es weiter von selbst. Die Kontoliste zeigt, wann es bereit ist.",
+    "declined": "Sie haben die Anmeldung auf der Microsoft-Seite abgebrochen.",
+    "expired": "Der Code ist abgelaufen, bevor die Anmeldung abgeschlossen war. Codes gelten 15 Minuten.",
+    "error": "Die Microsoft-Anmeldung hat nicht funktioniert.",
+    "newCode": "Neuen Code holen",
+    "startOver": "Neu beginnen",
+    "done": "Fertig",
+    "finePrintShared": "Microsoft zeigt MailFlow möglicherweise als nicht überprüfte App an. Das ist zu erwarten: Die gemeinsame App von MailFlow weist MailFlow nur gegenüber Microsoft aus. Sie melden sich auf der Seite von Microsoft an, und Microsoft schickt den Zugang direkt an diesen Server.",
+    "finePrintOwn": "Sie melden sich auf der Seite von Microsoft an, und Microsoft schickt den Zugang direkt an diesen Server.",
+    "continueMicrosoft": "Weiter zu Microsoft",
+    "redirectWaiting": "Schließen Sie die Anmeldung auf der geöffneten Microsoft-Seite ab und kommen Sie dann hierher zurück.",
+    "useCode": "Stattdessen einen Code verwenden",
+    "useRedirect": "Stattdessen auf der Microsoft-Seite anmelden",
+    "back": "Zurück",
+    "lost": "MailFlow hat diese Anmeldung aus den Augen verloren, etwa weil der Server neu gestartet wurde. Wenn Sie die Anmeldung auf der Microsoft-Seite abgeschlossen haben, ist das Konto vielleicht schon in Ihrer Liste.",
+    "checkAccounts": "Konten prüfen"
+  },
+  "mailSignIn": {
+    "title": "E-Mail-Anbieter",
+    "description": "Wie sich MailFlow mit den Microsoft- und Google-Postfächern verbindet. Das ist etwas anderes als Single Sign-On, mit dem sich Personen bei MailFlow selbst anmelden. Alle fügen ihre eigenen Konten unter Konten > Konto hinzufügen hinzu.",
+    "required": "Füllen Sie zuerst die Pflichtfelder aus.",
+    "redirectRequired": "Google benötigt eine Weiterleitungs-URI: die beim OAuth-Client registrierte, die auf /oauth/google/callback endet.",
+    "saved": "Gespeichert.",
+    "ms": {
+      "title": "Microsoft",
+      "description": "Postfächer von Outlook.com, Hotmail, Live, MSN und Microsoft 365",
+      "personalTitle": "Private Konten (Outlook.com, Hotmail, Live, MSN)",
+      "statusShared": "Verwendet die gemeinsame App von MailFlow",
+      "statusOwn": "Verwendet Ihre eigene App",
+      "statusOff": "Aus",
+      "sharedSwitch": "Anmeldung über die gemeinsame App von MailFlow erlauben",
+      "sharedSwitchDesc": "Keine Einrichtung nötig. Bereits verbundene Konten funktionieren weiter, wenn Sie das ausschalten.",
+      "ownHandlesPersonal": "Ihre eigene App übernimmt private Konten, daher wird die gemeinsame App von MailFlow nicht verwendet.",
+      "workTitle": "Arbeits- und Schulkonten (Microsoft 365)",
+      "workOff": "Nicht eingerichtet",
+      "setupToggle": "Eigene Microsoft-Entra-App einrichten"
+    },
+    "google": {
+      "setupToggle": "Eigenen Google-OAuth-Client einrichten"
+    }
+  },
+  "accountForm": {
+    "signedInMicrosoft": "Mit Microsoft angemeldet als {{email}}",
+    "signedInGoogle": "Mit Google angemeldet als {{email}}",
+    "signedInNote": "Der Server stammt aus dieser Anmeldung. Wenn das Konto keine Verbindung mehr herstellt, melden Sie sich erneut an.",
+    "mailboxLabel": "Zu öffnendes Postfach",
+    "mailboxHelp": "Für ein freigegebenes oder delegiertes Postfach geben Sie dessen Adresse ein. Für Ihr eigenes Postfach lassen Sie es, wie es ist."
+  },
+  "googleSignIn": {
+    "title": "Mit Google anmelden",
+    "finePrint": "Sie melden sich auf der Seite von Google an, und Google schickt den Zugang direkt an diesen Server.",
+    "formNote": "Postfächer von Gmail und Google Workspace können sich statt mit einem App-Passwort mit Google anmelden.",
+    "appPasswordNote": "Gmail braucht ein App-Passwort, nicht Ihr normales Passwort. Schalten Sie die Bestätigung in zwei Schritten für Ihr Google-Konto ein, erstellen Sie dann ein App-Passwort und geben Sie es im Passwortfeld ein.",
+    "createAppPassword": "App-Passwort erstellen"
+  },
+  "tags": {
+    "title": "Tags",
+    "header": {
+      "hide": "Tags ausblenden",
+      "none": "Noch keine Tags definiert. Erstellen Sie welche in den Einstellungen."
+    },
+    "settings": {
+      "note": "Tags werden nur in MailFlow gespeichert; auf Ihren Mailservern wird nichts geschrieben.",
+      "name": "Name",
+      "color": "Farbe",
+      "confirmDelete": "Tag „{{name}}“ löschen und von allen Nachrichten entfernen?",
+      "add": "Tag hinzufügen",
+      "create": "Erstellen"
+    }
+  },
+  "templates": {
+    "title": "Vorlagen",
+    "new": "Neuer Textbaustein",
+    "name": "Name",
+    "content": "Inhalt",
+    "empty": "Noch keine Textbausteine.",
+    "deleteConfirm": "Diesen Textbaustein löschen?",
+    "insert": "Einfügen",
+    "saveContent": "Als Textbaustein speichern",
+    "recipientChanged": "Der Empfänger hat sich geändert. Füge den Textbaustein erneut ein.",
+    "hint": "Datumswerte werden beim Einfügen ausgefüllt, Kontaktnamen nach Eingabe des ersten An-Empfängers. Fehlende Werte bleiben als Platzhalter.",
+    "variables": {
+      "insert": "Variable einfügen",
+      "placeholder": "Platzhalter einfügen",
+      "confirm": "Einfügen",
+      "hint": "Wähle eine Variable zum Einfügen an der Cursorposition.",
+      "date": "Datum",
+      "longDate": "Langes Datum",
+      "dateTime": "Datum und Uhrzeit",
+      "month": "Monat",
+      "fullName": "Vollständiger Name",
+      "givenName": "Vorname",
+      "surname": "Nachname",
+      "groups": {
+        "date": "Datum",
+        "contact": "Kontakt"
+      }
+    }
+  },
+  "webhooks": {
+    "useToken": "Authentifizierungstoken verwenden",
+    "removeConfirm": "Diese Benachrichtigungskonfiguration löschen? Benachrichtigungen werden beendet und die gespeicherte URL sowie das Token entfernt.",
+    "remove": "Benachrichtigungskonfiguration löschen",
+    "removed": "Gespeicherte URL und Token wurden entfernt.",
+    "errors": {
+      "url": "Gib eine gültige Benachrichtigungs-URL ein.",
+      "urlScheme": "Verwende eine HTTP- oder HTTPS-URL ohne Benutzername, Passwort oder Fragment.",
+      "settings": "Prüfe die Benachrichtigungseinstellungen und versuche es erneut.",
+      "origin": "Gib Protokoll, Host und optional einen Port an, ohne Pfad oder Abfrage.",
+      "format": "Wähle ein unterstütztes Benachrichtigungsformat.",
+      "tokenPreset": "Authentifizierungstoken werden nur für ntfy und Gotify unterstützt.",
+      "https": "Öffentliche Benachrichtigungs-URLs müssen HTTPS verwenden.",
+      "urlRequired": "Gib eine Benachrichtigungs-URL ein, bevor du Benachrichtigungen aktivierst.",
+      "token": "Gib ein gültiges Token ohne Leerzeichen oder Nicht-ASCII-Zeichen ein.",
+      "session": "Deine Sitzung ist abgelaufen. Melde dich erneut an.",
+      "admin": "Administratorrechte sind erforderlich.",
+      "timeout": "Zeitüberschreitung beim Senden. Prüfe den Dienst und versuche es erneut.",
+      "blocked": "Die Netzwerkrichtlinie des Servers blockiert dieses Ziel.",
+      "delivery": "Die Benachrichtigung konnte nicht zugestellt werden. Prüfe Dienst und Verbindungseinstellungen.",
+      "rateLimit": "Zu viele Benachrichtigungen. Warte eine Minute und versuche es erneut.",
+      "disabled": "Benachrichtigungen sind deaktiviert. Prüfe deine Einstellungen und die des Administrators.",
+      "unavailable": "Der Benachrichtigungsdienst ist vorübergehend nicht verfügbar. Versuche es später erneut.",
+      "http": "Der Benachrichtigungsdienst meldet HTTP {{status}}. Prüfe Adresse und Authentifizierung.",
+      "request": "Die Anfrage konnte nicht abgeschlossen werden. Prüfe deine Verbindung und versuche es erneut."
+    },
+    "title": "Ausgehende Webhooks",
+    "description": "Kontoname und Anzahl neuer E-Mails an einen Benachrichtigungsendpunkt senden. Optionale Details betreffen nur die letzte relevante Nachricht. Nachrichteninhalte werden nie gesendet.",
+    "unavailable": "Webhooks wurden von der Administration deaktiviert.",
+    "disabled": "Nach fünf aufeinanderfolgenden Fehlern angehalten. Zum Fortsetzen aktivieren und speichern.",
+    "enable": "Meinen Webhook aktivieren",
+    "format": "Nachrichtenformat",
+    "generic": "Allgemeines JSON",
+    "url": "Endpunkt-URL",
+    "token": "Optionales Authentifizierungstoken",
+    "secretKept": "Konfiguriert •••••••• — zum Beibehalten leer lassen",
+    "sender": "Absender an den Endpunkt senden",
+    "subject": "Betreff an den Endpunkt senden",
+    "link": "Link zum Öffnen von MailFlow senden",
+    "linkDesc": "Ein Tippen auf die Benachrichtigung öffnet die Nachricht. Sendet die Adresse dieses MailFlow und die ID der Nachricht.",
+    "testHelp": "Änderungen vor dem Test speichern. Tests verwenden die gespeicherte Konfiguration und zählen zum Limit von 10 Versuchen pro Minute.",
+    "test": "Testbenachrichtigung senden",
+    "testSent": "Testbenachrichtigung gesendet.",
+    "saved": "Webhook-Einstellungen gespeichert.",
+    "adminEnable": "Benachrichtigungs-Webhooks für Benutzer erlauben",
+    "origins": "Erlaubte private Ursprünge (einer pro Zeile)",
+    "originsHelp": "Exakte Ursprünge mit Protokoll, Host und Port ohne Pfad eingeben. Öffentliche Endpunkte benötigen HTTPS. Erlaubte private Ziele dürfen HTTP verwenden; Loopback-, Link-Local- und reservierte Adressen bleiben gesperrt."
+  },
+  "downloads": {
+    "saved": "In Downloads gespeichert",
+    "failed": "Download fehlgeschlagen"
+  },
+  "sieve": {
+    "description": "Sieve-Skripte, die Ihr Mailserver beim Eingang von E-Mails ausführt, verwaltet über ManageSieve. Sie laufen auf dem Server, auch wenn MailFlow geschlossen ist, und unabhängig von den MailFlow-Regeln.",
+    "account": "Konto",
+    "connecting": "Verbindung zum Mailserver wird hergestellt…",
+    "server": "Server: {{name}}",
+    "activeOnly": "Nur das aktive Skript wird ausgeführt. Ein Server führt höchstens ein Skript gleichzeitig aus.",
+    "none": "Noch keine Skripte auf diesem Server.",
+    "newScript": "Neues Skript",
+    "activate": "Aktivieren",
+    "deactivate": "Deaktivieren",
+    "rename": "Umbenennen",
+    "active": "Aktiv",
+    "deleteActiveHint": "Deaktivieren Sie dieses Skript, bevor Sie es löschen.",
+    "deleteTitle": "„{{name}}“ löschen?",
+    "deleteMessage": "Das Skript wird vom Mailserver entfernt. Dies kann nicht rückgängig gemacht werden.",
+    "nameLabel": "Skriptname",
+    "namePlaceholder": "Zum Beispiel: filter",
+    "nameTaken": "Ein Skript mit diesem Namen existiert bereits.",
+    "scriptLabel": "Skript",
+    "loadingScript": "Skript wird geladen…",
+    "loadFailed": "Das Skript konnte nicht geladen werden: {{message}}",
+    "check": "Prüfen",
+    "checking": "Wird geprüft…",
+    "checkOk": "Der Server hat dieses Skript akzeptiert.",
+    "checkUnsupported": "Dieser Server kann ein Skript nicht prüfen, ohne es zu speichern. Speichern Sie es, um zu sehen, ob es gültig ist.",
+    "warnings": "Der Server hat dieses Skript mit Warnungen akzeptiert:",
+    "serverError": "Der Server hat dieses Skript abgelehnt:",
+    "saveActivate": "Speichern und aktivieren",
+    "saved": "„{{name}}“ gespeichert.",
+    "savedWithWarnings": "Gespeichert, mit Warnungen vom Server:",
+    "savedNotActivated": "Gespeichert, aber der Server hat es nicht zum aktiven Skript gemacht:",
+    "discardTitle": "Änderungen verwerfen?",
+    "discardMessage": "Ihre Änderungen an diesem Skript wurden nicht gespeichert.",
+    "discard": "Verwerfen",
+    "unavailableTitle": "Serverfilter sind für dieses Konto nicht verfügbar",
+    "connection": "Verbindung",
+    "connectionHelp": "MailFlow verbindet sich mit dem IMAP-Server des Kontos auf Port 4190, mit demselben Benutzernamen und Passwort. Ändern Sie dies, wenn Ihr Anbieter einen anderen ManageSieve-Server verwendet.",
+    "host": "Server",
+    "port": "Port",
+    "saveConnection": "Verbindung speichern",
+    "useDefault": "Standard verwenden",
+    "connectionSaved": "Verbindung gespeichert.",
+    "noAccounts": "Fügen Sie zuerst ein E-Mail-Konto hinzu.",
+    "reason": {
+      "oauth": "Mit Microsoft oder Google angemeldete Konten können ManageSieve nicht nutzen. Verwalten Sie deren Filter auf der Website des Anbieters.",
+      "notImap": "Serverfilter funktionieren nur mit IMAP-Konten.",
+      "noPassword": "Für dieses Konto ist kein Passwort gespeichert, daher kann sich MailFlow nicht bei ManageSieve anmelden.",
+      "host": "Diese Serveradresse ist nicht erlaubt. Ihr Administrator blockiert möglicherweise private Netzwerkadressen.",
+      "port": "Dieser Port ist nicht erlaubt. ManageSieve verwendet Port 4190, sofern Ihr Administrator keine anderen Ports erlaubt.",
+      "connect": "Kein ManageSieve-Server erreichbar. Ihr Anbieter bietet möglicherweise keinen an oder verwendet einen anderen Server oder Port.",
+      "timeout": "Der ManageSieve-Server hat nicht rechtzeitig geantwortet.",
+      "tls": "Das Zertifikat des ManageSieve-Servers konnte nicht überprüft werden.",
+      "noTls": "Der ManageSieve-Server bietet keine verschlüsselte Verbindung, daher sendet MailFlow Ihr Passwort nicht an ihn.",
+      "auth": "Der ManageSieve-Server hat Benutzername oder Passwort abgelehnt.",
+      "noPlain": "Der ManageSieve-Server bietet keine Anmeldung per Passwort.",
+      "protocol": "Der ManageSieve-Server hat eine Antwort gesendet, die MailFlow nicht versteht."
+    }
   }
 }
